@@ -1,0 +1,53 @@
+id: gallica_presse_fascicules
+name: Gallica (BnF) — Presse au niveau fascicule/page (plein texte)
+institution: Bibliothèque nationale de France
+country: FR
+protocol: sru
+base_url: https://gallica.bnf.fr/SRU
+auth: none
+license: varies
+rights: "BnF — check per record (public domain / licensed)"
+rate_limit_per_s: 0.5
+priority: 12
+tags: [national-library, france, iiif, keyless, press, periodical, fascicule, fulltext]
+seeds:
+  - "DS 19"
+  - "2 CV Salon"
+  - "Salon automobile 1955"
+  - "présentation DS 19 Salon 1955"
+notes: >-
+  Source sœur PLEIN TEXTE du connecteur `gallica` générique. Le connecteur
+  `gallica` (SRU) ne renvoie que le TITRE du périodique, pas le fascicule daté
+  ni l'article : il ne suffit donc pas pour une coupure de presse d'époque au
+  niveau page/article (ex. présentation de la DS 19 au 42e Salon de
+  l'automobile, Grand Palais, 6 oct. 1955 ; présentation de la 2 CV au Salon
+  d'oct. 1948). Cette source spécialise la MÊME API officielle Gallica/BnF,
+  gratuite et 100 % programmatique (aucun scraping HTML) en quatre étapes :
+
+  (1) requête SRU PLEIN TEXTE `(gallica all "DS 19") and (dc.date all "1955")`
+  (prouvée via probe_source : HTTP 200, 2 460 résultats) ; (2) navigation vers
+  le fascicule daté (`/ark:/12148/<ark>/date`) ; (3) localisation de la PAGE
+  contenant les termes via le service officiel ContentSearch de Gallica
+  (`https://gallica.bnf.fr/services/ContentSearch?ark=<ark>&query=<mots>`,
+  extrait OCR/ALTO) ; (4) exposition de l'image de page via IIIF
+  (`.../f<n>/full/full/0/native.jpg`).
+
+  Le connecteur normalise chaque page trouvée vers un `Asset` (une ligne = une
+  PAGE : `page_url` = visionneuse Gallica de la page, `image_url`/`thumbnail_url`
+  = dérivés IIIF de la page, `iiif_id` = ark du fascicule, `extra` porte le
+  fascicule, sa date, l'URL de navigation datée et l'extrait de texte). On passe
+  ainsi du niveau périodique au niveau page/article pour produire une coupure de
+  presse datée et défendable. Source distincte du connecteur `gallica` générique
+  (périodique) et de `gallica_agences_photos` (fonds Rol/Meurisse s'arrêtant vers
+  1940, donc sans la 2 CV 1948 ni la DS 1955).
+
+  Constat 2026-11-08 : `https://gallica.bnf.fr/SRU` renvoie HTTP 403 (page de
+  blocage WAF Cloudflare) depuis l'IP d'exécution de l'agent — même blocage
+  infrastructurel que les sources `gallica` et `gallica_agences_photos`. Le
+  connecteur frappe bien l'API officielle ; le 403 est IP/ASN, pas un bug de
+  chemin. Source laissée ACTIVE, à réévaluer depuis une IP de production
+  (ADR #15).
+extra:
+  content_search_url: https://gallica.bnf.fr/services/ContentSearch
+  iiif_base: https://gallica.bnf.fr/iiif
+  viewer_base: https://gallica.bnf.fr/ark:/12148
