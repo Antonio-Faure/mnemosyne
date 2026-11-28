@@ -18,6 +18,9 @@ from mnemosyne.sources.europeana import EuropeanaConnector
 from mnemosyne.sources.gallica import GallicaConnector
 from mnemosyne.sources.gallica_agences_photos import GallicaAgencesPhotosConnector
 from mnemosyne.sources.gallica_estampes_affiches import GallicaEstampesAffichesConnector
+from mnemosyne.sources.gallica_presse_images_items import (
+    GallicaPresseImagesItemsConnector,
+)
 from mnemosyne.sources.gbif import GbifConnector
 from mnemosyne.sources.iiif import IIIFConnector
 from mnemosyne.sources.inaturalist import INaturalistConnector
@@ -59,6 +62,7 @@ CONNECTORS: dict[str, type[Connector]] = {
     "gallica": GallicaConnector,
     "gallica_agences_photos": GallicaAgencesPhotosConnector,
     "gallica_estampes_affiches": GallicaEstampesAffichesConnector,
+    "gallica_presse_images_items": GallicaPresseImagesItemsConnector,
     "gbif": GbifConnector,
     "hennepin": ContentDmConnector,
     "hillsborough": ContentDmConnector,

@@ -1,0 +1,45 @@
+id: gallica_presse_images_items
+name: Gallica (BnF) — Images de presse item-level (Agence Meurisse / Mondial)
+institution: Bibliothèque nationale de France
+country: FR
+protocol: sru
+base_url: https://gallica.bnf.fr/SRU
+auth: none
+license: varies
+rights: "BnF — check per record (public domain / licensed)"
+rate_limit_per_s: 0.5
+priority: 11
+tags: [national-library, france, iiif, keyless, photography, press, image, agences-de-presse, citroen]
+seeds:
+  - "Citroën"
+  - "André Citroën"
+  - "usine Citroën quai de Javel"
+  - "Citroën Traction Avant"
+  - "agence Meurisse presse automobile"
+  - "photographie de presse 1934"
+notes: >-
+  Source sœur IMAGE-ITEM du connecteur `gallica` générique. Même API 100 %
+  officielle et programmatique (SRU Dublin Core + images exposées via IIIF,
+  aucun scraping HTML), mais la requête SRU est restreinte au type documentaire
+  « image » (`dc.type all "image"`, surchargeable via `extra.doc_type`) pour ne
+  renvoyer que des fiches image au niveau item — photos de presse du fonds
+  Agence Meurisse / Mondial / Rol, arks `btv1b…` — et non des séries de
+  périodiques. Périmètre distinct : item-level image, requête large, filtre
+  `dc.type` fonctionnel ; le générique `gallica` renvoie des titres de
+  périodiques et `gallica_agences_photos` (`dc.type all "photographie"`) renvoie
+  0 résultat au niveau item. La sonde de l'endpoint officiel prouve que
+  `(gallica all "Citroën") and (dc.type all "image")` renvoie HTTP 200 + 609
+  notices d'images (Agence Meurisse, « Image de presse », domaine public), ex.
+  ark https://gallica.bnf.fr/ark:/12148/btv1b90228393 — c'est le trou de
+  couverture qui illustre la faillite/liquidation judiciaire de Citroën
+  (21 décembre 1934) et André Citroën. Le connecteur normalise chaque fiche vers
+  un `Asset` (page_url Gallica + dérivés IIIF image/vignette, iiif_id = ark),
+  expose les types documentaires dans `extra.types` et détecte l'agence de presse
+  dans `extra.agence` + tag `agence:<nom>`. Constat depuis l'IP d'exécution de
+  l'agent : `https://gallica.bnf.fr/SRU` renvoie HTTP 403 (WAF Cloudflare) —
+  même blocage infrastructurel que `gallica`, `gallica_agences_photos` et
+  `gallica_estampes_affiches` (voir docs/SOURCES.md). Le connecteur est correct
+  (API officielle) ; le 403 est IP/ASN, pas un bug de chemin. Source laissée
+  ACTIVE, à réévaluer depuis une IP de production (ADR #15).
+extra:
+  doc_type: image
