@@ -360,6 +360,7 @@ class GallicaPresseConnector(Connector):
         extra: dict[str, object] = {
             "source": "gallica-sru-contentsearch",
             "doc_type": self._doc_type(),
+            "document_type": "press",
             "fascicule": short,
             "fascicule_url": f"{viewer}/ark:/12148/{short}/date",
             "page": page,
