@@ -44,6 +44,23 @@ _DEFAULT_VIEWER_BASE = "https://gallica.bnf.fr"
 _DEFAULT_MAX_ISSUES = 6
 _DEFAULT_MAX_PAGES_PER_ISSUE = 3
 
+#: National dailies to query by title. Gallica's full-text SRU ranking is
+#: dominated by trade papers (L'Officiel de l'automobile, etc.) whose OCR
+#: repeats brand names in every advertisement; a title-scoped pass surfaces the
+#: actual news pages (Le Temps, Le Journal, L'Œuvre…) for the same query.
+_DEFAULT_PRESS_TITLES = (
+    "Le Temps",
+    "Le Figaro",
+    "Le Petit Parisien",
+    "Le Journal",
+    "L'Œuvre",
+    "Le Matin",
+    "L'Humanité",
+    "Le Populaire",
+    "Excelsior",
+)
+
+
 _PERIODICAL_FIELDS = ("source", "relation", "isPartOf")
 
 #: Very common French/English words that must not become the OCR anchor.
@@ -79,25 +96,41 @@ def _query_tokens(query: str) -> list[tuple[str, str]]:
     return tokens
 
 
-def _anchor_token(query: str) -> str | None:
-    """Most specific OCR anchor, or None when the query has only short tokens."""
+def _anchor_tokens(query: str, limit: int = 2) -> list[str]:
+    """Specific OCR tokens (original spelling), in query order.
+
+    With two proper nouns (``Citroën Michelin``), both are returned so the
+    connector can intersect ContentSearch page lists.  With only one proper
+    noun, only that anchor is kept: the other words are context, not synonyms
+    that must appear on the same page.
+    """
     tokens = _query_tokens(query)
-    if not tokens:
-        return None
     long_tokens = [item for item in tokens if len(item[0]) >= 3]
     if not long_tokens:
-        return None
-    # Proper nouns (Citroën, Javel, Michelin) are better anchors than "plan".
-    for folded, original in long_tokens:
-        if original[:1].isupper():
-            return folded
-    return max(long_tokens, key=lambda item: len(item[0]))[0]
+        return []
+    proper = [item for item in long_tokens if item[1][:1].isupper()]
+    if len(proper) < 2:
+        chosen = proper or [
+            max(long_tokens, key=lambda item: len(item[0]))
+        ]
+        return [chosen[0][1]]
+    chosen = sorted(proper, key=lambda item: -len(item[0]))[:limit]
+    chosen.sort(key=tokens.index)
+    return [original for _folded, original in chosen]
 
 
 def _contains_token(text: str, token: str) -> bool:
+    folded = _fold(token)
     return re.search(
-        r"(?<![0-9a-z])" + re.escape(token) + r"(?![0-9a-z])", _fold(text)
+        r"(?<![0-9a-z])" + re.escape(folded) + r"(?![0-9a-z])", _fold(text)
     ) is not None
+
+
+def _periodical_key(meta: dict) -> str:
+    value = str(meta.get("periodical") or "").strip().lower()
+    if value:
+        return value
+    return " ".join(str(meta.get("title") or "").lower().split())[:80]
 
 
 def _localname(tag: str) -> str:
@@ -204,40 +237,86 @@ class GallicaPresseConnector(Connector):
         term = str(value).strip().replace('"', "")
         return f' and (dc.date all "{term}")' if term else ""
 
-    def _build_cql(self, query: str, filters: dict) -> str:
+    def _build_cql(
+        self, query: str, filters: dict, title_clause: str = ""
+    ) -> str:
         term = " ".join(str(query).replace('"', " ").split())
-        cql = f'(gallica all "{term}") and (dc.type all "{self._doc_type()}")'
+        parts = [f'(gallica all "{term}")']
+        if title_clause:
+            parts.insert(0, f"({title_clause})")
+        cql = " and ".join(parts)
+        cql += f' and (dc.type all "{self._doc_type()}")'
         cql += self._date_clause(filters)
         return cql
+
+    def _press_titles(self) -> tuple[str, ...]:
+        raw = self.descriptor.extra.get("press_titles")
+        if not isinstance(raw, list):
+            return _DEFAULT_PRESS_TITLES
+        titles = tuple(str(item).strip() for item in raw if str(item).strip())
+        return titles or _DEFAULT_PRESS_TITLES
+
+    def _title_clause(self) -> str:
+        return " or ".join(
+            f'(dc.title all "{title}")' for title in self._press_titles()
+        )
 
     async def search(self, query: str, limit: int = 20, **filters) -> list[Asset]:
         if not query or not query.strip() or limit <= 0:
             return []
-        cql = self._build_cql(query, filters)
-        # Many issues won't contain the query in their OCR: fetch a little more
-        # than requested, bounded by the source's cap.
-        fetch_limit = min(max(limit * 2, 10), 50)
-        records = await self._sru_records(cql, limit=fetch_limit)
-        if not records:
-            return []
-
-        anchor = _anchor_token(query)
-        if anchor is None:
+        anchors = _anchor_tokens(query)
+        if not anchors:
             # Queries made only of two-letter model names cannot be matched
             # reliably through Gallica OCR; returning arbitrary pages is worse.
             return []
+        # Many issues won't contain the query in their OCR: fetch a little more
+        # than requested, bounded by the source's cap.
+        fetch_limit = min(max(limit * 2, 10), 50)
+        records: list[tuple[str, dict]] = []
+        seen_short: set[str] = set()
+        seen_periodical: set[str] = set()
+
+        def add(items: list[tuple[str, dict]]) -> None:
+            for short, meta in items:
+                if short in seen_short:
+                    continue
+                periodical = _periodical_key(meta)
+                # One issue per newspaper: six pages from the same title are
+                # less useful than six titles covering the same event.
+                if periodical and periodical in seen_periodical:
+                    continue
+                seen_short.add(short)
+                if periodical:
+                    seen_periodical.add(periodical)
+                records.append((short, meta))
+
+        # Title-scoped pass first: national dailies carry the actual news
+        # pages, while the generic full-text ranking is swamped by trade-paper
+        # advertisements. Only with a date window, otherwise the title query
+        # spans every digitised year and returns the earliest issues.
+        date_clause = self._date_clause(filters)
+        if date_clause:
+            targeted_cql = self._build_cql(
+                query, filters, title_clause=self._title_clause()
+            )
+            targeted = await self._sru_records(
+                targeted_cql, limit=50
+            )
+            add(targeted)
+        add(await self._sru_records(self._build_cql(query, filters), limit=fetch_limit))
+        if not records:
+            return []
+
         assets: list[Asset] = []
         seen: set[tuple[str, int]] = set()
         for short, meta in records[: self._max_issues()]:
             if len(assets) >= limit:
                 break
-            pages = await self._locate_pages(short, query)
+            pages = await self._locate_pages_matching(short, anchors)
             kept = 0
             for page, snippet in pages:
                 if len(assets) >= limit:
                     break
-                if not _contains_token(snippet, anchor):
-                    continue
                 key = (short, page)
                 if key in seen:
                     continue
@@ -247,6 +326,28 @@ class GallicaPresseConnector(Connector):
                 if kept >= self._max_pages():
                     break
         return assets
+
+    async def _locate_pages_matching(
+        self, short: str, anchors: list[str]
+    ) -> list[tuple[int, str]]:
+        """Pages that match every anchor, with the first anchor's snippet."""
+        if len(anchors) < 2:
+            found = await self._locate_pages(short, anchors[0])
+            return [item for item in found if _contains_token(item[1], anchors[0])]
+        page_sets: list[set[int]] = []
+        snippets: dict[int, str] = {}
+        for token in anchors:
+            found = await self._locate_pages(short, token)
+            if not found:
+                return []
+            page_sets.append({page for page, _snippet in found})
+            for page, snippet in found:
+                # anchors are in query order: keep the first (most specific)
+                # snippet, which is usually the article opening, not the
+                # stock-market column that repeats both names.
+                snippets.setdefault(page, snippet)
+        common = set.intersection(*page_sets)
+        return [(page, snippets.get(page, "")) for page in sorted(common)]
 
     async def _sru_records(self, cql: str, *, limit: int) -> list[tuple[str, dict]]:
         params = {
