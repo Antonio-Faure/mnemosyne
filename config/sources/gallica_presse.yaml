@@ -1,0 +1,39 @@
+id: gallica_presse
+name: Gallica (BnF) — Presse, pages et coupures
+institution: Bibliothèque nationale de France
+country: FR
+protocol: sru
+base_url: https://gallica.bnf.fr/SRU
+auth: none
+license: varies
+rights: "Gallica (BnF) — vérifier les droits sur la notice (domaine public / sous licence) ; image de page exposée via IIIF"
+rate_limit_per_s: 1.0
+priority: 11
+specialization: true
+tags: [national-library, france, iiif, keyless, press, presse, pages, ocr]
+seeds:
+  - "Citroën 1935"
+  - "plan de remboursement Citroën 1934"
+  - "tribunal de commerce Citroën"
+  - "Javel grèves 1936"
+notes: >-
+  Source sœur PRESSE du connecteur `gallica` générique et des sources photo
+  `gallica_agences_photos` / `gallica_estampes_affiches`. Même API officielle et
+  gratuite, mais portée différente : le SRU est restreint au type documentaire
+  `fascicule` et demande `collapsing=false` pour exposer chaque numéro (ark
+  `bpt6k…`) au lieu de la notice de périodique repliée. Pour chaque numéro, le
+  service officiel `ContentSearch` localise les pages OCR contenant la requête,
+  puis l'image de la page est exposée via IIIF. Une ligne = une page/article
+  datée ; aucun scraping HTML, aucun proxy, aucun miroir. Le 403 Cloudflare est
+  traité par la session Chrome locale, jamais contourné. Les droits sont lus sur
+  la notice ; ne pas réutiliser une image sans licence compatible. Les requêtes
+  réduites à un modèle de deux lettres (« DS 19 ») ne sont pas discriminantes
+  dans l'OCR : préférer « Citroën DS » ou un terme distinctif.
+extra:
+  doc_type: fascicule
+  collapsing: false
+  content_search_url: https://gallica.bnf.fr/services/ContentSearch
+  iiif_base: https://gallica.bnf.fr/iiif
+  viewer_base: https://gallica.bnf.fr
+  max_issues: 6
+  max_pages_per_issue: 3
