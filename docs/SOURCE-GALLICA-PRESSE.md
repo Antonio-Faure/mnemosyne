@@ -18,11 +18,29 @@ numéro daté** (coupure de presse), pas la notice d'un périodique.
    (dc.type all "fascicule")`, fenêtre `dc.date`, et `collapsing=false` : Gallica
    renvoie alors un enregistrement par **numéro** (ark `bpt6k…`) au lieu de la
    notice de titre repliée.
+   - **Passe « quotidiens »** : quand une fenêtre de dates est fournie, une
+     seconde requête SRU restreint les titres aux grands quotidiens
+     (`extra.press_titles` : Le Temps, Le Figaro, Le Petit Parisien, Le Journal,
+     L'Œuvre, Le Matin, L'Humanité, Le Populaire, Excelsior). Le classement plein
+     texte générique est en effet saturé par les journaux professionnels
+     (L'Officiel de l'automobile…) qui répètent les marques dans leurs publicités.
+   - **Un numéro par périodique** : six pages du même titre valent moins que six
+     titres différents sur le même événement.
 2. **ContentSearch** `https://gallica.bnf.fr/services/ContentSearch?ark=<ark>&query=<requête>`
    — localise les pages OCR. Schéma réel :
    `<item><p_id>PAG_4</p_id><content>…</content></item>`.
+   - Pour une requête à **deux noms propres** (« Citroën Michelin »), le
+     connecteur interroge chaque nom séparément et **intersecte les pages** :
+     seules les pages qui mentionnent les deux entités sont retenues, avec le
+     snippet du premier nom (souvent le début de l'article, pas le tableau
+     boursier).
 3. **IIIF** `https://gallica.bnf.fr/iiif/ark:/12148/<ark>/f4/full/full/0/native.jpg`
    — image de la page trouvée. Vignette : `…/full/384,/0/native.jpg`.
+4. **ALTO** (vérification ponctuelle) —
+   `https://gallica.bnf.fr/RequestDigitalElement?O=ark:/12148/<ark>&E=ALTO&Deb=4&Fin=4`
+   renvoie le texte OCR complet de la page. Utilisé pour vérifier un article
+   précis, pas dans la recherche courante (1 à 2 Mo par page).
+
 
 Aucun scraping HTML, aucun proxy, aucun miroir. Le 403 Cloudflare est traité par
 la session Chrome locale (`HttpClient`), comme pour les autres sources Gallica.
@@ -35,10 +53,26 @@ la session Chrome locale (`HttpClient`), comme pour les autres sources Gallica.
   apparaître dans le texte de la page ; sinon la page est ignorée. Les requêtes
   réduites à un modèle de deux lettres (« DS 19 ») ne sont pas discriminantes et
   ne remontent rien : préférer « Citroën DS ».
+- Avec deux noms propres, les deux doivent être présents sur la page
+  (intersection), pas seulement dans le numéro.
 - Plafonds par recherche : `max_issues` (6 numéros) et `max_pages_per_issue`
   (3 pages), réglables dans le descripteur.
 - Les droits sont lus sur la notice ; ne pas réutiliser une image sans licence
   compatible.
+
+## Exemple vérifié
+
+Requête « Citroën Michelin », 1934-1935 : le classement générique renvoie des
+tableaux boursiers. La passe quotidiens + intersection ne garantit pas encore de
+retrouver l'article du 20 décembre 1934, mais il est bien dans Gallica :
+
+`https://gallica.bnf.fr/ark:/12148/bpt6k249806k/f7.item`
+
+Le Temps, 20 décembre 1934, p. 7, « Société anonyme Citroën » (citant l'Agence
+économique et financière) : la solution de M. Michelin « va finalement être
+adoptée, en accord avec M. André Citroën », avec un concordat à 100 % pour les
+créanciers et « la présence de M. Michelin aux côtés de M. André Citroën ».
+
 
 ## Identifiant unique
 

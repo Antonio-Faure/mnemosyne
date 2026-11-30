@@ -70,15 +70,28 @@ class _Response:
 
 
 class FakeHttp:
-    def __init__(self, sru: str = SRU, content: str = CONTENT) -> None:
+    def __init__(
+        self,
+        sru: str = SRU,
+        content: str = CONTENT,
+        *,
+        title_sru: str | None = None,
+        contents: dict[str, str] | None = None,
+    ) -> None:
         self.sru = sru
         self.content = content
+        self.title_sru = title_sru
+        self.contents = contents or {}
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     async def get(self, url: str, **kwargs: Any) -> _Response:
         self.calls.append((url, kwargs))
         if "ContentSearch" in url:
-            return _Response(self.content)
+            query = str((kwargs.get("params") or {}).get("query") or "")
+            return _Response(self.contents.get(query, self.content))
+        query = str((kwargs.get("params") or {}).get("query") or "")
+        if self.title_sru is not None and "dc.title all" in query:
+            return _Response(self.title_sru)
         return _Response(self.sru)
 
 
@@ -243,3 +256,92 @@ async def test_pages_without_the_query_anchor_are_filtered():
 async def test_two_letter_model_query_is_refused():
     connector = GallicaPresseConnector(_descriptor(), FakeHttp())
     assert await connector.search("DS 19", limit=10) == []
+
+
+TEMPS = "ark:/12148/bpt6k249806k"
+TITLE_SRU = f"""<?xml version="1.0" encoding="UTF-8"?>
+<searchRetrieveResponse xmlns="http://www.loc.gov/zing/srw/">
+  <records>
+    <record>
+      <recordData>
+        <dc xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>Le Temps</dc:title>
+          <dc:date>19341220</dc:date>
+          <dc:type>fascicule</dc:type>
+          <dc:description>Le Temps du 20 décembre 1934</dc:description>
+          <dc:source>https://gallica.bnf.fr/{PAPER}</dc:source>
+          <dc:rights>Domaine public</dc:rights>
+          <dc:identifier>https://gallica.bnf.fr/{TEMPS}</dc:identifier>
+        </dc>
+      </recordData>
+    </record>
+  </records>
+</searchRetrieveResponse>"""
+
+CONTENT_CITRO = """<?xml version="1.0" encoding="UTF-8"?>
+<results>
+  <items>
+    <item><p_id>PAG_7</p_id><content>L'Agence économique publie la
+      solution Citroën.</content></item>
+    <item><p_id>PAG_8</p_id><content>La chute des cours de l'action
+      Citroën.</content></item>
+  </items>
+</results>"""
+
+CONTENT_MICHELIN = """<?xml version="1.0" encoding="UTF-8"?>
+<results>
+  <items>
+    <item><p_id>PAG_7</p_id><content>La part Michelin et la firme Michelin.</content></item>
+    <item><p_id>PAG_9</p_id><content>Les pneumatiques Michelin.</content></item>
+  </items>
+</results>"""
+
+
+@pytest.mark.asyncio
+async def test_dated_query_targets_national_dailies_and_intersects_entities():
+    http = FakeHttp(
+        title_sru=TITLE_SRU,
+        contents={"Citroën": CONTENT_CITRO, "Michelin": CONTENT_MICHELIN},
+    )
+    connector = GallicaPresseConnector(_descriptor(), http)
+
+    assets = await connector.search(
+        "Citroën Michelin", limit=1, date_from=1934, date_to=1935
+    )
+
+    assert len(assets) == 1
+    assert assets[0].source_asset_id == f"{TEMPS.rsplit('/', 1)[-1]}_f7"
+    assert assets[0].date_text == "19341220"
+    assert "Citroën" in assets[0].description
+
+    sru_queries = [
+        kwargs["params"]["query"]
+        for url, kwargs in http.calls
+        if "ContentSearch" not in url
+    ]
+    assert 'dc.title all "Le Temps"' in sru_queries[0]
+    assert sru_queries[0] != sru_queries[1]
+
+    content_queries = [
+        kwargs["params"]["query"]
+        for url, kwargs in http.calls
+        if "ContentSearch" in url
+        and kwargs["params"]["ark"] == TEMPS.rsplit("/", 1)[-1]
+    ]
+    assert content_queries == ["Citroën", "Michelin"]
+
+
+@pytest.mark.asyncio
+async def test_title_pass_is_skipped_without_a_date_window():
+    http = FakeHttp(title_sru=TITLE_SRU)
+    connector = GallicaPresseConnector(_descriptor(), http)
+
+    await connector.search("Citroën Michelin", limit=1)
+
+    sru_queries = [
+        kwargs["params"]["query"]
+        for url, kwargs in http.calls
+        if "ContentSearch" not in url
+    ]
+    assert len(sru_queries) == 1
+    assert "dc.title all" not in sru_queries[0]

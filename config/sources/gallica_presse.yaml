@@ -29,6 +29,11 @@ notes: >-
   la notice ; ne pas réutiliser une image sans licence compatible. Les requêtes
   réduites à un modèle de deux lettres (« DS 19 ») ne sont pas discriminantes
   dans l'OCR : préférer « Citroën DS » ou un terme distinctif.
+  Avec une fenêtre de dates, une passe SRU restreinte aux quotidiens
+  (`press_titles`) précède la passe générique : le classement plein texte est
+  saturé par les journaux professionnels et leurs publicités. Pour deux noms
+  propres (« Citroën Michelin »), les pages sont l'intersection des deux
+  recherches ContentSearch, et un seul numéro est retenu par périodique.
 extra:
   doc_type: fascicule
   collapsing: false
@@ -37,3 +42,13 @@ extra:
   viewer_base: https://gallica.bnf.fr
   max_issues: 6
   max_pages_per_issue: 3
+  press_titles:
+    - "Le Temps"
+    - "Le Figaro"
+    - "Le Petit Parisien"
+    - "Le Journal"
+    - "L'Œuvre"
+    - "Le Matin"
+    - "L'Humanité"
+    - "Le Populaire"
+    - "Excelsior"
