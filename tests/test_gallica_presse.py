@@ -125,6 +125,7 @@ async def test_search_returns_pages_with_ocr_snippets():
     assert first.extra.get("page") == 4
     assert first.extra.get("fascicule") == ISSUE.rsplit("/", 1)[-1]
     assert first.extra.get("periodique") == PAPER
+    assert first.extra.get("document_type") == "press"
     assert "presse:page" in first.tags
 
     sru_params = next(
