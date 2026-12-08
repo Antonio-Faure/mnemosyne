@@ -19,9 +19,9 @@ navigateur la demande ; la référence est stockée dans le descripteur sous
 `extra.scraping_consent`). Vérifié par
 `tests/test_sources_inventory.py::test_html_sources_carry_scraping_consent`.
 
-- Sources déclarées : **75**
+- Sources déclarées : **76**
 - Sources actives : **62**
-- Sources désactivées : **13**
+- Sources désactivées : **14**
 ## Sources actives (62)
 | albertina | ALBERTINA Sammlungen Online | ALBERTINA (Graphische Sammlung), Wien | AT | iiif | none | varies | ALBERTINA, Wien — beaucoup de domaine public (Gemeinfrei), vérifier sur la fiche |
 | anmt | Archives nationales du monde du travail (Roubaix) | Archives nationales du monde du travail | FR | iiif | none | Réutilisation libre (décision 21 août 2017) | ANMT — réutilisation libre commerciale et non commerciale ; attribution requise (origine + cote + titre du fonds) ; vues « non affichables » (`ligeoRestrictedAccess`) ignorées |
@@ -86,7 +86,7 @@ navigateur la demande ; la référence est stockée dans le descripteur sous
 | yale | Yale University Library Digital Collections | Yale University Library, New Haven | US | iiif | none | varies | Yale University Library — beaucoup de domaine public, vérifier sur la fiche |
 | yale_lux | Yale Collections Discovery (LUX) — IIIF | Yale University (LUX) | INTL | iiif | none | varies | Yale University (LUX) — beaucoup de domaine public (CC0), vérifier sur la fiche ; manifeste unique (pas de Collection IIIF) |
 
-## Sources désactivées (13)
+## Sources désactivées (14)
 
 | id | Source | Institution | Pays | Protocole | Licence | Raison de la désactivation |
 |---|---|---|---|---|---|---|
@@ -103,6 +103,7 @@ navigateur la demande ; la référence est stockée dans le descripteur sous
 | vam | Victoria and Albert Museum | Victoria and Albert Museum, London | GB | iiif | varies | V&A Terms and Conditions (restrictif) |
 | vatican | Vatican Library — DigiVatLib | Biblioteca Apostolica Vaticana | VA | iiif | varies | Usage gratuit non commercial d'après le site — à confirmer |
 | wellcome | Wellcome Collection | Wellcome Collection, London | GB | iiif | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) | CC BY-NC — usage non commercial |
+| musee_arts_metiers | Musée des Arts et Métiers (Cnam) — collections techniques (machines, mécanismes, engrenages) | Musée des Arts et Métiers — Cnam | FR | rest | Droits réservés — CGU du portail | Bloquée, en attente d'autorisation écrite (CGU §3 : extraction automatique / robots interdits). Méta API CollectiveAccess (`ccProxy.ashx`) documentée, connecteur inactif. Demande envoyée à musee-doc@cnam.fr le 2026-12-08. |
 
 ## Raccourcis licence
 

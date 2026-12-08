@@ -1,0 +1,105 @@
+id: musee_arts_metiers
+name: Musée des Arts et Métiers (Cnam) — collections techniques
+institution: Musée des Arts et Métiers — Conservatoire national des arts et métiers (Cnam)
+country: FR
+protocol: rest
+base_url: https://collections.arts-et-metiers.net
+auth: none
+license: >-
+  Droits réservés — CGU du portail des collections du Musée des Arts et Métiers.
+  La citation avec source + lien + copyright est autorisée (CGU §1.2), mais
+  l'extraction automatique est interdite (CGU §3) — voir `rights` et `extra.cgu`.
+rights: >-
+  CGU du portail (section 3) : « l'exploration ou l'extraction automatique par
+  tout moyen de contenus ou données du Site est interdite… l'emploi de robots,
+  programmes permettant l'extraction directe de données… demeure strictement
+  interdite. » Aucun accès automatique tant qu'une autorisation écrite n'a pas
+  été obtenue. Aucune réutilisation d'images : le projet ne copie, n'héberge, ne
+  redistribue et ne revend rien.
+rate_limit_per_s: 0.2
+priority: 60
+tags: [france, cnam, musee-arts-metiers, industrial-heritage, mechanics, gears, engrenages, chevrons, paris, collectiveaccess, blocked, cgu]
+seeds:
+  - "engrenage"
+  - "chevrons"
+  - "denture en chevrons"
+  - "engrenage à chevrons"
+notes: >-
+  Musée des Arts et Métiers (Cnam) : premier musée technique d'Europe, conserve
+  des machines, mécanismes et engrenages d'époque, avec un catalogue numérisé
+  (`cnum.cnam.fr`) et un portail de collections (`collections.arts-et-metiers.net`,
+  SPA React adossée à une API JSON CollectiveAccess/CollectionConnection). Visé
+  pour illustrer les « engrenages à chevrons en bois » de la fondation Citroën
+  (1901, Citroën Hinstin et Cie) — un trou que gallica/gallica_estampes_affiches/
+  gallica_agences_photos ne comblent qu'au niveau volume (périodiques/traités),
+  jamais à la planche d'engrenage.
+  STATUT : BLOQUÉE — en attente d'autorisation écrite (CGU). Ce n'est PAS un
+  échec définitif : la demande a été envoyée à musee-doc@cnam.fr le 2026-12-08
+  (validation explicite de l'opérateur). API et couverture réelles documentées
+  dans `extra` et `harness/helpers/musee_arts_metiers.py`. Le connecteur
+  (`src/mnemosyne/sources/musee_arts_metiers.py`) est un garde-fou inactif :
+  `enabled: false` ⇒ `Engine.search` ne l'interroge jamais, et sa `search()`
+  refuse toute requête réseau tant que l'autorisation écrite n'est pas arrivée.
+  POP/Joconde ne contient AUCUN objet du Cnam (les maquettes d'engrenage de Clair
+  Alexandre sont au musée Crozatier, Le Puy-en-Velay) ⇒ pas un substitut.
+  Réponse « oui » ⇒ implémenter le connecteur ccProxy/ccImageProxy et passer
+  `enabled: true` (clé éventuelle au vault). Réponse « non » ⇒ basculer en
+  failed/archivé (CGU), ne pas insister. Voir `docs/SOURCE-MUSEE-ARTS-METIERS.md`.
+enabled: false
+extra:
+  status: blocked_pending_authorization
+  status_note: "Bloquée — en attente d'autorisation écrite (CGU). Pas un échec définitif."
+  access_policy: >-
+    Pas de connexion automatique tant qu'aucune autorisation écrite n'est
+    reçue : un connecteur actif sur ce portail = extraction automatique
+    interdite par la CGU §3.
+  api:
+    kind: "CollectiveAccess / CollectionConnection (SPA React)"
+    search_endpoint: "https://collections.arts-et-metiers.net/ccProxy.ashx"
+    method: "POST"
+    body_template: '{"action":"get","command":"search","query":"and(recordtype=objects;*=TERME)","range":"1-N","fields":"*","responseformat":"json"}'
+    fulltext_field: "*=TERME"
+    sample_counts:
+      "*=engrenage": 344
+      "*=chevrons": 32
+    fields: [objectnumber, title, creator, datebegin, medium, description, dimensions, image]
+  image:
+    proxy: "https://collections.arts-et-metiers.net/ccImageProxy.ashx?filename=/<image>&width=<W>"
+    content_type: "image/jpeg"
+    note: "URL publique seulement ; aucun téléchargement ni ré-hébergement."
+  permalink: "https://collections.arts-et-metiers.net?id=<objectnumber>"
+  coverage_gap: "engrenages à chevrons en bois — fondation 1901, Citroën Hinstin et Cie"
+  coverage_objects:
+    - "00675-0000-"
+    - "02666-0000-"
+    - "03009-0000-"
+    - "04395-0000-"
+  cgu:
+    section: 3
+    quote: >-
+      l'exploration ou l'extraction automatique par tout moyen de contenus ou
+      données du Site est interdite… l'emploi de robots, programmes permettant
+      l'extraction directe de données… demeure strictement interdite.
+    citation_clause: >-
+      Section 1.2 : citation autorisée avec source + lien + copyright (ne lève
+      pas l'interdiction d'extraction automatique de la section 3).
+  outreach:
+    channel: email
+    to: musee-doc@cnam.fr
+    sender: archivist.mnemosyne@gmail.com
+    sent: "2026-12-08"
+    subject: "Mnemosyne — ajouter les images d'archives du Musée des Arts et Métiers (Cnam) à un moteur de recherche"
+    operator_validation: "opérateur « Valide — envoyer »"
+    status: pending
+    helper: "harness/helpers/musee_arts_metiers_outreach.py"
+  not_a_substitute:
+    pop_joconde: >-
+      Aucun objet du Cnam ; les maquettes d'engrenage de Clair Alexandre sont au
+      musée Crozatier (Le Puy-en-Velay) — ne comble pas ce trou.
+  next_steps:
+    on_yes: >-
+      Implémenter le connecteur ccProxy/ccImageProxy (cf.
+      harness/helpers/musee_arts_metiers.py) ; stocker une éventuelle clé au
+      vault (remember) ; passer enabled: true.
+    on_no: "Basculer en failed/archivé (CGU) ; ne pas insister."
+  harness_helper: "harness/helpers/musee_arts_metiers.py"
