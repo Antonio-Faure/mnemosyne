@@ -7,6 +7,7 @@ from mnemosyne.http import HttpClient
 from mnemosyne.models import Protocol, SourceDescriptor
 from mnemosyne.sources.anmt import AnmtConnector
 from mnemosyne.sources.archives_paris import ArchivesParisConnector
+from mnemosyne.sources.capa_cite_architecture import CapaCiteArchitectureConnector
 from mnemosyne.sources.cleveland import ClevelandConnector
 from mnemosyne.sources.contentdm import ContentDmConnector
 from mnemosyne.sources.cooper_hewitt import CooperHewittConnector
@@ -49,6 +50,7 @@ CONNECTORS: dict[str, type[Connector]] = {
     "atlanta": ContentDmConnector,
     "auc": ContentDmConnector,
     "byu": ContentDmConnector,
+    "capa_cite_architecture": CapaCiteArchitectureConnector,
     "carli": ContentDmConnector,
     "cleveland": ClevelandConnector,
     "cooper_hewitt": CooperHewittConnector,

@@ -1,0 +1,90 @@
+id: capa_cite_architecture
+name: "Cité de l'architecture et du patrimoine — Centre d'archives d'architecture contemporaine (CAPA)"
+institution: "Cité de l'architecture et du patrimoine — Centre d'archives d'architecture contemporaine (CAPA), 3 bd Ney, 75018 Paris"
+country: FR
+protocol: iiif
+base_url: https://archiwebture.citedelarchitecture.fr
+auth: none
+license: >-
+  Droits réservés — fonds majoritairement privés (droits de tiers) :
+  réutilisation libre seulement si l'auteur est mort depuis plus de 70 ans,
+  sinon autorisation de l'ayant droit. Citation obligatoire : cote + intitulé
+  exact du fonds + mentions de la fiche du fonds.
+rights: >-
+  Cité de l'architecture et du patrimoine (CAPA) — affichage des informations
+  et de la vignette en lien direct avec le service IIIF de l'institution,
+  aucune copie ni ré-hébergement ; citation obligatoire (cote, intitulé exact
+  du fonds, mentions de la fiche du fonds) ; conditions de reproduction et de
+  réutilisation : https://archiwebture.citedelarchitecture.fr/n/conditions-de-reproduction-et-de-reutilisation/n:177
+enabled: false   # droits restrictifs (fonds privés, autorisation de l'ayant droit) — activer si la politique du projet l'autorise
+rate_limit_per_s: 0.2   # robots.txt : Crawl-delay 5
+priority: 40
+tags: [architecture, france, archives, iiif, keyless, ligeo-archives, hennebique, restricted]
+seeds:
+  # ARKs vérifiés numérisés (manifeste IIIF ouvert, sans Anubis)
+  - "725077"            # BAH 6-C-042
+  - "725081"
+  - "725082"
+  - "725091"
+  - "1026780.1026781"   # 76 IFA 2907/42
+notes: >-
+  Cité de l'architecture et du patrimoine — Centre d'archives d'architecture
+  contemporaine (CAPA), 3 bd Ney, 75018 Paris. Portail
+  https://archiwebture.citedelarchitecture.fr : plateforme Ligeo-Archives /
+  Boscop (visionneuse Monocle, IIIF), ARK NAAN 43435, 50 inventaires
+  (« Archives » = 213 812 réponses ; « Hennebique » = 13 335 réponses dont
+  12 760 dans le fonds BAH, code FRAPN02_BAH). Accès programmatique vérifié
+  (2026-10) : manifeste IIIF Presentation v2 OUVERT et stable par ARK
+  (/ark:/43435/<ark>/manifest, sans Anubis) et IIIF Image API v3 ouvert
+  (<service>/full/max/0/default.jpg ; vignette <service>/square/200,/0/default.jpg,
+  séparateur point pour les ARK composés). Les chemins HTML (recherche,
+  résultats, notices, sitemap, OAI-PMH, recherche de contenu) sont derrière le
+  défi Anubis 1.24 pour le bot et robots.txt interdit les URL de recherche et
+  de résultats avec query string (Crawl-delay 5). Aucune API JSON, OAI-PMH en
+  impasse (« Configuration OAI introuvable »), aucune Collection IIIF.
+  Conséquence : connecteur seed-only (ARKs curatés dans `seeds`), aucun
+  scraping HTML et aucun contournement d'Anubis. Un ARK non numérisé répond
+  la page de notice HTML sur la même URL de manifeste → écarté (aucune image,
+  aucun résultat). Les clés de `metadata` varient selon le fonds (BAH :
+  Fonds, Légende, Type de document, Description physique, Dimensions ; 76 IFA :
+  Contexte, Contenu, Conditionnement…) et le manifeste ne porte aucun champ de
+  licence. SOVAC (trou de couverture 1919-1930) : 2 notices seulement, AUCUN
+  document numérisé — BAH-12-1930-41398 « Bâtiment pour la SOVAC, rue Newton,
+  Paris 16e » (1930, Georges Wybo architecte ; ARK 789942) et 76 IFA 2302/10
+  « Terrasse, n.d. (n° d'affaire 105580) : écrit. » (ARK 637297.789944) ; le
+  portail indique « Il n'y a pas de document numérisé pour ce projet ». La
+  source ne comble donc pas le trou SOVAC en images (voir extra.sovac_gap).
+  Droits restrictifs (fonds privés) : source désactivée en attente de la
+  politique du projet — voir docs/SOURCE-CAPA-CITE-ARCHITECTURE.md.
+extra:
+  ark_naan: "43435"
+  manifest_pattern: "https://archiwebture.citedelarchitecture.fr/ark:/43435/{ark}/manifest"
+  notice_pattern: "https://archiwebture.citedelarchitecture.fr/ark:/43435/{ark}"
+  attribution: "Centre d'archives d'architecture contemporaine"
+  image_size: max
+  thumbnail_pattern: "{service}/square/200,/0/default.jpg"
+  conditions_url: "https://archiwebture.citedelarchitecture.fr/n/conditions-de-reproduction-et-de-reutilisation/n:177"
+  contact_email: "centredarchives@citedelarchitecture.fr"
+  robots_crawl_delay_s: 5
+  search_access: >-
+    Défi Anubis 1.24 + robots.txt Disallow sur les URL de recherche et de
+    résultats avec query string : aucun accès programmatique à la recherche ;
+    seeds curatés résolus via les manifestes IIIF ouverts uniquement.
+  coverage_note: >-
+    Seeds = exemples vérifiés numérisés (fonds Bétons armés Hennebique et
+    76 IFA) ; la recherche n'étant pas accessible programmatiquement, la
+    couverture se limite aux ARKs curatés dans `seeds`.
+  sovac_gap:
+    notices:
+      - ark: "789942"
+        cote: "BAH-12-1930-41398"
+        title: "Bâtiment pour la SOVAC, rue Newton, Paris 16e (1930)"
+      - ark: "637297.789944"
+        cote: "76 IFA 2302/10"
+        title: "Terrasse, n.d. (n° d'affaire 105580) : écrit."
+    digitized: false
+    note: >-
+      Notices FranceArchives rattachées à l'autorité « SOVAC » (6 documents,
+      fonds Bétons armés Hennebique, 1930, Paris) : aucune numérisation sur le
+      portail (« Il n'y a pas de document numérisé pour ce projet »). Le trou
+      de couverture SOVAC 1919-1930 n'est pas comblé par des images.
