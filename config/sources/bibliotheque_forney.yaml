@@ -1,0 +1,121 @@
+id: bibliotheque_forney
+name: "Bibliothèque Forney (Ville de Paris) — affiches publicitaires"
+institution: "Bibliothèque Forney, 1 rue du Figuier, 75004 Paris — Bibliothèques spécialisées et patrimoniales de la Ville de Paris"
+country: FR
+protocol: rest
+base_url: https://bibliotheques-specialisees.paris.fr
+auth: none
+license: "Ville de Paris — « domaine public » (rightsStatement_t = DP) ou « sous droits » (RSVdP) selon la notice"
+rights: "Ville de Paris / Bibl. Forney — mention obligatoire ; affichage direct de l'image depuis le site de l'institution, aucune copie ; page des droits : https://bibliotheques-specialisees.paris.fr/infos-et-services/diffusion-des-images"
+rate_limit_per_s: 1.0
+priority: 60
+tags:
+  - france
+  - paris
+  - poster
+  - affiche
+  - publicite
+  - automobile
+  - citroen
+  - keyless
+  - no-iiif
+  - jsonp
+  - ville-de-paris
+  - bibliotheque-specialisee
+# Une seed = une requête CCL envoyée telle quelle au service de recherche
+# (filtre par défaut : catalogue Forney + documents numérisés). La première
+# seed sert de sonde de santé (`Connector.health`).
+seeds:
+  - "Citroën affiche"
+  - "SOVAC"
+  - "affiche automobile"
+  - "vente à crédit"
+  - "affiche publicitaire"
+notes: >-
+  Bibliothèque Forney, l'un des trois grands conservatoires français de l'affiche
+  avec la BnF : affiches publicitaires (cote AF ..., ex. AF 220683) et
+  périodiques (cote PER ..., ex. PER E142) numérisés, ARK ark:/73873/...
+  Accès 100 % programmatique et sans clé : recherche JSONP publique
+  `/in/rest/searchSVC/jsonp/geoquery` (query CCL, fq Solr, pageNo/pageSize,
+  order, callback), vignette publique `/in/rest/Thumb/image?id=<id>`, et
+  visionneuse publique `/in/imageReader.xhtml?id=<id>&ark=/ark:/<ark>` dont
+  `var pictureList` porte `hiResimage` (source de l'image). PAS de IIIF (les
+  chemins IIIF renvoient la coquille du SPA) → `iiif_id = None`. L'API du SPA
+  (`POST /in/rest/api/search`) exige une signature serveur (`InvalidSession`)
+  et n'est JAMAIS appelée ; aucune page de résultats n'est lue. L'image est
+  affichée directement depuis le site de l'institution (aucune copie, aucun
+  ré-hébergement), mention « Ville de Paris / Bibl. Forney ». Un ARK nu
+  (`ark:/73873`) répond `idDoesNotExist` : un ARK valide porte un suffixe
+  (`ark:/73873/pf0000830484`). robots.txt : `Allow: /` pour `*`, liste de bots
+  IA nommés en `Disallow: /` (notre UA descriptif n'en fait pas partie).
+  COUVERTURE HONNÊTE (comptages vérifiés en direct le 2026-12-17) : Forney
+  numérisé = 44 791 notices, dont 6 917 affiches (`ZMAT:Poster`) ; requête
+  « SOVAC » = 5 notices numérisées, **0 affiche** (aucune affiche SOVAC dans
+  Forney) — ce sont 5 livraisons de la revue « Vendre : tout ce qui concerne la
+  vente et la publicité » (1930-1931, cote PER E142, domaine public) dont
+  l'OCR cite la S.O.V.A.C. (ex. `h::ark:/73873/pf0000553763/1930/n78`, n° 78,
+  1930, 122 pages) ; « Citroën » = 452 notices numérisées dont 12 affiches, et
+  2 seulement sur 1920-1939 (« Citroën : [affiche] », 1928, Pierre Louÿs,
+  `p::usmarcdef_0000830484`, cote AF 220683, RSVdP, et « Exposition des
+  voitures Citroën », 1925, `p::usmarcdef_0000822974`). Endpoints rapportés
+  vérifiés par l'agent navigateur (message du 2026-12-17) ; l'agent codeur n'a
+  pas pu les rejouer (son proxy a répondu 502 sur `/in/rest/searchSVC/...`,
+  robots.txt et la visionneuse restant accessibles).
+extra:
+  search_path: /in/rest/searchSVC/jsonp/geoquery
+  thumb_path: /in/rest/Thumb/image
+  image_reader_path: /in/imageReader.xhtml
+  toc_path: /in/rest/KUModelSVC/TOC
+  oai_path: /in/rest/oai
+  ark_naan: "73873"
+  qtype: ccl
+  default_fq: "LocalisationLimit_s:FOR AND isDigitized_b:true"
+  poster_fq: "ZMAT:Poster"
+  iconography_fq: "documentTypeCluster_s:ClusterIconography"
+  order: score_DESC
+  order_choices: [score_DESC, DateOfPublicationSearch_date_ASC, DateOfPublicationSearch_date_DESC, SortkeyTitle_ASC, SortkeyTitle_DESC, SortkeyAuthor_ASC, SortkeyAuthor_DESC]
+  page_no_start: 1
+  page_size_max: 500
+  image_lookups: 8
+  callback: cb
+  gen: 2
+  fl: "*,score"
+  facets: "true"
+  iiif: false
+  hotlink: true
+  attribution: "Ville de Paris / Bibl. Forney"
+  rights_page: "https://bibliotheques-specialisees.paris.fr/infos-et-services/diffusion-des-images"
+  fields:
+    id: id
+    ark: ark_s
+    ark_fallback: identifier_s
+    title: title_display
+    title_fallback: titleFull_display
+    creator: creator_display
+    date: DateOfPublication
+    reference_code: digitizedCopyCallnumber_t
+    document_type: documentType_s
+    document_type_fallback: ZMAT
+    rights_code: rightsStatement_t
+    rights_holder: rightsHolder_t
+    access_constraint: rightsAccessConstraint_s
+    subjects: subject_t
+    genre: subjectGenre_display
+    note: note_t
+    ocr_highlight: highlight_cd_pageText
+    parent: parent_t
+  license_map:
+    DP: domaine public
+    RSVdP: sous droits
+  counts_2026_12_17:
+    forney_notices: 475826
+    forney_digitized: 44791
+    forney_posters: 6917
+    forney_iconography: 24529
+    sovac_forney_digitized: 5
+    sovac_forney_posters: 0
+    vente_a_credit_forney_digitized: 224
+    credit_automobile_forney_digitized: 740
+    citroen_forney_digitized: 452
+    citroen_forney_posters: 12
+    citroen_forney_posters_1920_1939: 2
