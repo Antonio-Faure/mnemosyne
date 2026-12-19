@@ -19,9 +19,9 @@ navigateur la demande ; la référence est stockée dans le descripteur sous
 `extra.scraping_consent`). Vérifié par
 `tests/test_sources_inventory.py::test_html_sources_carry_scraping_consent`.
 
-- Sources déclarées : **76**
+- Sources déclarées : **78**
 - Sources actives : **63**
-- Sources désactivées : **13**
+- Sources désactivées : **15**
 ## Sources actives (63)
 | albertina | ALBERTINA Sammlungen Online | ALBERTINA (Graphische Sammlung), Wien | AT | iiif | none | varies | ALBERTINA, Wien — beaucoup de domaine public (Gemeinfrei), vérifier sur la fiche |
 | anmt | Archives nationales du monde du travail (Roubaix) | Archives nationales du monde du travail | FR | iiif | none | Réutilisation libre (décision 21 août 2017) | ANMT — réutilisation libre commerciale et non commerciale ; attribution requise (origine + cote + titre du fonds) ; vues « non affichables » (`ligeoRestrictedAccess`) ignorées |
@@ -87,11 +87,12 @@ navigateur la demande ; la référence est stockée dans le descripteur sous
 | yale | Yale University Library Digital Collections | Yale University Library, New Haven | US | iiif | none | varies | Yale University Library — beaucoup de domaine public, vérifier sur la fiche |
 | yale_lux | Yale Collections Discovery (LUX) — IIIF | Yale University (LUX) | INTL | iiif | none | varies | Yale University (LUX) — beaucoup de domaine public (CC0), vérifier sur la fiche ; manifeste unique (pas de Collection IIIF) |
 
-## Sources désactivées (13)
+## Sources désactivées (15)
 
 | id | Source | Institution | Pays | Protocole | Licence | Raison de la désactivation |
 |---|---|---|---|---|---|---|
 | belvedere | Belvedere — Sammlung Online | Österreichische Galerie Belvedere, Wien | AT | iiif | varies | Œuvres sous droit d'auteur (© Bildrecht, Wien) — à confirmer par la politique du projet |
+| capa_cite_architecture | Cité de l'architecture et du patrimoine — Centre d'archives d'architecture contemporaine (CAPA) | Cité de l'architecture et du patrimoine — Centre d'archives d'architecture contemporaine (CAPA), 3 bd Ney, 75018 Paris | FR | iiif | Droits réservés — fonds privés, autorisation de l'ayant droit | Droits restrictifs (fonds privés, droits de tiers) : réutilisation soumise à l'autorisation de l'ayant droit, citation obligatoire ; connecteur seed-only IIIF (aucun scraping HTML, Anubis non contourné) ; SOVAC = 2 fiches non numérisées (0 image) ; désactivée en attente de la politique du projet |
 | cudl | Cambridge Digital Library (CUDL) | Cambridge University Library | GB | iiif | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) | CC BY-NC — usage non commercial |
 | ecodices | e-codices — Virtual Manuscript Library of Switzerland | e-codices (University of Fribourg) | CH | iiif | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) | CC BY-NC — usage non commercial |
 | irht | IRHT — Arca (bibliothèque numérique des manuscrits) | Institut de recherche et d'histoire des textes (IRHT-CNRS) | FR | iiif | varies | Licence variable — CC BY-NC 3.0 sur certains manuscrits ; à confirmer par la politique du projet |
@@ -104,6 +105,7 @@ navigateur la demande ; la référence est stockée dans le descripteur sous
 | vam | Victoria and Albert Museum | Victoria and Albert Museum, London | GB | iiif | varies | V&A Terms and Conditions (restrictif) |
 | vatican | Vatican Library — DigiVatLib | Biblioteca Apostolica Vaticana | VA | iiif | varies | Usage gratuit non commercial d'après le site — à confirmer |
 | wellcome | Wellcome Collection | Wellcome Collection, London | GB | iiif | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) | CC BY-NC — usage non commercial |
+| musee_arts_metiers | Musée des Arts et Métiers (Cnam) — collections techniques (machines, mécanismes, engrenages) | Musée des Arts et Métiers — Cnam | FR | rest | Droits réservés — CGU du portail | Bloquée, en attente d'autorisation écrite (CGU §3 : extraction automatique / robots interdits). Méta API CollectiveAccess (`ccProxy.ashx`) documentée, connecteur inactif. Demande envoyée à musee-doc@cnam.fr le 2026-12-08. |
 
 ## Raccourcis licence
 
@@ -126,7 +128,7 @@ navigateur la demande ; la référence est stockée dans le descripteur sous
   `paris_musees`, `princeton_art_museum`, `rit`, `science_museum_group`, `vanderbilt`, `wellesley`, `wikimedia`,
   `wikimedia_commons_photos`, `yale`, `yale_lux` — la licence est décidée au
   niveau de l'`Asset` à la frontière du connecteur, pas de la source.
-- **Non commercial / restrictif** : `belvedere`, `cudl`, `ecodices`, `irht`,
+- **Non commercial / restrictif** : `belvedere`, `capa_cite_architecture`, `cudl`, `ecodices`, `irht`,
   `mai_saint_etienne`, `musee_orsay`, `musee_petrole_pechelbronn`, `musei_vaticani`, `vam`, `vatican`,
   `wellcome`.
 - **Métadonnées libres, images restrictives** : `pop` — métadonnées sous Licence
