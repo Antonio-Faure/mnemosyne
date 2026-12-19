@@ -27,6 +27,7 @@ from stirrup.core.models import (
     ToolResult,
     ToolUseCountMetadata,
 )
+from stirrup.tools.finish import SIMPLE_FINISH_TOOL
 
 from mnemosyne.agents.mailbox import Mailbox
 from mnemosyne.agents.outcome import AgentOutcome
@@ -352,6 +353,50 @@ class BrowserAgentToolProvider(ToolProvider):
             # make it a plain dir clone of the repo? fall back to no-git helpers
             self.worktree = Path(self.config.data_path) / "agent-workspace" / "helpers-worktree"
 
+    def ask_operator_tool(self) -> Tool:
+        """Finish tool registering a question and parking the task (no wait)."""
+
+        async def ask_exec(p: AskOperatorParams):
+            if self.task_id is None:
+                return _fail(
+                    "aucune tâche ouverte : impossible de questionner l'opérateur"
+                )
+            from mnemosyne.operator.telegram import register_ask
+
+            try:
+                registered = register_ask(
+                    self._db,
+                    agent="browser",
+                    task_id=self.task_id,
+                    question=p.question,
+                    options=[o.model_dump() for o in p.options],
+                    image_url=p.image_url,
+                )
+            except Exception as exc:  # noqa: BLE001 - never break the session
+                return _fail(f"question non enregistrée : {exc}")
+            note = (
+                f"question enregistrée, session en pause (question "
+                f"#{registered['ask_id']}) — la tâche sera réveillée par la "
+                "réponse de l'opérateur."
+            )
+            if registered.get("queued"):
+                note += (
+                    " Une autre question de cet agent est déjà ouverte : "
+                    "celle-ci sera envoyée ensuite."
+                )
+            return _ok(note)
+
+        return Tool(
+            name="ask_operator",
+            description=(
+                "Ask the human operator a multiple-choice question (only for "
+                "blockers no agent can solve). Ends your turn: the question is "
+                "registered and the task is parked until the operator answers."
+            ),
+            parameters=AskOperatorParams,
+            executor=ask_exec,
+        )
+
     async def __aenter__(self):
         return self._tools()
 
@@ -502,33 +547,6 @@ class BrowserAgentToolProvider(ToolProvider):
                 return _fail(f"vault write failed: {exc}")
             return _ok(f"stored '{p.key}' in the vault")
 
-        async def ask_exec(p: AskOperatorParams):
-            if self.task_id is None:
-                return _fail("aucune tâche ouverte : impossible de questionner l'opérateur")
-            from mnemosyne.operator.telegram import ask_operator
-
-            try:
-                response = await ask_operator(
-                    self.config,
-                    self._db,
-                    self.vault_get,
-                    agent="browser",
-                    task_id=self.task_id,
-                    question=p.question,
-                    options=[o.model_dump() for o in p.options],
-                )
-            except Exception as exc:  # noqa: BLE001 - never break the session
-                return _fail(f"question non enregistrée : {exc}")
-            if response.get("status") != "answered":
-                return _fail(
-                    f"pas de réponse de l'opérateur ({response.get('status')}) : "
-                    + str(response.get("error") or "réessaie ou abstiens-toi.")
-                )
-            return _ok(
-                f"réponse de l'opérateur à #{response['ask_id']} : "
-                f"{response.get('answer')} — continue avec cette réponse."
-            )
-
         async def wait_email_exec(p: WaitForEmailParams):
             if self.task_id is None:
                 return _fail("aucune tâche ouverte : impossible d'attendre un email")
@@ -569,10 +587,6 @@ class BrowserAgentToolProvider(ToolProvider):
                  parameters=RememberParams, executor=remember_exec),
             Tool(name="send_message", description="Message the coder agent.",
                  parameters=SendMessageParams, executor=send_exec),
-            Tool(name="ask_operator",
-                 description=("Ask the human operator a multiple-choice question (only for "
-                              "blockers no agent can solve). Ends your turn until the answer."),
-                 parameters=AskOperatorParams, executor=ask_exec),
             Tool(name="wait_for_email",
                  description=("Park this task until a matching email arrives (expected sender "
                               "and/or reply to the message you sent). Ends your turn; the "
@@ -603,9 +617,11 @@ async def run_browser_agent(
     )
     skills = _load_skills(provider.repo)
     source_finish = mission_finish_tools(config, mailbox.db, task_id)
-    finish_args = (
-        {"finish_tool": source_finish} if source_finish is not None else {}
-    )
+    finish_tools = [SIMPLE_FINISH_TOOL, provider.ask_operator_tool()]
+    if source_finish is not None:
+        finish_tools.extend(
+            tool for tool in source_finish if tool.name != "finish"
+        )
     agent = Agent(
         client=client,
         name="browser_agent",
@@ -617,8 +633,8 @@ async def run_browser_agent(
             skills=skills,
         ),
         tools=[watch_provider(provider, provider.progress, "navigateur")],
+        finish_tool=finish_tools,
         max_turns=max_turns or config.agents.max_turns,
-        **finish_args,
     )
     out_dir = config.root / config.agents.output_dir
     ensure_dir(out_dir)

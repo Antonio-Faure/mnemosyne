@@ -152,6 +152,59 @@ class DevToolProvider(ToolProvider):
         if self.journal:
             self.journal.append(message, level="warn", source="dev")
 
+    def ask_operator_tool(self) -> Tool:
+        """Finish tool registering a question and parking the task (no wait)."""
+
+        async def ask_exec(p: AskOperatorParams):
+            if self.mailbox is None:
+                return _fail(
+                    "aucune boîte de messages : impossible de questionner l'opérateur"
+                )
+            if self.task_id is None:
+                return _fail(
+                    "aucune tâche ouverte : impossible de questionner l'opérateur"
+                )
+            from mnemosyne.operator.telegram import register_ask
+
+            try:
+                registered = register_ask(
+                    self.mailbox.db,
+                    agent="coder",
+                    task_id=self.task_id,
+                    question=p.question,
+                    options=[o.model_dump() for o in p.options],
+                    image_url=p.image_url,
+                )
+            except Exception as exc:  # noqa: BLE001 - never break the session
+                return _fail(f"question non enregistrée : {exc}")
+            note = (
+                f"question enregistrée, session en pause (question "
+                f"#{registered['ask_id']}) — la tâche sera réveillée par la "
+                "réponse de l'opérateur."
+            )
+            if registered.get("queued"):
+                note += (
+                    " Une autre question de cet agent est déjà ouverte : "
+                    "celle-ci sera envoyée ensuite."
+                )
+            return _ok(note)
+
+        return Tool(
+            name="ask_operator",
+            description=(
+                "Ask the human operator a multiple-choice question. The operator "
+                "is NOT a routine validator: only a real doubt about the course "
+                "of action, a human asking for a human contact, a policy decision "
+                "(licence, money, ethics, private data) or a human blocker "
+                "(captcha, identity check). Never to approve sending an email, "
+                "opening a PR, running tests or a routine action. Ends your turn: "
+                "the question is registered and the task is parked until the "
+                "operator answers."
+            ),
+            parameters=AskOperatorParams,
+            executor=ask_exec,
+        )
+
     # ── tools ────────────────────────────────────────────────────────────
     def _tools(self) -> list[Tool]:
         async def list_exec(p: DirParam):
@@ -346,35 +399,6 @@ class DevToolProvider(ToolProvider):
                 return _fail(str(exc))
             return _ok(f"message #{mid} envoyé (tâche #{self.task_id})")
 
-        async def ask_exec(p: AskOperatorParams):
-            if self.mailbox is None or self.task_id is None:
-                return _fail("aucune tâche ouverte : impossible de questionner l'opérateur")
-            if self.app_config is None:
-                return _fail("canal opérateur indisponible")
-            from mnemosyne.operator.telegram import ask_operator
-
-            try:
-                response = await ask_operator(
-                    self.app_config,
-                    self.mailbox.db,
-                    self.vault_get,
-                    agent="coder",
-                    task_id=self.task_id,
-                    question=p.question,
-                    options=[o.model_dump() for o in p.options],
-                )
-            except Exception as exc:  # noqa: BLE001 - never break the session
-                return _fail(f"question non enregistrée : {exc}")
-            if response.get("status") != "answered":
-                return _fail(
-                    f"pas de réponse de l'opérateur ({response.get('status')}) : "
-                    + str(response.get("error") or "réessaie ou abstiens-toi.")
-                )
-            return _ok(
-                f"réponse de l'opérateur à #{response['ask_id']} : "
-                f"{response.get('answer')} — continue avec cette réponse."
-            )
-
         tools = [
             Tool(name="list_files", description="List files in a directory.",
                  parameters=DirParam, executor=list_exec),
@@ -408,21 +432,6 @@ class DevToolProvider(ToolProvider):
                     description="Message the browser agent.",
                     parameters=SendMessageParam,
                     executor=send_exec,
-                )
-            )
-            tools.append(
-                Tool(
-                    name="ask_operator",
-                    description=(
-                        "Ask the human operator a multiple-choice question. The operator "
-                        "is NOT a routine validator: only a real doubt about the course "
-                        "of action, a human asking for a human contact, a policy decision "
-                        "(licence, money, ethics, private data) or a human blocker "
-                        "(captcha, identity check). Never to approve sending an email, "
-                        "opening a PR, running tests or a routine action. Ends your turn."
-                    ),
-                    parameters=AskOperatorParams,
-                    executor=ask_exec,
                 )
             )
         return tools

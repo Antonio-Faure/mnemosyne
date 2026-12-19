@@ -123,7 +123,7 @@ def _ok(text: str) -> ToolResult:
     return ToolResult[ToolUseCountMetadata](content=text)
 
 
-async def test_every_browser_tool_goes_through_the_single_watch(config, monkeypatch):
+async def test_every_browser_tool_goes_through_the_single_watch(config):
     """One funnel for both agents: the browser provider is wrapped as a whole,
     not tool by tool by hand (the old per-tool copy covered 3 tools out of 7)."""
     pytest.importorskip("stirrup")
@@ -141,14 +141,8 @@ async def test_every_browser_tool_goes_through_the_single_watch(config, monkeypa
     )
     from mnemosyne.agents.mailbox import Mailbox
     from mnemosyne.db import Database
-    from mnemosyne.operator.models import AskOperatorParams, WaitForEmailParams
+    from mnemosyne.operator.models import WaitForEmailParams
 
-    async def fake_ask(*args, **kwargs):
-        return {"ask_id": "test-ask", "status": "answered", "answer": "A"}
-
-    monkeypatch.setattr(
-        "mnemosyne.operator.telegram.ask_operator", fake_ask
-    )
     db = Database(config.db_file())
     provider = BrowserAgentToolProvider(config, Mailbox(db))
     try:
@@ -158,10 +152,11 @@ async def test_every_browser_tool_goes_through_the_single_watch(config, monkeypa
         tools = {t.name: t for t in await wrapped.__aenter__()}
         expected = {
             "browser", "list_helpers", "read_helper", "write_helper",
-            "publish_helpers", "remember", "send_message", "ask_operator",
+            "publish_helpers", "remember", "send_message",
             "wait_for_email",
         }
         assert set(tools) == expected
+        assert "ask_operator" not in tools
         params = {
             "browser": BrowserCodeParams(code="pass"),
             "list_helpers": EmptyParams(),
@@ -170,9 +165,6 @@ async def test_every_browser_tool_goes_through_the_single_watch(config, monkeypa
             "publish_helpers": PublishParams(summary="test"),
             "send_message": SendMessageParams(to="coder", body="hello"),
             "remember": RememberParams(key="pytest_probe", value="v"),
-            "ask_operator": AskOperatorParams(
-                question="?", options=[{"label": "A"}, {"label": "B"}]
-            ),
             "wait_for_email": WaitForEmailParams(from_address="person@example.org"),
         }
         for name, p in params.items():

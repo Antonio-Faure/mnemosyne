@@ -1,4 +1,10 @@
-"""Shared parameter models for the operator question tool (both agents)."""
+"""Shared parameter models for the operator question finish tools (all agents).
+
+`AskOperatorParams` is shared by coder, browser and resolver. Calling the
+`ask_operator` finish tool registers the question without waiting and ends the
+activation: the task is parked until the operator answers, while the worker is
+immediately free for another task.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +19,12 @@ class OperatorOption(BaseModel):
 
 
 class AskOperatorParams(BaseModel):
-    question: str = Field(description="The question for the human operator")
+    question: str = Field(
+        description=(
+            "The question for the human operator. Registering it ends this "
+            "turn and parks the task until the operator answers."
+        )
+    )
     options: list[OperatorOption] = Field(
         min_length=2, max_length=6, description="2-6 answer choices"
     )

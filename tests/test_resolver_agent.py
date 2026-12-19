@@ -1785,11 +1785,10 @@ def test_probe_source_detects_a_iiif_manifest(config, monkeypatch):
         db.close()
 
 
-def test_operator_review_is_tied_to_the_image_the_operator_saw(config, monkeypatch):
-    async def fake_ask(*args, **kwargs):
-        return {"ask_id": "ask-1", "status": "answered", "answer": "Valide"}
+def test_operator_review_is_tied_to_the_image_the_operator_saw(config):
+    from mnemosyne.operator import telegram
+    from mnemosyne.operator.models import AskOperatorParams
 
-    monkeypatch.setattr("mnemosyne.resolver.agent.ask_operator", fake_ask)
     db = _db(config)
     try:
         task_id = _seed_task(db, config)
@@ -1802,20 +1801,12 @@ def test_operator_review_is_tied_to_the_image_the_operator_saw(config, monkeypat
             image_context="image courante",
             asset_id="asset-new",
         )
-        db.create_ask(
-            "ask-1",
-            task_id,
-            "resolver",
-            "Valide cette image ?",
-            [{"label": "Valide"}, {"label": "Refuse"}],
-            image_url="https://example.org/old.jpg",
-        )
         provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
-        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
-        from mnemosyne.operator.models import AskOperatorParams
-
+        assert "ask_operator" not in {
+            tool.name for tool in asyncio.run(provider.__aenter__())
+        }
         result = asyncio.run(
-            tools["ask_operator"].executor(
+            provider.ask_operator_tool().executor(
                 AskOperatorParams(
                     question="Valide cette image ?",
                     options=[{"label": "Valide"}, {"label": "Refuse"}],
@@ -1824,12 +1815,31 @@ def test_operator_review_is_tied_to_the_image_the_operator_saw(config, monkeypat
             )
         )
         assert result.success is True
+        ask = db.pending_asks_for(task_id)[0]
+        assert ask["image_url"] == "https://example.org/old.jpg"
+        assert db.latest_resolver_review(task_id) is None
+
+        order = telegram.handle_update(
+            db,
+            "resolver",
+            {
+                "callback_query": {
+                    "id": "cb1",
+                    "data": f"q:{ask['id']}:0",
+                    "message": {"chat": {"id": 42}},
+                }
+            },
+        )
+        assert order["kind"] == "answered"
+        # The next activation records the verdict tied to the image shown.
+        resumed = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(resumed.__aenter__())}
         review = db.latest_resolver_review(task_id)
         assert review["decision"] == "valide"
         assert review["image_url"] == "https://example.org/old.jpg"
         assert review["asset_id"] is None
+        assert len(db.list_resolver_reviews(task_id)) == 1
 
-        db.answer_ask("ask-1", "Valide")
         verdict = asyncio.run(
             tools["record_result"].executor(
                 RecordResultParams(status="match", asset_id="asset-new")
@@ -1837,6 +1847,70 @@ def test_operator_review_is_tied_to_the_image_the_operator_saw(config, monkeypat
         )
         assert verdict.success is False
         assert "autre image" in verdict.content
+    finally:
+        db.close()
+
+
+def test_resolver_ask_operator_is_a_finish_tool(config):
+    from mnemosyne.operator.models import AskOperatorParams
+
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        ordinary = {tool.name for tool in asyncio.run(provider.__aenter__())}
+        assert "ask_operator" not in ordinary
+        tool = provider.ask_operator_tool()
+        assert tool.name == "ask_operator"
+        assert tool.parameters is AskOperatorParams
+    finally:
+        db.close()
+
+
+def test_calling_ask_operator_parks_the_task_and_frees_the_next_task(config):
+    from mnemosyne.operator import telegram
+    from mnemosyne.operator.models import AskOperatorParams
+
+    db = _db(config)
+    try:
+        parked_task = _seed_task(db, config)
+        other_task = db.enqueue_task("resolver", "illustrate another sentence")
+        db.set_task_status(other_task, "running", agent="resolver")
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=parked_task)
+        result = asyncio.run(
+            provider.ask_operator_tool().executor(
+                AskOperatorParams(
+                    question="Valide ce candidat ?",
+                    options=[{"label": "Valide"}, {"label": "Refuse"}],
+                )
+            )
+        )
+        assert result.success is True
+        assert "question enregistrée" in result.content
+        assert "session en pause" in result.content
+        pending = db.pending_asks_for(parked_task)
+        assert len(pending) == 1
+        assert "ask_operator" not in {
+            tool.name for tool in asyncio.run(provider.__aenter__())
+        }
+
+        nxt = db.next_task(agents=("resolver",))
+        assert nxt is not None and nxt["id"] == other_task
+
+        order = telegram.handle_update(
+            db,
+            "resolver",
+            {
+                "callback_query": {
+                    "id": "cb1",
+                    "data": f"q:{pending[0]['id']}:0",
+                    "message": {"chat": {"id": 42}},
+                }
+            },
+        )
+        assert order["kind"] == "answered"
+        nxt = db.next_task(agents=("resolver",))
+        assert nxt is not None and nxt["id"] == parked_task
     finally:
         db.close()
 

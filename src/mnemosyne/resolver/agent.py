@@ -38,7 +38,7 @@ from mnemosyne.http import HttpClient, domain_of
 from mnemosyne.journal import Journal
 from mnemosyne.logger import get_logger
 from mnemosyne.operator.models import AskOperatorParams
-from mnemosyne.operator.telegram import ask_operator
+from mnemosyne.operator.telegram import register_ask
 from mnemosyne.resolver.decision import (
     DecisionClient,
     DecisionError,
@@ -666,10 +666,78 @@ class ResolverToolProvider(ToolProvider):
         self.db.update_task_payload(self.task_id, payload)
 
     async def __aenter__(self):
+        self._sync_operator_reviews()
         return self._tools()
 
     async def __aexit__(self, *exc):
         return None
+
+    def _sync_operator_reviews(self) -> None:
+        """Record reviews for operator answers received while the task was parked.
+
+        `ask_operator` only registers the question and ends the turn. The
+        operator's answer comes back as a mailbox message on the next
+        activation; each answered validation question is tied to the image the
+        operator actually saw, exactly like the former synchronous tool. The
+        sync is idempotent (one review per ask_id).
+        """
+        if self.task_id is None:
+            return
+        try:
+            reviews = self.db.list_resolver_reviews(self.task_id)
+        except Exception:  # noqa: BLE001 - never break the session
+            return
+        reviewed = {
+            str(review.get("ask_id") or "")
+            for review in reviews
+            if review.get("ask_id")
+        }
+        for ask in self.db.list_asks("answered"):
+            if int(ask.get("task_id") or 0) != self.task_id:
+                continue
+            ask_id = str(ask.get("id") or "")
+            if not ask_id or ask_id in reviewed:
+                continue
+            answer = str(ask.get("answer") or "")
+            lowered = answer.strip().lower()
+            decision = (
+                "valide"
+                if lowered.startswith("valide")
+                else "refuse"
+                if lowered.startswith("refuse")
+                else "ambigu"
+                if lowered.startswith("ambigu")
+                else None
+            )
+            if decision is None:
+                continue
+            illustration = self.db.get_resolver_illustration_for_task(self.task_id)
+            if illustration is None:
+                continue
+            shown_url = str(ask.get("image_url") or "") or None
+            current_url = str(illustration.get("image_url") or "") or None
+            same_image = (
+                shown_url is None
+                or normalise_image_url(shown_url)
+                == normalise_image_url(current_url or "")
+            )
+            asset_id = (
+                str(illustration.get("asset_id") or "") or None
+                if same_image
+                else None
+            )
+            try:
+                self.db.record_resolver_review(
+                    self.task_id,
+                    ask_id=ask_id,
+                    decision=decision,
+                    asset_id=asset_id,
+                    image_url=shown_url or current_url,
+                    notes=answer[:1000],
+                )
+                reviewed.add(ask_id)
+            except Exception:  # noqa: BLE001 - the answer must still reach the agent
+                log.warning("review not recorded for task #%s", self.task_id)
 
     def _payload(self) -> dict[str, Any]:
         if self.task_id is None:
@@ -873,6 +941,53 @@ class ResolverToolProvider(ToolProvider):
             ),
             parameters=WaitForSourcesParams,
             executor=self.wait_for_sources,
+        )
+
+    def ask_operator_tool(self) -> Tool:
+        """Finish tool that registers an operator question and parks the task.
+
+        Calling it ends the current activation; the worker is free for another
+        task, the stored question waits in `operator_asks` and is delivered by
+        the Telegram sender. The answer later wakes the task through the mailbox.
+        """
+
+        async def ask_exec(p: AskOperatorParams):
+            if self.task_id is None:
+                return _fail("aucune session resolver ouverte")
+            try:
+                registered = register_ask(
+                    self.db,
+                    agent="resolver",
+                    task_id=self.task_id,
+                    question=p.question,
+                    options=[o.model_dump() for o in p.options],
+                    image_url=p.image_url,
+                )
+            except Exception as exc:  # noqa: BLE001 - never break the session
+                return _fail(f"question non enregistrée : {exc}")
+            note = (
+                f"question enregistrée, session en pause (question "
+                f"#{registered['ask_id']}) — la tâche sera réveillée par la "
+                "réponse de l'opérateur."
+            )
+            if registered.get("queued"):
+                note += (
+                    " Une autre question de cet agent est déjà ouverte : "
+                    "celle-ci sera envoyée ensuite."
+                )
+            return _ok(note)
+
+        return Tool(
+            name="ask_operator",
+            description=(
+                "Ask the human operator a multiple-choice question (candidate "
+                "validation, ambiguity). The operator is not a routine validator: "
+                "asking for a human judgement on a candidate is fine, asking to "
+                "approve an execution step is not. Ends your turn: the question "
+                "is registered and the task is parked until the operator answers."
+            ),
+            parameters=AskOperatorParams,
+            executor=ask_exec,
         )
 
     async def _inspect_catalog_asset(
@@ -2310,6 +2425,7 @@ class ResolverToolProvider(ToolProvider):
         async def record_result_exec(p: RecordResultParams):
             if self.task_id is None:
                 return _fail("aucune session resolver ouverte")
+            self._sync_operator_reviews()
             illustration = None
             asset_id = None
             if p.status in ("match", "partial"):
@@ -2381,73 +2497,6 @@ class ResolverToolProvider(ToolProvider):
             except Exception as exc:  # noqa: BLE001
                 return _fail(f"résultat non enregistré : {exc}")
             return _ok(f"résultat enregistré : {p.status}")
-
-        async def ask_exec(p: AskOperatorParams):
-            if self.task_id is None:
-                return _fail("aucune session resolver ouverte")
-            try:
-                response = await ask_operator(
-                    self.config,
-                    self.db,
-                    self.vault_get,
-                    agent="resolver",
-                    task_id=self.task_id,
-                    question=p.question,
-                    options=[o.model_dump() for o in p.options],
-                    image_url=p.image_url,
-                )
-            except Exception as exc:  # noqa: BLE001 - never break the session
-                return _fail(f"question non enregistrée : {exc}")
-            if response.get("status") != "answered":
-                return _fail(
-                    f"pas de réponse de l'opérateur ({response.get('status')}) : "
-                    + str(response.get("error") or "réessaie ou abstiens-toi.")
-                )
-            answer = str(response.get("answer") or "")
-            lowered = answer.strip().lower()
-            decision = (
-                "valide"
-                if lowered.startswith("valide")
-                else "refuse"
-                if lowered.startswith("refuse")
-                else "ambigu"
-                if lowered.startswith("ambigu")
-                else None
-            )
-            illustration = (
-                self.db.get_resolver_illustration_for_task(self.task_id)
-                if decision
-                else None
-            )
-            if decision and illustration:
-                try:
-                    ask = self.db.get_ask(str(response.get("ask_id") or "")) or {}
-                    shown_url = str(ask.get("image_url") or "") or None
-                    current_url = str(illustration.get("image_url") or "") or None
-                    same_image = (
-                        shown_url is None
-                        or normalise_image_url(shown_url)
-                        == normalise_image_url(current_url or "")
-                    )
-                    asset_id = (
-                        str(illustration.get("asset_id") or "") or None
-                        if same_image
-                        else None
-                    )
-                    self.db.record_resolver_review(
-                        self.task_id,
-                        ask_id=str(response.get("ask_id") or ""),
-                        decision=decision,
-                        asset_id=asset_id,
-                        image_url=shown_url or current_url,
-                        notes=answer[:1000],
-                    )
-                except Exception:  # noqa: BLE001 - the answer must still reach the agent
-                    log.warning("review not recorded for task #%s", self.task_id)
-            return _ok(
-                f"réponse de l'opérateur à #{response['ask_id']} : "
-                f"{response.get('answer')} — continue avec cette réponse."
-            )
 
         return [
             Tool(
@@ -2629,17 +2678,6 @@ class ResolverToolProvider(ToolProvider):
                 parameters=RecordResultParams,
                 executor=record_result_exec,
             ),
-            Tool(
-                name="ask_operator",
-                description=(
-                    "Ask the human operator a multiple-choice question (candidate "
-                    "validation, ambiguity). The operator is not a routine validator: "
-                    "asking for a human judgement on a candidate is fine, asking to "
-                    "approve an execution step is not. Ends your turn until the answer."
-                ),
-                parameters=AskOperatorParams,
-                executor=ask_exec,
-            ),
         ]
 
 
@@ -2711,7 +2749,11 @@ async def run_resolver_agent(
             name="mnemosyne_resolver",
             system_prompt=system_prompt,
             tools=[watched],
-            finish_tool=[SIMPLE_FINISH_TOOL, provider.wait_for_sources_tool()],
+            finish_tool=[
+                SIMPLE_FINISH_TOOL,
+                provider.wait_for_sources_tool(),
+                provider.ask_operator_tool(),
+            ],
             max_turns=max_turns or config.resolver.max_turns,
         )
         out_dir = config.root / config.agents.output_dir

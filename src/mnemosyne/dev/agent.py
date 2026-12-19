@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 
 from stirrup import Agent
+from stirrup.tools.finish import SIMPLE_FINISH_TOOL
 
 from mnemosyne.agents.outcome import AgentOutcome
 from mnemosyne.agents.progress import ProgressWatch, watch_provider
@@ -99,9 +100,11 @@ async def run_dev_agent(
         )
         watched = watch_provider(provider, progress, "codeur")
         source_finish = mission_finish_tools(config, watch_db, task_id)
-        finish_args = (
-            {"finish_tool": source_finish} if source_finish is not None else {}
-        )
+        finish_tools = [SIMPLE_FINISH_TOOL, provider.ask_operator_tool()]
+        if source_finish is not None:
+            finish_tools.extend(
+                tool for tool in source_finish if tool.name != "finish"
+            )
         agent = Agent(
             client=client,
             name="mnemosyne_dev",
@@ -111,8 +114,8 @@ async def run_dev_agent(
                 name=config.identity.agent_name,
             ),
             tools=[watched],
+            finish_tool=finish_tools,
             max_turns=max_turns or config.dev.max_turns,
-            **finish_args,
         )
         out_dir = config.root / config.agents.output_dir
         ensure_dir(out_dir)

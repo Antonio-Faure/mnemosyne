@@ -28,18 +28,24 @@ from mnemosyne.dev.tools import DevToolProvider  # noqa: E402
 
 def test_coder_has_no_homemade_finish_tool(config, tmp_path):
     provider = DevToolProvider(tmp_path, config.dev, None)
-    assert "task_done" not in {t.name for t in provider._tools()}
+    names = {t.name for t in provider._tools()}
+    assert "task_done" not in names
+    assert "ask_operator" not in names
+    assert "finish_source" not in names
     assert not hasattr(provider, "finish_tool")
-    assert "finish_source" not in {t.name for t in provider._tools()}
+    assert provider.ask_operator_tool().name == "ask_operator"
 
 
 def test_browser_has_no_homemade_finish_tool(config):
     db = Database(config.db_file())
     try:
         provider = BrowserAgentToolProvider(config, Mailbox(db))
-        assert "task_done" not in {t.name for t in provider._tools()}
+        names = {t.name for t in provider._tools()}
+        assert "task_done" not in names
+        assert "ask_operator" not in names
+        assert "finish_source" not in names
         assert not hasattr(provider, "finish_tool")
-        assert "finish_source" not in {t.name for t in provider._tools()}
+        assert provider.ask_operator_tool().name == "ask_operator"
     finally:
         db.close()
 
@@ -54,11 +60,12 @@ def test_prompts_name_the_native_finish_tool():
         assert "task_done" not in text, f"{name} still mentions task_done"
 
 
-def test_resolver_wait_for_sources_is_a_second_finish_tool(config):
-    """The resolver must stop cleanly while its sources are being built."""
+def test_resolver_wait_for_sources_and_ask_operator_are_finish_tools(config):
+    """The resolver stops cleanly for sources and parks its operator question."""
     from stirrup import Agent
     from stirrup.tools.finish import SIMPLE_FINISH_TOOL
 
+    from mnemosyne.operator.models import AskOperatorParams
     from mnemosyne.resolver.agent import ResolverToolProvider
 
     class FakeClient:
@@ -69,14 +76,27 @@ def test_resolver_wait_for_sources_is_a_second_finish_tool(config):
         task = db.enqueue_task("resolver", "wait for a source")
         db.set_task_status(task, "running", agent="resolver")
         provider = ResolverToolProvider(config, Mailbox(db), task_id=task)
-        assert "wait_for_sources" not in {tool.name for tool in provider._tools()}
+        names = {tool.name for tool in provider._tools()}
+        assert "wait_for_sources" not in names
+        assert "ask_operator" not in names
+        ask_tool = provider.ask_operator_tool()
+        assert ask_tool.name == "ask_operator"
+        assert ask_tool.parameters is AskOperatorParams
         agent = Agent(
             client=FakeClient(),
             name="resolver_finish_test",
             tools=[],
-            finish_tool=[SIMPLE_FINISH_TOOL, provider.wait_for_sources_tool()],
+            finish_tool=[
+                SIMPLE_FINISH_TOOL,
+                provider.wait_for_sources_tool(),
+                ask_tool,
+            ],
         )
-        assert set(agent.finish_tools) == {"finish", "wait_for_sources"}
+        assert set(agent.finish_tools) == {
+            "finish",
+            "wait_for_sources",
+            "ask_operator",
+        }
     finally:
         db.close()
 
@@ -174,7 +194,8 @@ def test_coder_gets_finish_source_only_on_a_source_mission(config, monkeypatch):
                 config, "mission ordinaire", mailbox=mailbox, task_id=ordinary
             )
         )
-        assert "finish_tool" not in captured[-1]
+        tools = captured[-1]["finish_tool"]
+        assert [tool.name for tool in tools] == ["finish", "ask_operator"]
 
         asyncio.run(
             dev_agent.run_dev_agent(
@@ -182,8 +203,12 @@ def test_coder_gets_finish_source_only_on_a_source_mission(config, monkeypatch):
             )
         )
         tools = captured[-1]["finish_tool"]
-        assert [tool.name for tool in tools] == ["finish", "finish_source"]
-        assert tools[1].parameters is FinishSourceParams
+        assert [tool.name for tool in tools] == [
+            "finish",
+            "ask_operator",
+            "finish_source",
+        ]
+        assert tools[2].parameters is FinishSourceParams
     finally:
         db.close()
 
@@ -214,7 +239,8 @@ def test_browser_gets_finish_source_only_on_a_source_mission(config, monkeypatch
                 config, "mission ordinaire", mailbox=mailbox, task_id=ordinary
             )
         )
-        assert "finish_tool" not in captured[-1]
+        tools = captured[-1]["finish_tool"]
+        assert [tool.name for tool in tools] == ["finish", "ask_operator"]
 
         asyncio.run(
             browser_agent.run_browser_agent(
@@ -222,7 +248,43 @@ def test_browser_gets_finish_source_only_on_a_source_mission(config, monkeypatch
             )
         )
         tools = captured[-1]["finish_tool"]
-        assert [tool.name for tool in tools] == ["finish", "finish_source"]
-        assert tools[1].parameters is FinishSourceParams
+        assert [tool.name for tool in tools] == [
+            "finish",
+            "ask_operator",
+            "finish_source",
+        ]
+        assert tools[2].parameters is FinishSourceParams
+    finally:
+        db.close()
+
+
+def test_resolver_gets_finish_wait_and_ask_tools(config, monkeypatch):
+    from mnemosyne.resolver import agent as resolver_agent
+
+    captured: list[dict] = []
+    monkeypatch.setattr(resolver_agent, "Agent", _capturing_agent(captured))
+    monkeypatch.setattr(
+        resolver_agent, "build_agent_client", lambda *a, **k: _FakeClient()
+    )
+    monkeypatch.setattr(resolver_agent, "persist_session", lambda *a, **k: None)
+    monkeypatch.setattr(resolver_agent, "cache_base_dir", lambda *a, **k: None)
+    monkeypatch.setattr(
+        resolver_agent, "watch_provider", lambda provider, watch, label: provider
+    )
+
+    db = Database(config.db_file())
+    try:
+        task = db.enqueue_task("resolver", "mission")
+        asyncio.run(
+            resolver_agent.run_resolver_agent(
+                config, "mission", mailbox=Mailbox(db), task_id=task
+            )
+        )
+        tools = captured[-1]["finish_tool"]
+        assert [tool.name for tool in tools] == [
+            "finish",
+            "wait_for_sources",
+            "ask_operator",
+        ]
     finally:
         db.close()

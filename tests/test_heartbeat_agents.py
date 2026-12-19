@@ -82,6 +82,67 @@ async def test_coder_worker_runs_one_pending_message(config, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_operator_question_parks_task_frees_queue_and_resumes_on_answer(
+    config, monkeypatch
+):
+    """Integration: registered question parks task 1, task 2 runs, answer wakes 1."""
+    from mnemosyne.operator import telegram
+
+    calls: list[tuple[int, str]] = []
+    asks: list[str] = []
+
+    async def fake_coder(
+        cfg, task, mailbox, journal, vault_get, task_id=None, max_turns=None, **kwargs
+    ):
+        calls.append((task_id, task))
+        if task_id == 1 and len(asks) == 0:
+            response = telegram.register_ask(
+                mailbox.db,
+                agent="coder",
+                task_id=task_id,
+                question="Valide ?",
+                options=[{"label": "Oui"}, {"label": "Non"}],
+            )
+            asks.append(response["ask_id"])
+            return AgentOutcome(finish="question enregistrée")
+        return AgentOutcome(finish="ok")
+
+    monkeypatch.setitem(supervisor._RUNNERS, "coder", fake_coder)
+    ctx = _ctx(config)
+    try:
+        ctx.engine.db.enqueue_task("coder", "tâche un")
+        ctx.engine.db.enqueue_task("coder", "tâche deux")
+
+        await handle_agency(ctx, Job(kind="agency", payload={}))
+        assert ctx.engine.db.get_task(1)["status"] == "running"
+        assert ctx.engine.db.get_task(2)["status"] == "pending"
+        assert len(ctx.engine.db.pending_asks_for(1)) == 1
+
+        await handle_agency(ctx, Job(kind="agency", payload={}))
+        assert calls[-1][0] == 2
+        assert ctx.engine.db.get_task(2)["status"] == "done"
+        assert ctx.engine.db.get_task(1)["status"] == "running"
+
+        telegram.handle_update(
+            ctx.engine.db,
+            "coder",
+            {
+                "callback_query": {
+                    "id": "cb1",
+                    "data": f"q:{asks[0]}:0",
+                    "message": {"chat": {"id": 42}},
+                }
+            },
+        )
+        await handle_agency(ctx, Job(kind="agency", payload={}))
+        assert calls[-1][0] == 1
+        assert "Oui" in calls[-1][1]
+        assert ctx.engine.db.get_task(1)["status"] == "done"
+    finally:
+        await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
 async def test_coder_and_warmup_workers_run_together(config, monkeypatch):
     import asyncio
 

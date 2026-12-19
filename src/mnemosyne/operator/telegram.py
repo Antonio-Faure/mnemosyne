@@ -291,94 +291,58 @@ async def send_ask(config: Config, agent: str, ask: dict, vault_get) -> tuple[st
     return chat_id, last_message_id
 
 
-async def _wait_for_ask(
-    db: Database, ask_id: str, task_id: int, agent: str
-) -> dict[str, Any]:
-    """Wait for one registered question; consume its answer exactly once."""
-    while True:
-        ask = db.get_ask(ask_id)
-        if ask is None:
-            return {"ask_id": ask_id, "status": "missing", "answer": None}
-        if ask.get("status") == "answered":
-            answer = str(ask.get("answer") or "")
-            # The listener posted the answer into the mailbox. This synchronous
-            # tool consumes it, so the supervisor must not inject it again at
-            # the next activation.
-            for message in reversed(db.pending_task_messages(task_id, agent)):
-                if message.get("sender") == OPERATOR and message.get("body") == answer:
-                    db.mark_message(
-                        int(message["id"]),
-                        status="handled",
-                        note="réponse consommée par l'agent (ask_operator synchrone)",
-                    )
-                    break
-            return {"ask_id": ask_id, "status": "answered", "answer": answer}
-        if ask.get("status") not in ("pending", None, ""):
-            return {"ask_id": ask_id, "status": str(ask.get("status")), "answer": None}
-        await asyncio.sleep(0.5)
-
-
-async def ask_operator(
-    config: Config,
+def register_ask(
     db: Database,
-    vault_get,
     *,
     agent: str,
     task_id: int,
     question: str,
     options: list[dict[str, Any]],
     image_url: str | None = None,
-    wait: bool = True,
 ) -> dict[str, Any]:
-    """Register a question and, by default, WAIT for the operator's answer.
+    """Register an operator question without waiting; the task is parked.
 
-    The call is synchronous for the agent: the tool does not return until the
-    operator answers, so the agent sees the answer in the same turn. There is
-    **one open question per agent type**: a second task of the same agent waits
-    until the first question is answered, then registers its own. Different
-    agents have different bots and can ask in parallel. The listener writes the
-    answer to ``operator_asks`` and the mailbox.
+    The question is stored (`operator_asks`), posted in the task's mailbox
+    (`agent -> operator`) and delivered later by `send_due_asks` /
+    `next_ask_to_send`. No sleep or polling happens here: the agent's finish
+    tool ends its turn and the worker is free for another task.
 
-    There is no timeout: the tool waits until the operator answers. The task
-    keeps one worker, but the queue and the other agents stay available.
-    ``wait=False`` is reserved for tests/CLI helpers.
+    Idempotent for a task that already has a pending question: the same
+    `ask_id` is returned without posting a second mailbox message. Questions
+    for the same agent are queued (`queued=True`) and only one is displayed at
+    a time until the previous one is answered.
     """
-    pending = [
-        ask for ask in db.list_asks("pending") if str(ask.get("agent") or "") == agent
-    ]
+    pending = db.list_asks("pending")
     same_task = next(
-        (ask for ask in pending if int(ask.get("task_id") or 0) == task_id), None
+        (
+            ask
+            for ask in pending
+            if int(ask.get("task_id") or 0) == task_id
+            and str(ask.get("agent") or "") == agent
+        ),
+        None,
     )
     if same_task is not None:
-        # Idempotent retry: never register a second question for one task.
-        if not wait:
-            return {
-                "ask_id": same_task["id"],
-                "status": str(same_task.get("status") or "pending"),
-                "answer": same_task.get("answer"),
-            }
-        return await _wait_for_ask(db, same_task["id"], task_id, agent)
-
-    if pending:
-        current = pending[0]
-        if not wait:
-            return {
-                "ask_id": current["id"],
-                "status": "blocked",
-                "answer": None,
-                "blocked_by_task": current.get("task_id"),
-            }
-        log.info(
-            "operator: %s already has an open question (task #%s); task #%s waits",
-            agent,
-            current.get("task_id"),
-            task_id,
+        agent_pending = [
+            ask for ask in pending if str(ask.get("agent") or "") == agent
+        ]
+        position = next(
+            (
+                index
+                for index, ask in enumerate(agent_pending)
+                if ask["id"] == same_task["id"]
+            ),
+            0,
         )
-        while any(
-            str(ask.get("agent") or "") == agent for ask in db.list_asks("pending")
-        ):
-            await asyncio.sleep(1.0)
+        return {
+            "ask_id": same_task["id"],
+            "status": "pending",
+            "queued": position > 0,
+        }
 
+    agent_pending = [
+        ask for ask in pending if str(ask.get("agent") or "") == agent
+    ]
     ask_id = secrets.token_hex(5)
     mailbox = Mailbox(db)
     body = question_text(
@@ -400,9 +364,11 @@ async def ask_operator(
         message_id=message_id,
         image_url=image_url,
     )
-    if not wait:
-        return {"ask_id": ask_id, "status": "pending", "answer": None}
-    return await _wait_for_ask(db, ask_id, task_id, agent)
+    return {
+        "ask_id": ask_id,
+        "status": "pending",
+        "queued": bool(agent_pending),
+    }
 
 
 def _awaiting_answer(ask: dict) -> bool:

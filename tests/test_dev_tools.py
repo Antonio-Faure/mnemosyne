@@ -70,6 +70,7 @@ def test_coder_does_not_get_the_email_wait_tool(config, tmp_path):
         names = {tool.name for tool in provider._tools()}
         assert "wait_for_email" not in names
         assert "send_message" in names
-        assert "ask_operator" in names
+        assert "ask_operator" not in names
+        assert provider.ask_operator_tool().name == "ask_operator"
     finally:
         db.close()
