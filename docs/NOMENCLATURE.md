@@ -114,8 +114,9 @@ Les deux kanbans ont les mêmes colonnes :
 - **Terminé** : la tâche a une issue terminale (`done`).
 - **Échec** : la tâche a échoué (`failed`) ou a été annulée (`cancelled`).
 
-`review` se place dans **Terminé** avec le badge **À revoir** (orange) : la
-tâche est finie, mais elle demande un regard humain.
+Le statut historique `review` se place dans **Terminé** ; ce n'est pas une
+issue affichée sur une carte. Une mission de source sans `finish_source` est
+marquée en échec par le superviseur.
 
 ### Types d'attente
 
@@ -123,33 +124,32 @@ tâche est finie, mais elle demande un regard humain.
 |---|---|---|---|
 | Les deux | **Opérateur** | ambre | une question attend une réponse humaine |
 | Résolveur | **Sources** | rose | attend une ou plusieurs missions de source |
+| Les deux | **Reprise** | violet | un message attend dans la boîte aux lettres |
 | Atelier | **E-mail** | bleu | attend une réponse d'institution (navigateur) |
-| Atelier | **Accès** | violet | attend une clé, un compte ou une autorisation |
 
 ### Issues terminales
 
 | Kanban | Type | Couleur | Sens |
 |---|---|---|---|
-| Résolveur | **Validé** | vert | image validée |
-| Résolveur | **Partiel** | turquoise | image d'illustration partielle |
-| Résolveur | **Abstention** | gris | aucune image défendable |
-| Résolveur | **Ambigu** | orange | jugement impossible en l'état |
-| Atelier | **Source ajoutée** | vert | connecteur fusionné et actif |
-| Atelier | **Déjà couverte** | turquoise | la source existait déjà |
-| Atelier | **Refusée** | gris | l'institution a refusé ; source abandonnée |
-| Atelier | **Sans source** | gris | aucune source exploitable trouvée |
+| Résolveur | **Validé** | vert | image validée (`match`) |
+| Résolveur | **Partiel** | turquoise | image d'illustration partielle (`partial`) |
+| Résolveur | **Abstention** | gris | aucune image défendable (`no_match`) |
+| Résolveur | **Ambigu** | orange | jugement impossible en l'état (`ambiguous`) |
+| Atelier | **Source ajoutée** | vert | connecteur fusionné et actif (`added`) |
+| Atelier | **Déjà couverte** | turquoise | la source existait déjà (`covered`) |
+| Atelier | **Refusée** | gris | l'institution a refusé ; source abandonnée (`refused`) |
+| Atelier | **Sans accès** | rose | aucune image ni point d'entrée exploitable (`no_access`) |
+| Atelier | **Abandonnée** | orange | impasse technique documentée (`abandoned`) |
 
 ### Échecs
 
 | Kanban | Type | Couleur | Sens |
 |---|---|---|---|
-| Résolveur | **Technique** | rouge | LLM, API, crash, timeout |
-| Résolveur | **Budget** | rouge foncé | quota ou coût |
-| Résolveur | **Annulé** | gris | arrêté par l'opérateur |
-| Atelier | **Accès refusé** | rouge | 401/403/blocage |
-| Atelier | **Technique** | rouge | API cassée, parse error, timeout |
-| Atelier | **Abandon** | orange | trop complexe ou budget |
-| Atelier | **Annulé** | gris | arrêté par l'opérateur |
+| Résolveur | **Technique** | rouge | LLM, API, crash, timeout (`technique`) |
+| Résolveur | **Budget** | rouge foncé | quota ou coût (`budget`) |
+| Résolveur | **Annulé** | gris | arrêté par l'opérateur (`cancelled`) |
+| Atelier | **Échec** | rouge | échec enregistré (`failed`) |
+| Atelier | **Annulé** | gris | arrêté par l'opérateur (`cancelled`) |
 
 ### Kanban du Résolveur
 
@@ -161,7 +161,7 @@ toutes ses demandes ne sont pas terminales.
 
 Alimenté par les demandes de source du Résolveur. Une mission de source peut
 servir plusieurs résolutions ; la carte affiche « demandée par N résolutions ».
-Une mission peut passer par une phase navigateur (accès) puis une phase codeur
+Une mission peut passer par une phase navigateur puis une phase codeur
 (connecteur) ; la carte montre l'agent courant.
 
 ### Résumé de colonne

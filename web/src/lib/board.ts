@@ -94,10 +94,23 @@ export interface BoardTemporaryFlag {
   temporary: boolean;
 }
 
+export interface BoardSource {
+  id: string;
+  name?: string | null;
+  enabled: boolean;
+  aliases: string[];
+  profile_of?: string | null;
+  state: string | null;
+  failure_count: number;
+  last_error?: string | null;
+  temporary_flag?: BoardTemporaryFlag | null;
+}
+
 export interface BoardResponse {
   board: BoardId;
   generated_at: string;
   temporary_flags?: BoardTemporaryFlag[];
+  sources?: BoardSource[];
   columns: BoardColumn[];
   cards?: BoardCard[];
 }

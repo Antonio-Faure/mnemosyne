@@ -2596,3 +2596,40 @@ def test_request_source_refuses_alias_same_source_even_with_specialisation(
         asyncio.run(provider.__aexit__(None, None, None))
     finally:
         db.close()
+
+
+def test_catalog_toggle_resolves_declared_source_aliases(config, sources_dir):
+    _write_source(
+        sources_dir,
+        "gallica",
+        enabled=True,
+        notes="Bibliothèque nationale de France.",
+        aliases=["gallica_bnf"],
+    )
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+
+        on = asyncio.run(
+            tools["catalog_toggle"].executor(
+                CatalogToggleParams(source_ids=["gallica_bnf"])
+            )
+        )
+        assert on.success is True
+        assert "activée(s) : gallica" in on.content
+        assert "1/1" in on.content
+        assert provider._source_scope == {"gallica"}
+
+        off = asyncio.run(
+            tools["catalog_toggle"].executor(
+                CatalogToggleParams(source_ids=["gallica_bnf"])
+            )
+        )
+        assert off.success is True
+        assert "désactivée(s) : gallica" in off.content
+        assert provider._source_scope == set()
+        asyncio.run(provider.__aexit__(None, None, None))
+    finally:
+        db.close()

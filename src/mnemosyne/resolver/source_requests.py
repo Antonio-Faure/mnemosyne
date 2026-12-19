@@ -165,6 +165,12 @@ def create_source_mission(
                 ),
             )
             request_id = int(cur.lastrowid)
+            # A new active request cancels any stale ready flag on the
+            # resolution: it is parked until every linked request is terminal.
+            db._conn.execute(
+                "UPDATE tasks SET ready_at = NULL WHERE id = ?",
+                (resolver_task_id,),
+            )
             db._conn.commit()
         except Exception:
             db._conn.rollback()
@@ -350,16 +356,18 @@ def mark_mission_failed(
     )
 
 
-def cancel_request(
+def cancel_request_with_status(
     db: Database,
     request_id: int,
     *,
     actor: str,
     reason: str,
-) -> int | None:
-    """Cancel an active (open/pr_open) request; returns its resolver task id.
+) -> tuple[int, bool] | None:
+    """Cancel an active request; return `(resolver_task_id, armed)`.
 
-    Returns None when the request does not exist or is already terminal.
+    `armed` is True only when the resolution really was re-armed (no other
+    active source request left). Returns None when the request does not exist
+    or is already terminal.
     """
     now = utcnow_iso()
     with db._lock:
@@ -384,8 +392,25 @@ def cancel_request(
             (now, actor, evidence, request_id),
         )
         db._conn.commit()
-    db.mark_resolver_ready_if_idle(resolver_task_id)
-    return resolver_task_id
+    armed = db.mark_resolver_ready_if_idle(resolver_task_id)
+    return resolver_task_id, armed
+
+
+def cancel_request(
+    db: Database,
+    request_id: int,
+    *,
+    actor: str,
+    reason: str,
+) -> int | None:
+    """Cancel an active (open/pr_open) request; returns its resolver task id.
+
+    Returns None when the request does not exist or is already terminal.
+    """
+    cancelled = cancel_request_with_status(
+        db, request_id, actor=actor, reason=reason
+    )
+    return cancelled[0] if cancelled is not None else None
 
 
 def mark_resolver_ready_if_idle(db: Database, resolver_task_id: int) -> bool:
@@ -683,6 +708,10 @@ async def refresh_pr_states(
                 now=utcnow_iso(),
             )
         elif state == "merged" or (state == "closed" and merged):
+            # A merged PR already verified as touching a source stays parked
+            # until catalog sync: no need to re-fetch its files every tick.
+            if all(str(row.get("pr_state") or "") == "merged" for row in group):
+                continue
             try:
                 files = await _fetch_pr_files(fetch_fn, base_url, headers)
             except Exception as exc:  # noqa: BLE001 - keep previous state

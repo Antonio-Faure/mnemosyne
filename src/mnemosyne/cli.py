@@ -444,7 +444,7 @@ def _cmd_queue_cancel(args: argparse.Namespace) -> int:
     from mnemosyne.agents.supervisor import _finalize_source_mission
 
     _finalize_source_mission(
-        cfg, db, args.task_id, close_status="failed", note="annulée par l'opérateur"
+        cfg, db, args.task_id, close_status="cancelled", note="annulée par l'opérateur"
     )
     db.delete_task_messages(args.task_id)
     db.delete_task_email_waits(args.task_id)
@@ -457,12 +457,12 @@ def _cmd_queue_cancel(args: argparse.Namespace) -> int:
 def _cmd_resolve_cancel_request(args: argparse.Namespace) -> int:
     """Cancel an active source request from the CLI with proof and actor."""
     from mnemosyne.db import Database
-    from mnemosyne.resolver.source_requests import cancel_request
+    from mnemosyne.resolver.source_requests import cancel_request_with_status
 
     cfg = get_config()
     db = Database(cfg.db_file())
     try:
-        resolver_task_id = cancel_request(
+        cancelled = cancel_request_with_status(
             db,
             args.request_id,
             actor="operator",
@@ -470,15 +470,23 @@ def _cmd_resolve_cancel_request(args: argparse.Namespace) -> int:
         )
     finally:
         db.close()
-    if resolver_task_id is None:
+    if cancelled is None:
         print(
             f"demande #{args.request_id} introuvable ou déjà terminale "
             "(seules les demandes open/pr_open peuvent être annulées)"
         )
         return 1
+    resolver_task_id, armed = cancelled
+    if armed:
+        tail = f"résolution #{resolver_task_id} réarmée"
+    else:
+        tail = (
+            f"résolution #{resolver_task_id} non réarmée "
+            "(une autre demande de source est encore active)"
+        )
     print(
         f"demande #{args.request_id} annulée par l'opérateur "
-        f"(raison : {args.reason}) ; résolution #{resolver_task_id} réarmée"
+        f"(raison : {args.reason}) ; {tail}"
     )
     return 0
 

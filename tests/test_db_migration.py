@@ -110,6 +110,30 @@ def _v1_source_request_database(path) -> None:
             "VALUES (?, 'resolver', ?, ?, 'running', '2026-01-01T00:00:00+00:00')",
             (task_id, f"resolution {task_id}", json.dumps(resolver_payload)),
         )
+    mission_payload = json.dumps(
+        {"kind": "resolver_source", "source_id": "src_pending"}
+    )
+    for task_id, agent, status in (
+        (101, "coder", "pending"),
+        (102, "browser", "running"),
+        (103, "coder", "running"),
+        (104, "coder", "done"),
+    ):
+        conn.execute(
+            "INSERT INTO tasks (id, start_agent, objective, payload, status, "
+            "created_at, started_at, finished_at, note) "
+            "VALUES (?, ?, ?, ?, ?, '2026-01-01T00:00:00+00:00', ?, ?, ?)",
+            (
+                task_id,
+                agent,
+                f"mission {task_id}",
+                mission_payload,
+                status,
+                "2026-01-01T00:01:00+00:00" if status != "pending" else None,
+                "2026-01-01T00:02:00+00:00" if status == "done" else None,
+                None if status != "running" else "en cours",
+            ),
+        )
     descriptor = {
         "id": "gallica",
         "name": "Gallica (BnF)",
@@ -122,25 +146,29 @@ def _v1_source_request_database(path) -> None:
         (json.dumps(descriptor),),
     )
     requests = [
-        (1, "src_pending", "pending"),
-        (2, "src_running", "running"),
-        (3, "src_review", "review"),
-        (4, "gallica", "done"),
-        (5, "src_missing", "done"),
-        (6, "src_covered", "covered"),
-        (7, "src_failed", "failed"),
+        (1, "src_pending", "pending", 101),
+        (2, "src_running", "running", 102),
+        (3, "src_review", "review", 103),
+        (4, "gallica", "done", 104),
+        (5, "src_missing", "done", None),
+        (6, "src_covered", "covered", None),
+        (7, "src_failed", "failed", None),
     ]
-    for index, (resolver_task_id, source_id, status) in enumerate(requests, start=1):
+    for index, (resolver_task_id, source_id, status, agent_task_id) in enumerate(
+        requests, start=1
+    ):
         conn.execute(
             "INSERT INTO resolver_requests "
-            "(id, resolver_task_id, sentence_id, source_id, source_name, status, "
-            "created_at, note) VALUES (?, ?, 'yt_1', ?, ?, ?, "
+            "(id, resolver_task_id, sentence_id, source_id, source_name, "
+            "agent_task_id, status, created_at, note) "
+            "VALUES (?, ?, 'yt_1', ?, ?, ?, ?, "
             "'2026-01-01T00:00:00+00:00', ?)",
             (
                 index,
                 resolver_task_id,
                 source_id,
                 source_id.title(),
+                agent_task_id,
                 status,
                 f"legacy note {status}",
             ),
@@ -194,6 +222,29 @@ def test_v1_source_requests_are_migrated_with_structured_statuses_and_wakeup(tmp
         for resolver_task_id in (6, 7):
             assert db.get_task(resolver_task_id)["ready_at"] is None
 
+        # Linked legacy missions whose requests became `cancelled` are closed
+        # as cancelled with their proof; the supervisor must never pick them.
+        for mission_id, previous_status in (
+            (101, "pending"),
+            (102, "running"),
+            (103, "running"),
+        ):
+            mission = db.get_task(mission_id)
+            assert mission["status"] == "cancelled"
+            assert mission["outcome"] == "cancelled"
+            assert mission["finished_at"] is not None
+            assert mission["ready_at"] is None
+            assert "migration v2" in (mission["note"] or "")
+            assert "mission de source" in (mission["note"] or "")
+            if previous_status == "running" and mission_id == 102:
+                assert "en cours" in (mission["note"] or "")
+        # A done mission linked to a legacy done request is not rewritten.
+        done_mission = db.get_task(104)
+        assert done_mission["status"] == "done"
+        assert done_mission["outcome"] is None
+        assert done_mission["note"] is None
+        assert db.next_task(agents=("coder", "browser")) is None
+
         marker = db._conn.execute(
             "SELECT value FROM kv WHERE key = 'source_requests_v2'"
         ).fetchone()
@@ -204,7 +255,13 @@ def test_v1_source_requests_are_migrated_with_structured_statuses_and_wakeup(tmp
             for row in db._conn.execute("SELECT * FROM resolver_requests")
         }
         ready_snapshot = {
-            row["id"]: (row["ready_at"], row["payload"])
+            row["id"]: (
+                row["ready_at"],
+                row["payload"],
+                row["status"],
+                row["outcome"],
+                row["note"],
+            )
             for row in db._conn.execute("SELECT * FROM tasks ORDER BY id")
         }
     finally:
@@ -219,7 +276,13 @@ def test_v1_source_requests_are_migrated_with_structured_statuses_and_wakeup(tmp
         }
         assert reopened == snapshot
         reopened_ready = {
-            row["id"]: (row["ready_at"], row["payload"])
+            row["id"]: (
+                row["ready_at"],
+                row["payload"],
+                row["status"],
+                row["outcome"],
+                row["note"],
+            )
             for row in db._conn.execute("SELECT * FROM tasks ORDER BY id")
         }
         assert reopened_ready == ready_snapshot

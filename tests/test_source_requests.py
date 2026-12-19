@@ -1001,3 +1001,143 @@ def test_cli_resolve_cancel_request_cancels_with_proof_and_wakes(config, monkeyp
         main(["resolve", "cancel-request", str(request_id), "--reason", "again"])
         == 1
     )
+
+
+def test_stale_ready_flag_is_cleared_and_never_wakes_active_resolver(config):
+    db = _db(config)
+    try:
+        resolver = _resolver(db, {"_search_calls": 3})
+        first_mission, _ = create_source_mission(
+            db,
+            resolver_task_id=resolver,
+            sentence_id="yt_1",
+            source_id="source_a",
+            source_name="Source A",
+            verification_query='"Citroën" 1933',
+            objective="Mission A",
+        )
+        assert first_mission
+
+        # Stale flag written before a new active request existed.
+        db.set_resolver_ready(resolver)
+        assert db.get_task(resolver)["ready_at"] is not None
+        assert wake_next_resolver(db, Mailbox(db)) is None
+        assert db.get_task(resolver)["ready_at"] is None
+        assert not [
+            message
+            for message in db.list_messages()
+            if message["task_id"] == resolver
+            and "[SOURCES READY]" in message["body"]
+        ]
+
+        # Creating another active request clears a stale ready flag.
+        db.set_resolver_ready(resolver)
+        create_source_mission(
+            db,
+            resolver_task_id=resolver,
+            sentence_id="yt_2",
+            source_id="source_b",
+            source_name="Source B",
+            verification_query='"Citroën" 1933',
+            objective="Mission B",
+        )
+        assert db.get_task(resolver)["ready_at"] is None
+
+        # An active request makes mark_resolver_ready_if_idle false and clears
+        # any stale ready flag instead of leaving it armed.
+        db.set_resolver_ready(resolver)
+        assert mark_resolver_ready_if_idle(db, resolver) is False
+        assert db.get_task(resolver)["ready_at"] is None
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_refresh_pr_states_reads_bare_files_list_and_skips_refetch_when_merged(
+    config,
+):
+    db = _db(config)
+    try:
+        resolver = _resolver(db)
+        _, request_id = _pr_open_request(db, resolver, source_id="source_bare")
+        calls: list[str] = []
+
+        async def fetch(method, url, headers):
+            calls.append(url)
+            if "/files" in url:
+                return [{"filename": "config/sources/source_bare.yaml"}]
+            return {"state": "closed", "merged": True}
+
+        ready = await refresh_pr_states(config, db, fetch=fetch)
+        assert ready == []
+        request = _request(db, request_id)
+        assert request["status"] == "pr_open"
+        assert request["pr_state"] == "merged"
+        assert db.get_task(resolver)["ready_at"] is None
+        assert sum("/files" in url for url in calls) == 1
+
+        calls.clear()
+        assert await refresh_pr_states(config, db, fetch=fetch) == []
+        assert all("/files" not in url for url in calls)
+        request = _request(db, request_id)
+        assert request["status"] == "pr_open"
+        assert request["pr_state"] == "merged"
+    finally:
+        db.close()
+
+
+def test_cli_cancel_request_reports_not_rearmed_when_another_request_is_active(
+    config, monkeypatch, capsys
+):
+    from mnemosyne.cli import main
+
+    db = _db(config)
+    try:
+        resolver = _resolver(db)
+        _, first_request = create_source_mission(
+            db,
+            resolver_task_id=resolver,
+            sentence_id="yt_1",
+            source_id="source_a",
+            source_name="Source A",
+            verification_query='"Citroën" 1933',
+            objective="Mission A",
+        )
+        _, second_request = create_source_mission(
+            db,
+            resolver_task_id=resolver,
+            sentence_id="yt_2",
+            source_id="source_b",
+            source_name="Source B",
+            verification_query='"Citroën" 1933',
+            objective="Mission B",
+        )
+    finally:
+        db.close()
+
+    monkeypatch.setattr("mnemosyne.cli.get_config", lambda: config)
+    assert (
+        main(
+            [
+                "resolve",
+                "cancel-request",
+                str(first_request),
+                "--reason",
+                "abandon",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert f"demande #{first_request} annulée" in out
+    assert "non réarmée" in out
+    assert "encore active" in out
+    assert "réarmée" not in out.replace("non réarmée", "")
+
+    db = _db(config)
+    try:
+        assert _request(db, first_request)["status"] == "cancelled"
+        assert _request(db, second_request)["status"] == "open"
+        assert db.get_task(resolver)["ready_at"] is None
+    finally:
+        db.close()

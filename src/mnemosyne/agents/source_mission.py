@@ -23,7 +23,7 @@ from mnemosyne.resolver.source_requests import record_mission_outcome
 FinishOutcome = Literal["added", "covered", "refused", "no_access", "abandoned"]
 
 _GITHUB_PR_RE = re.compile(
-    r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+(?:[/?#]\S*)?$"
+    r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)(?:[/?#]\S*)?$"
 )
 
 
@@ -98,8 +98,46 @@ def _has_value(value: Any) -> bool:
     return True
 
 
-def _is_github_pr_url(value: str | None) -> bool:
-    return bool(_GITHUB_PR_RE.match(str(value or "").strip()))
+def _parse_github_pr_url(value: str | None) -> tuple[str, str] | None:
+    match = _GITHUB_PR_RE.match(str(value or "").strip())
+    if not match:
+        return None
+    return match.group(1).lower(), match.group(2).lower()
+
+
+def _normalize_configured_repo(raw: Any) -> str | None:
+    value = str(raw or "").strip()
+    if not value:
+        return None
+    value = re.sub(r"^https?://github\.com/", "", value, flags=re.IGNORECASE)
+    value = value.removesuffix(".git").strip("/")
+    parts = value.split("/")
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        return None
+    return f"{parts[0]}/{parts[1]}".lower()
+
+
+def _configured_repos(config: Config) -> set[str]:
+    repos: set[str] = set()
+    dev = getattr(config, "dev", None)
+    for raw in (
+        getattr(dev, "github_repo", ""),
+        getattr(getattr(config, "identity", None), "repo_url", ""),
+    ):
+        repo = _normalize_configured_repo(raw)
+        if repo:
+            repos.add(repo)
+    return repos
+
+
+def _matches_configured_repo(config: Config, value: str | None) -> bool:
+    parsed = _parse_github_pr_url(value)
+    if parsed is None:
+        return False
+    repos = _configured_repos(config)
+    if not repos:
+        return False
+    return f"{parsed[0]}/{parsed[1]}" in repos
 
 
 def build_finish_source_tool(config: Config, db: Database, task_id: int | None) -> Tool:
@@ -137,10 +175,17 @@ def build_finish_source_tool(config: Config, db: Database, task_id: int | None) 
         verification = p.verification
 
         if p.outcome == "added":
-            if not _is_github_pr_url(p.pr_url):
+            if _parse_github_pr_url(p.pr_url) is None:
                 return _fail(
                     "outcome added exige pr_url : une URL de pull request GitHub "
                     "(https://github.com/<owner>/<repo>/pull/<n>)."
+                )
+            if not _matches_configured_repo(config, p.pr_url):
+                expected = ", ".join(sorted(_configured_repos(config))) or "configuré"
+                return _fail(
+                    f"outcome added exige pr_url dans le dépôt GitHub configuré "
+                    f"({expected}) : {str(p.pr_url or '').strip()} n'en fait pas "
+                    "partie."
                 )
             if not _has_value(verification):
                 return _fail(

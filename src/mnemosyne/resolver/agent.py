@@ -1442,14 +1442,27 @@ class ResolverToolProvider(ToolProvider):
             descriptors = self._known_sources()
             if not descriptors:
                 return _fail("aucune source déclarée")
-            wanted = sorted(
+            raw_ids = sorted(
                 {source_id.strip() for source_id in p.source_ids if source_id.strip()}
             )
-            if not wanted:
+            if not raw_ids:
                 return _fail("aucun identifiant de source fourni")
-            unknown = sorted(set(wanted) - set(descriptors))
+            descriptor_list = list(descriptors.values())
+            unknown: list[str] = []
+            resolved_ids: set[str] = set()
+            for raw_id in raw_ids:
+                identity = resolve_source_identity(descriptor_list, raw_id)
+                if identity.descriptor is None:
+                    unknown.append(raw_id)
+                else:
+                    resolved_ids.add(identity.canonical_id)
             if unknown:
-                return _fail("source(s) inconnue(s) : " + ", ".join(unknown))
+                return _fail(
+                    "source(s) inconnue(s) : "
+                    + ", ".join(unknown)
+                    + " (utilise l'identifiant canonique déclaré par catalog_inventory)."
+                )
+            wanted = sorted(resolved_ids)
             from mnemosyne.source_flags import active_flags
 
             flags = active_flags()

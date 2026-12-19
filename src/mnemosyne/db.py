@@ -621,21 +621,75 @@ class Database:
             (json.dumps(payload), now, resolver_task_id),
         )
 
+    def _cancel_legacy_mission_in_migration(
+        self, task_id: int, proof: str, now: str
+    ) -> None:
+        """Close a legacy Atelier mission whose legacy request is cancelled.
+
+        Mirrors ``set_task_status`` (terminal task status, session closure and
+        event) inside the migration transaction so the supervisor never picks
+        the orphaned mission again.
+        """
+        task = self._conn.execute(
+            "SELECT id, status, note FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if task is None or task["status"] not in ("pending", "running"):
+            return
+        previous = str(task["status"])
+        existing = str(task["note"] or "").strip()
+        note = proof if not existing or proof in existing else f"{proof} — {existing}"
+        note = note[:NOTE_MAX_CHARS]
+        self._conn.execute(
+            "UPDATE tasks SET status = 'cancelled', outcome = 'cancelled', "
+            "finished_at = COALESCE(finished_at, ?), ready_at = NULL, note = ? "
+            "WHERE id = ? AND status IN ('pending', 'running')",
+            (now, note, task_id),
+        )
+        session_id = f"task:{task_id}"
+        session = self._conn.execute(
+            "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        if session is not None:
+            self._conn.execute(
+                "UPDATE sessions SET status = 'cancelled', updated_at = ?, "
+                "ended_at = COALESCE(ended_at, ?) WHERE id = ?",
+                (now, now, session_id),
+            )
+            self._conn.execute(
+                "INSERT INTO events (session_id, ts, kind, actor, payload) "
+                "VALUES (?, ?, 'task.status', 'orchestrator', ?)",
+                (
+                    session_id,
+                    now,
+                    json.dumps(
+                        {
+                            "from": previous,
+                            "to": "cancelled",
+                            "note": note[:280],
+                            "migration": True,
+                        }
+                    ),
+                ),
+            )
+
     def _migrate_source_requests_v2(self) -> None:
         """Map legacy resolver_requests statuses to the finite-state lifecycle.
 
         Runs once inside one transaction, marked by ``kv/source_requests_v2``.
         Historical source ids are preserved; only status/evidence/closure change.
+        Linked Atelier mission tasks still pending/running are cancelled with
+        the requests so they cannot later finish ``added`` without a PR link.
         """
         now = utcnow_iso()
         available = self._catalog_available_sources()
         rows = self._conn.execute(
-            "SELECT id, resolver_task_id, source_id, status, note "
+            "SELECT id, resolver_task_id, source_id, status, note, agent_task_id "
             "FROM resolver_requests "
             "WHERE status IN ('pending', 'running', 'review', 'done') "
             "ORDER BY id ASC"
         ).fetchall()
         affected: set[int] = set()
+        cancelled_missions: set[int] = set()
         for row in rows:
             legacy = str(row["status"])
             source_id = str(row["source_id"] or "").strip().lower()
@@ -676,6 +730,20 @@ class Database:
                 ),
             )
             affected.add(int(row["resolver_task_id"]))
+            agent_task_id = row["agent_task_id"]
+            if (
+                new_status == "cancelled"
+                and agent_task_id is not None
+                and int(agent_task_id) not in cancelled_missions
+            ):
+                cancelled_missions.add(int(agent_task_id))
+                mission_proof = (
+                    f"migration v2 : mission de source #{int(agent_task_id)} "
+                    f"annulée (demande legacy {legacy} → cancelled)"
+                )
+                self._cancel_legacy_mission_in_migration(
+                    int(agent_task_id), mission_proof, now
+                )
         for resolver_task_id in sorted(affected):
             self._arm_resolver_after_migration(resolver_task_id, now)
         self._conn.execute(
@@ -1834,7 +1902,7 @@ class Database:
             "AND w.status = 'pending') "
             "OR EXISTS (SELECT 1 FROM resolver_requests r "
             "WHERE r.resolver_task_id = t.id "
-            "AND r.status IN ('pending', 'running', 'review', 'open', 'pr_open'))) "
+            "AND r.status IN ('open', 'pr_open'))) "
             "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.task_id = t.id "
             "AND m.status = 'pending' "
             "AND m.recipient IN ('coder', 'browser', 'resolver'))))"
@@ -1924,6 +1992,17 @@ class Database:
     def next_ready_resolver(self) -> dict | None:
         """Oldest resolution ready to wake; one per resolver tick."""
         with self._lock:
+            # A ready flag is stale as soon as the resolution has a new active
+            # request again (e.g. linked mission or new request_source): never
+            # wake it while a source request is still open.
+            self._conn.execute(
+                "UPDATE tasks SET ready_at = NULL "
+                "WHERE ready_at IS NOT NULL AND start_agent = 'resolver' "
+                "AND EXISTS (SELECT 1 FROM resolver_requests r "
+                "WHERE r.resolver_task_id = tasks.id "
+                "AND r.status IN ('open', 'pr_open'))"
+            )
+            self._conn.commit()
             row = self._conn.execute(
                 "SELECT * FROM tasks WHERE start_agent = 'resolver' "
                 "AND status = 'running' AND ready_at IS NOT NULL "
@@ -1958,6 +2037,14 @@ class Database:
                 (resolver_task_id,),
             ).fetchone()
             if active is not None:
+                # A stale ready flag must not survive a new active request.
+                cur = self._conn.execute(
+                    "UPDATE tasks SET ready_at = NULL "
+                    "WHERE id = ? AND ready_at IS NOT NULL",
+                    (resolver_task_id,),
+                )
+                if cur.rowcount:
+                    self._conn.commit()
                 return False
             task = self._conn.execute(
                 "SELECT id, payload, ready_at FROM tasks WHERE id = ?",

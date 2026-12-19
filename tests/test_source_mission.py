@@ -120,7 +120,7 @@ def test_added_requires_github_pr_url_and_verification(config):
                 outcome="added",
                 summary="source ajoutée",
                 evidence="descripteur + connecteur + test",
-                pr_url="https://github.com/example/mnemosyne/pull/1",
+                pr_url="https://github.com/Antonio-Faure/mnemosyne/pull/1",
                 verification=None,
             ),
         )
@@ -130,7 +130,7 @@ def test_added_requires_github_pr_url_and_verification(config):
         assert db.get_task(mission)["outcome"] is None
         assert _request(db, request_id)["status"] == "open"
 
-        pr_url = "https://github.com/example/mnemosyne/pull/7"
+        pr_url = "https://github.com/Antonio-Faure/mnemosyne/pull/7"
         verification = {
             "query": '"Citroën" 1933',
             "assets": 2,
@@ -361,7 +361,7 @@ def test_finish_source_outcome_is_not_reclassified_by_supervisor(config, monkeyp
     finally:
         db.close()
 
-    pr_url = "https://github.com/example/mnemosyne/pull/11"
+    pr_url = "https://github.com/Antonio-Faure/mnemosyne/pull/11"
 
     async def fake_coder(
         cfg, task, mailbox, journal, vault_get, task_id=None, max_turns=None
@@ -397,5 +397,64 @@ def test_finish_source_outcome_is_not_reclassified_by_supervisor(config, monkeyp
         assert request["pr_state"] == "open"
         assert request["pr_url"] == pr_url
         assert db.get_task(resolver)["ready_at"] is None
+    finally:
+        db.close()
+
+
+def test_added_refuses_a_pr_from_another_repository(config):
+    db = _db(config)
+    try:
+        resolver = _resolver(db)
+        mission, request_id = _mission(db, resolver)
+        tool = build_finish_source_tool(config, db, mission)
+        for pr_url in (
+            "https://github.com/other/repo/pull/3",
+            "https://github.com/example/mnemosyne/pull/3",
+        ):
+            result = _run(
+                tool,
+                FinishSourceParams(
+                    outcome="added",
+                    summary="source ajoutée",
+                    evidence="descripteur + connecteur + test",
+                    pr_url=pr_url,
+                    verification={"query": '"Citroën" 1933', "assets": 1},
+                ),
+            )
+            assert result.success is False
+            assert "configuré" in result.content
+            assert db.get_task(mission)["outcome"] is None
+            assert _request(db, request_id)["status"] == "open"
+    finally:
+        db.close()
+
+
+def test_queue_cancel_source_mission_records_cancelled_outcome(config, monkeypatch):
+    from mnemosyne.cli import main
+
+    db = _db(config)
+    try:
+        resolver = _resolver(db)
+        mission, request_id = _mission(db, resolver)
+        db.set_task_status(mission, "running", agent="coder")
+    finally:
+        db.close()
+
+    monkeypatch.setattr("mnemosyne.cli.get_config", lambda: config)
+    assert main(["queue", "cancel", str(mission)]) == 0
+
+    db = _db(config)
+    try:
+        task = db.get_task(mission)
+        assert task["status"] == "cancelled"
+        assert task["outcome"] == "cancelled"
+        request = _request(db, request_id)
+        assert request["status"] == "cancelled"
+        assert request["status"] != "failed"
+        assert request["completed_at"] is not None
+        evidence = json.loads(request["evidence"])
+        assert evidence["summary"] == "mission annulée par l'opérateur"
+        assert "annulée par l'opérateur" in evidence["evidence"]
+        assert db.get_task(resolver)["ready_at"] is not None
     finally:
         db.close()

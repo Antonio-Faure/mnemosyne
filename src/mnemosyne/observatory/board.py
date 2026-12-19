@@ -320,17 +320,21 @@ def _mission_card(
 ) -> dict:
     waiting, waiting_on = _mission_waiting(db, task)
     outcome = _task_outcome(task)
-    column = _column_for(str(task.get("status") or ""), waiting, outcome)
     agents = _mission_agents(db, task)
     resolutions = _mission_resolutions(db, requests) if include_resolutions else []
     request_views = [_request_summary(request) for request in requests]
-    request_views = [_request_summary(request) for request in requests]
-    if outcome is None and request_views:
+    if request_views:
         # Structured request status is the fallback when the task row predates
-        # `tasks.outcome`; free-text notes are still never read.
+        # `tasks.outcome`; free-text notes are still never read. It also wins
+        # over an `added` task outcome once the request has terminally failed
+        # or been cancelled (e.g. PR closed unmerged after finish_source).
         request_status = str(request_views[-1].get("status") or "")
         if request_status in MISSION_OUTCOMES:
-            outcome = request_status
+            if outcome is None or (
+                outcome == "added" and request_status != "added"
+            ):
+                outcome = request_status
+    column = _column_for(str(task.get("status") or ""), waiting, outcome)
     source_id = next(
         (str(request.get("source_id")) for request in requests if request.get("source_id")),
         str(_payload(task).get("source_id") or ""),

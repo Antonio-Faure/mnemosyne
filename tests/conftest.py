@@ -18,6 +18,15 @@ def _no_real_browser_cookie_harvest(monkeypatch):
     browser_cookies.clear()
 
 
+@pytest.fixture(autouse=True)
+def _isolated_source_flags(monkeypatch, tmp_path):
+    """Never let the developer's ambient source flags leak into a test."""
+    flags = tmp_path / "test-source-flags.json"
+    flags.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("MNEMOSYNE_SOURCE_FLAGS", str(flags))
+    yield
+
+
 @pytest.fixture
 def sources_dir(tmp_path: Path) -> Path:
     d = tmp_path / "sources"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from mnemosyne.observatory.board import build_board
 from mnemosyne.resolver.source_requests import (
     create_source_mission,
     record_mission_outcome,
+    refresh_pr_states,
 )
 
 
@@ -355,3 +357,54 @@ def test_board_card_renders_structured_pr_links():
     assert "card.pr_url" in text
     assert "item.pr_url" in text
     assert "stopPropagation" in text
+
+
+def test_board_prefers_failed_request_outcome_over_added_task(config):
+    db = _db(config)
+    try:
+        resolver = _resolver_task(db, "Une phrase avec PR.", "yt_pr")
+        db.set_task_status(resolver, "running", agent="resolver")
+        mission, request_id = _source_mission(db, resolver, "source_pr")
+        pr_url = "https://github.com/example/mnemosyne/pull/5"
+        record_mission_outcome(
+            db,
+            mission,
+            outcome="added",
+            summary="source ajoutée",
+            evidence="descripteur + connecteur + test",
+            pr_url=pr_url,
+            verification={"query": '"Citroën" 1933', "assets": 1},
+        )
+        db.set_task_status(mission, "done", agent="coder")
+
+        before = next(
+            card
+            for card in build_board(db, "atelier")["cards"]
+            if card["task_id"] == mission
+        )
+        assert before["outcome"] == "added"
+        assert before["outcome_label"] == "Source ajoutée"
+
+        async def fetch(method, url, headers):
+            return {"state": "closed", "merged": False}
+
+        armed = asyncio.run(refresh_pr_states(config, db, fetch=fetch))
+        assert armed == [resolver]
+
+        board = build_board(db, "atelier")
+        card = next(card for card in board["cards"] if card["task_id"] == mission)
+        assert card["outcome"] == "failed"
+        assert card["outcome_label"] == "Échec"
+        assert card["pr_state"] == "closed"
+        assert card["requests"][0]["id"] == request_id
+        assert card["requests"][0]["status"] == "failed"
+
+        resolver_card = next(
+            card
+            for card in build_board(db, "resolver")["cards"]
+            if card["task_id"] == resolver
+        )
+        assert resolver_card["missions"][0]["outcome"] == "failed"
+        assert resolver_card["missions"][0]["outcome_label"] == "Échec"
+    finally:
+        db.close()

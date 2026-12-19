@@ -490,7 +490,25 @@ def _finalize_source_mission(
     )
     if detail:
         proof += f" : {detail}"
-    from mnemosyne.resolver.source_requests import mark_mission_failed
+    from mnemosyne.resolver.source_requests import (
+        mark_mission_failed,
+        record_mission_outcome,
+    )
+
+    if close_status == "cancelled":
+        summary = "mission annulée par l'opérateur"
+        evidence = f"mission source #{task_id} annulée par l'opérateur"
+        if detail and detail not in evidence:
+            evidence += f" : {detail}"
+        record_mission_outcome(
+            db,
+            task_id,
+            outcome="cancelled",
+            summary=summary,
+            evidence=evidence,
+        )
+        log.info("mission source #%s annulée par l'opérateur → cancelled", task_id)
+        return "cancelled"
 
     mark_mission_failed(db, task_id, proof)
     log.warning(
