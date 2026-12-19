@@ -122,8 +122,7 @@ def test_supervisor_helper_posts_one_wake_message(config):
         # The wake is queued, not posted immediately: one per resolver tick.
         pending = db.pending_task_messages(resolver, "resolver")
         assert pending == []
-        payload = __import__("json").loads(db.get_task(resolver)["payload"])
-        assert payload.get("_ready_to_wake") is True
+        assert db.get_task(resolver)["ready_at"] is not None
         assert wake_next_resolver(db, Mailbox(db)) == resolver
         pending = db.pending_task_messages(resolver, "resolver")
         assert len(pending) == 1
@@ -230,8 +229,7 @@ def test_reconcile_marks_late_source_done_and_wakes(config):
         request = db.resolver_requests(resolver)[0]
         assert request["status"] == "done"
         assert db.task_waiting_on_sources(resolver) is False
-        payload = __import__("json").loads(db.get_task(resolver)["payload"])
-        assert payload.get("_ready_to_wake") is True
+        assert db.get_task(resolver)["ready_at"] is not None
     finally:
         db.close()
 
@@ -321,8 +319,7 @@ def test_reconcile_marks_available_source_done_and_arms_the_resolver(config):
         request = db.resolver_requests(resolver)[0]
         assert request["status"] == "done"
         assert db.task_waiting_on_sources(resolver) is False
-        payload = __import__("json").loads(db.get_task(resolver)["payload"])
-        assert payload.get("_ready_to_wake") is True
+        assert db.get_task(resolver)["ready_at"] is not None
     finally:
         db.close()
 

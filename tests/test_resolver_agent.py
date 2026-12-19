@@ -297,10 +297,11 @@ def test_closing_an_agent_task_wakes_the_parked_resolver(config, monkeypatch):
         request = db.resolver_requests(resolver_id)[0]
         assert request["status"] == "done"
         assert db.task_waiting_on_sources(resolver_id) is False
-        payload = __import__("json").loads(db.get_task(resolver_id)["payload"])
+        task = db.get_task(resolver_id)
+        payload = __import__("json").loads(task["payload"])
         assert payload["_search_calls"] == 0
         assert payload["_source_search_calls"] == 0
-        assert payload.get("_ready_to_wake") is True
+        assert task["ready_at"] is not None
         # The wake is deliberately progressive: one resolution per resolver tick.
         woke = supervisor.wake_next_resolver(db, Mailbox(db))
         assert woke == resolver_id

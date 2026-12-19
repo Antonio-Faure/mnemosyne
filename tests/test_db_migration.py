@@ -1,7 +1,8 @@
-"""Database migration: the legacy `biagent_task_id` column becomes `agent_task_id`."""
+"""Database migration: legacy columns and source-request lifecycle (v2)."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 from mnemosyne.db import Database
@@ -57,3 +58,185 @@ def test_biagent_task_id_is_renamed_to_agent_task_id(tmp_path):
     # idempotent: opening the migrated database again must not fail
     db = Database(path)
     db.close()
+
+
+def _v1_source_request_database(path) -> None:
+    """Legacy database with every old request status and coupled resolutions."""
+    resolver_payload = {
+        "_search_calls": 5,
+        "_source_search_calls": 3,
+        "_previewed_assets": ["asset-1"],
+        "source_scope": ["gallica"],
+        "keep": "yes",
+    }
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            start_agent TEXT NOT NULL,
+            objective TEXT NOT NULL,
+            turn_cap INTEGER,
+            payload TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT,
+            note TEXT
+        );
+        CREATE TABLE resolver_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            resolver_task_id INTEGER NOT NULL,
+            sentence_id TEXT,
+            source_id TEXT,
+            source_name TEXT,
+            agent_task_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            completed_at TEXT,
+            note TEXT
+        );
+        CREATE TABLE sources (
+            id TEXT PRIMARY KEY,
+            descriptor TEXT NOT NULL,
+            state TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    for task_id in range(1, 8):
+        conn.execute(
+            "INSERT INTO tasks (id, start_agent, objective, payload, status, created_at) "
+            "VALUES (?, 'resolver', ?, ?, 'running', '2026-01-01T00:00:00+00:00')",
+            (task_id, f"resolution {task_id}", json.dumps(resolver_payload)),
+        )
+    descriptor = {
+        "id": "gallica",
+        "name": "Gallica (BnF)",
+        "base_url": "https://example.invalid/SRU",
+        "enabled": True,
+    }
+    conn.execute(
+        "INSERT INTO sources (id, descriptor, state, updated_at) "
+        "VALUES ('gallica', ?, 'connected', '2026-01-01T00:00:00+00:00')",
+        (json.dumps(descriptor),),
+    )
+    requests = [
+        (1, "src_pending", "pending"),
+        (2, "src_running", "running"),
+        (3, "src_review", "review"),
+        (4, "gallica", "done"),
+        (5, "src_missing", "done"),
+        (6, "src_covered", "covered"),
+        (7, "src_failed", "failed"),
+    ]
+    for index, (resolver_task_id, source_id, status) in enumerate(requests, start=1):
+        conn.execute(
+            "INSERT INTO resolver_requests "
+            "(id, resolver_task_id, sentence_id, source_id, source_name, status, "
+            "created_at, note) VALUES (?, ?, 'yt_1', ?, ?, ?, "
+            "'2026-01-01T00:00:00+00:00', ?)",
+            (
+                index,
+                resolver_task_id,
+                source_id,
+                source_id.title(),
+                status,
+                f"legacy note {status}",
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+
+def test_v1_source_requests_are_migrated_with_structured_statuses_and_wakeup(tmp_path):
+    path = tmp_path / "v1.db"
+    _v1_source_request_database(path)
+
+    db = Database(path)
+    try:
+        rows = {
+            row["id"]: dict(row)
+            for row in db._conn.execute("SELECT * FROM resolver_requests")
+        }
+        assert rows[1]["status"] == "cancelled"
+        assert rows[2]["status"] == "cancelled"
+        assert rows[3]["status"] == "cancelled"
+        assert rows[4]["status"] == "added"
+        assert rows[5]["status"] == "abandoned"
+        assert rows[6]["status"] == "covered"
+        assert rows[7]["status"] == "failed"
+
+        for request_id in (1, 2, 3, 4, 5):
+            evidence = json.loads(rows[request_id]["evidence"])
+            assert evidence["legacy_status"] in {
+                "pending",
+                "running",
+                "review",
+                "done",
+            }
+            assert "migration" in evidence["summary"]
+            assert rows[request_id]["completed_at"] is not None
+        assert json.loads(rows[4]["evidence"])["canonical_source_id"] == "gallica"
+        # covered and failed are left untouched (no migration evidence added).
+        assert rows[6]["evidence"] is None
+        assert rows[7]["evidence"] is None
+
+        for resolver_task_id in (1, 2, 3, 4, 5):
+            task = db.get_task(resolver_task_id)
+            assert task["ready_at"] is not None
+            payload = json.loads(task["payload"])
+            assert payload["_search_calls"] == 0
+            assert payload["_source_search_calls"] == 0
+            assert payload["_previewed_assets"] == []
+            assert payload["source_scope"] == ["gallica"]
+            assert payload["keep"] == "yes"
+        for resolver_task_id in (6, 7):
+            assert db.get_task(resolver_task_id)["ready_at"] is None
+
+        marker = db._conn.execute(
+            "SELECT value FROM kv WHERE key = 'source_requests_v2'"
+        ).fetchone()
+        assert marker is not None and marker["value"]
+
+        snapshot = {
+            row["id"]: (row["status"], row["evidence"], row["completed_at"])
+            for row in db._conn.execute("SELECT * FROM resolver_requests")
+        }
+        ready_snapshot = {
+            row["id"]: (row["ready_at"], row["payload"])
+            for row in db._conn.execute("SELECT * FROM tasks ORDER BY id")
+        }
+    finally:
+        db.close()
+
+    # Re-opening is a no-op: the marker prevents a second migration.
+    db = Database(path)
+    try:
+        reopened = {
+            row["id"]: (row["status"], row["evidence"], row["completed_at"])
+            for row in db._conn.execute("SELECT * FROM resolver_requests")
+        }
+        assert reopened == snapshot
+        reopened_ready = {
+            row["id"]: (row["ready_at"], row["payload"])
+            for row in db._conn.execute("SELECT * FROM tasks ORDER BY id")
+        }
+        assert reopened_ready == ready_snapshot
+
+        # Even a row reverted to an old status is not re-migrated once marked.
+        db._conn.execute(
+            "UPDATE resolver_requests SET status = 'pending' WHERE id = 1"
+        )
+        db._conn.commit()
+    finally:
+        db.close()
+
+    db = Database(path)
+    try:
+        row = db._conn.execute(
+            "SELECT status FROM resolver_requests WHERE id = 1"
+        ).fetchone()
+        assert row["status"] == "pending"
+    finally:
+        db.close()

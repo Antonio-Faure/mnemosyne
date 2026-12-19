@@ -100,7 +100,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at   TEXT NOT NULL,
     started_at   TEXT,
     finished_at  TEXT,
-    note         TEXT
+    note         TEXT,
+    source_id    TEXT,
+    outcome      TEXT,
+    pr_url       TEXT,
+    ready_at     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, id);
 
@@ -223,7 +227,15 @@ CREATE TABLE IF NOT EXISTS resolver_requests (
     status            TEXT NOT NULL DEFAULT 'pending',
     created_at        TEXT NOT NULL,
     completed_at      TEXT,
-    note              TEXT
+    note              TEXT,
+    requested_source_id TEXT,
+    profile_of        TEXT,
+    api_url           TEXT,
+    verification_query TEXT,
+    pr_url            TEXT,
+    pr_state          TEXT,
+    evidence          TEXT,
+    closed_by         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_resolver_requests_resolver
     ON resolver_requests(resolver_task_id, status);
@@ -304,6 +316,24 @@ CREATE INDEX IF NOT EXISTS idx_resolver_illustrations_asset
     ON resolver_illustrations(asset_id);
 
 """
+
+
+#: per-attempt resolver counters reset when a resolution is woken again.
+_RESOLVER_BUDGET_KEYS = (
+    "_search_calls",
+    "_source_search_calls",
+    "_source_probe_calls",
+    "_web_research_calls",
+    "_preview_calls",
+)
+
+
+def _reset_resolver_budget_payload(payload: dict) -> dict:
+    """Reset only the per-attempt counters, keeping provenance and scope."""
+    for key in _RESOLVER_BUDGET_KEYS:
+        payload[key] = 0
+    payload["_previewed_assets"] = []
+    return payload
 
 
 def _like_escape(value: str) -> str:
@@ -471,7 +501,13 @@ class Database:
                 "note": "TEXT",
             },
             "jobs": {"locked_by": "TEXT"},
-            "tasks": {"last_activation_at": "TEXT"},
+            "tasks": {
+                "last_activation_at": "TEXT",
+                "source_id": "TEXT",
+                "outcome": "TEXT",
+                "pr_url": "TEXT",
+                "ready_at": "TEXT",
+            },
             "operator_asks": {
                 "image_url": "TEXT",
                 "delivery_attempts": "INTEGER NOT NULL DEFAULT 0",
@@ -484,6 +520,16 @@ class Database:
                 "failure_count": "INTEGER NOT NULL DEFAULT 0",
                 "last_ok_at": "TEXT",
                 "last_checked_at": "TEXT",
+            },
+            "resolver_requests": {
+                "requested_source_id": "TEXT",
+                "profile_of": "TEXT",
+                "api_url": "TEXT",
+                "verification_query": "TEXT",
+                "pr_url": "TEXT",
+                "pr_state": "TEXT",
+                "evidence": "TEXT",
+                "closed_by": "TEXT",
             },
         }
         for table, columns in migrations.items():
@@ -501,9 +547,142 @@ class Database:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, recipient)"
         )
+        marker = self._conn.execute(
+            "SELECT value FROM kv WHERE key = 'source_requests_v2'"
+        ).fetchone()
+        if marker is None:
+            self._migrate_source_requests_v2()
+        # anti-duplicate constraints for the structured lifecycle (partial, so
+        # legacy rows and closed requests never conflict)
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_resolver_requests_active_unique "
+            "ON resolver_requests(resolver_task_id, source_id) "
+            "WHERE status IN ('open', 'pr_open') AND source_id IS NOT NULL"
+        )
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_active_source_unique "
+            "ON tasks(source_id) "
+            "WHERE source_id IS NOT NULL AND status IN ('pending', 'running')"
+        )
         # messages rebuilt by the task model: the old claim columns are dropped
         # from the schema; leave them in place (SQLite cannot easily drop), they
         # are simply never written again.
+
+    def _catalog_available_sources(self) -> set[str]:
+        """Ids/aliases available in the persisted catalog (enabled, unflagged)."""
+        from mnemosyne.models import SourceDescriptor
+        from mnemosyne.source_flags import active_flags
+
+        try:
+            flags = {str(source_id).strip().lower() for source_id in active_flags()}
+        except Exception:  # noqa: BLE001 - a broken flag file must not break opening
+            flags = set()
+        available: set[str] = set()
+        for row in self._conn.execute("SELECT descriptor FROM sources"):
+            try:
+                descriptor = SourceDescriptor(**json.loads(row["descriptor"] or "{}"))
+            except Exception:  # noqa: BLE001 - ignore malformed persisted descriptors
+                continue
+            if not descriptor.enabled:
+                continue
+            canonical = str(descriptor.id).strip().lower()
+            if not canonical or canonical in flags:
+                continue
+            available.add(canonical)
+            for alias in descriptor.aliases:
+                normalized = str(alias or "").strip().lower()
+                if normalized and normalized not in flags:
+                    available.add(normalized)
+        return available
+
+    def _arm_resolver_after_migration(self, resolver_task_id: int, now: str) -> None:
+        """Arm a resolution left without active requests by the migration."""
+        active = self._conn.execute(
+            "SELECT 1 FROM resolver_requests WHERE resolver_task_id = ? "
+            "AND status IN ('open', 'pr_open') LIMIT 1",
+            (resolver_task_id,),
+        ).fetchone()
+        if active is not None:
+            return
+        task = self._conn.execute(
+            "SELECT id, payload, ready_at FROM tasks WHERE id = ?",
+            (resolver_task_id,),
+        ).fetchone()
+        if task is None or task["ready_at"] is not None:
+            return
+        try:
+            payload = json.loads(task["payload"] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        _reset_resolver_budget_payload(payload)
+        self._conn.execute(
+            "UPDATE tasks SET payload = ?, ready_at = ? WHERE id = ?",
+            (json.dumps(payload), now, resolver_task_id),
+        )
+
+    def _migrate_source_requests_v2(self) -> None:
+        """Map legacy resolver_requests statuses to the finite-state lifecycle.
+
+        Runs once inside one transaction, marked by ``kv/source_requests_v2``.
+        Historical source ids are preserved; only status/evidence/closure change.
+        """
+        now = utcnow_iso()
+        available = self._catalog_available_sources()
+        rows = self._conn.execute(
+            "SELECT id, resolver_task_id, source_id, status, note "
+            "FROM resolver_requests "
+            "WHERE status IN ('pending', 'running', 'review', 'done') "
+            "ORDER BY id ASC"
+        ).fetchall()
+        affected: set[int] = set()
+        for row in rows:
+            legacy = str(row["status"])
+            source_id = str(row["source_id"] or "").strip().lower()
+            if legacy in ("pending", "running", "review"):
+                new_status = "cancelled"
+                if legacy == "review":
+                    proof = (
+                        "migration v2 : ancienne demande review sans source "
+                        "exploitable"
+                    )
+                else:
+                    proof = "migration v2 : contrat legacy sans verification_query"
+            else:  # legacy done
+                if source_id in available:
+                    new_status = "added"
+                    proof = "migration v2 : source disponible au catalogue"
+                else:
+                    new_status = "abandoned"
+                    proof = "migration v2 : source absente du catalogue"
+            note = str(row["note"] or "").strip()
+            evidence = {
+                "summary": f"migration legacy {legacy} → {new_status}",
+                "evidence": proof + (f" — {note}" if note else ""),
+                "verification": None,
+                "canonical_source_id": source_id if new_status == "added" else None,
+                "pr_url": None,
+                "legacy_status": legacy,
+            }
+            self._conn.execute(
+                "UPDATE resolver_requests SET status = ?, "
+                "completed_at = COALESCE(completed_at, ?), evidence = ?, "
+                "closed_by = COALESCE(closed_by, 'migration') WHERE id = ?",
+                (
+                    new_status,
+                    now,
+                    json.dumps(evidence, ensure_ascii=False),
+                    int(row["id"]),
+                ),
+            )
+            affected.add(int(row["resolver_task_id"]))
+        for resolver_task_id in sorted(affected):
+            self._arm_resolver_after_migration(resolver_task_id, now)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO kv (key, value) VALUES ('source_requests_v2', ?)",
+            (now,),
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -701,7 +880,24 @@ class Database:
         """Every request still waiting on the agents, all sentences mixed."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM resolver_requests WHERE status IN ('pending', 'running', 'review') "
+                "SELECT * FROM resolver_requests WHERE status IN "
+                "('pending', 'running', 'review', 'open', 'pr_open') ORDER BY id ASC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def has_pr_open_requests(self) -> bool:
+        """True when at least one source request waits on an open PR."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM resolver_requests WHERE status = 'pr_open' LIMIT 1"
+            ).fetchone()
+        return row is not None
+
+    def pr_open_requests(self) -> list[dict]:
+        """Every source request waiting on a PR merge (oldest first)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM resolver_requests WHERE status = 'pr_open' "
                 "ORDER BY id ASC"
             ).fetchall()
         return [dict(row) for row in rows]
@@ -718,7 +914,8 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM resolver_requests WHERE resolver_task_id = ? "
-                "AND status IN ('pending', 'running', 'review') ORDER BY id ASC",
+                "AND status IN ('pending', 'running', 'review', 'open', 'pr_open') "
+                "ORDER BY id ASC",
                 (resolver_task_id,),
             ).fetchall()
         return [dict(row) for row in rows]
@@ -1801,7 +1998,7 @@ class Database:
             "AND w.status = 'pending') "
             "OR EXISTS (SELECT 1 FROM resolver_requests r "
             "WHERE r.resolver_task_id = t.id "
-            "AND r.status IN ('pending', 'running', 'review'))) "
+            "AND r.status IN ('pending', 'running', 'review', 'open', 'pr_open'))) "
             "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.task_id = t.id "
             "AND m.status = 'pending' "
             "AND m.recipient IN ('coder', 'browser', 'resolver'))))"
@@ -1873,61 +2070,79 @@ class Database:
             payload = json.loads(task.get("payload") or "{}")
         except (TypeError, ValueError):
             payload = {}
-        for key in (
-            "_search_calls",
-            "_source_search_calls",
-            "_source_probe_calls",
-            "_web_research_calls",
-            "_preview_calls",
-        ):
-            payload[key] = 0
-        payload["_previewed_assets"] = []
+        if not isinstance(payload, dict):
+            payload = {}
+        _reset_resolver_budget_payload(payload)
         self.update_task_payload(task_id, payload)
         return True
 
     def set_resolver_ready(self, task_id: int) -> None:
         """Mark a parked resolution as ready to be woken on the next tick."""
-        task = self.get_task(task_id)
-        if task is None:
-            return
-        try:
-            payload = json.loads(task.get("payload") or "{}")
-        except (TypeError, ValueError):
-            payload = {}
-        if payload.get("_ready_to_wake"):
-            return
-        payload["_ready_to_wake"] = True
-        self.update_task_payload(task_id, payload)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tasks SET ready_at = COALESCE(ready_at, ?) WHERE id = ?",
+                (utcnow_iso(), task_id),
+            )
+            self._conn.commit()
 
     def next_ready_resolver(self) -> dict | None:
         """Oldest resolution ready to wake; one per resolver tick."""
         with self._lock:
-            rows = self._conn.execute(
+            row = self._conn.execute(
                 "SELECT * FROM tasks WHERE start_agent = 'resolver' "
-                "AND status = 'running' ORDER BY id ASC"
-            ).fetchall()
-        for row in rows:
-            try:
-                payload = json.loads(row["payload"] or "{}")
-            except (TypeError, ValueError):
-                continue
-            if payload.get("_ready_to_wake"):
-                task = dict(row)
-                task["payload"] = payload
-                return task
-        return None
+                "AND status = 'running' AND ready_at IS NOT NULL "
+                "ORDER BY id ASC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        task = dict(row)
+        try:
+            task["payload"] = json.loads(task.get("payload") or "{}")
+        except (TypeError, ValueError):
+            task["payload"] = {}
+        return task
 
     def clear_resolver_ready(self, task_id: int) -> None:
-        task = self.get_task(task_id)
-        if task is None:
-            return
-        try:
-            payload = json.loads(task.get("payload") or "{}")
-        except (TypeError, ValueError):
-            payload = {}
-        if not payload.pop("_ready_to_wake", None):
-            return
-        self.update_task_payload(task_id, payload)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tasks SET ready_at = NULL WHERE id = ?", (task_id,)
+            )
+            self._conn.commit()
+
+    def mark_resolver_ready_if_idle(self, resolver_task_id: int) -> bool:
+        """Arm a resolution once it has no active source request left.
+
+        Resets its per-attempt budgets only when ready_at is newly set, so a
+        repeated call never resets them twice. Returns True when idle.
+        """
+        with self._lock:
+            active = self._conn.execute(
+                "SELECT 1 FROM resolver_requests WHERE resolver_task_id = ? "
+                "AND status IN ('open', 'pr_open') LIMIT 1",
+                (resolver_task_id,),
+            ).fetchone()
+            if active is not None:
+                return False
+            task = self._conn.execute(
+                "SELECT id, payload, ready_at FROM tasks WHERE id = ?",
+                (resolver_task_id,),
+            ).fetchone()
+            if task is None:
+                return False
+            if task["ready_at"] is None:
+                try:
+                    payload = json.loads(task["payload"] or "{}")
+                except (TypeError, ValueError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                _reset_resolver_budget_payload(payload)
+                self._conn.execute(
+                    "UPDATE tasks SET payload = ?, ready_at = ? WHERE id = ?",
+                    (json.dumps(payload), utcnow_iso(), resolver_task_id),
+                )
+                self._conn.commit()
+            return True
 
 
     def set_task_status(
