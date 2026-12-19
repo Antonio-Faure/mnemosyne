@@ -222,7 +222,6 @@ git commit -m "feat(resolver): contrat de demande de source vérifiable"
 - Create: `src/mnemosyne/agents/source_mission.py`
 - Modify: `src/mnemosyne/dev/agent.py`, `src/mnemosyne/dev/tools.py`, `src/mnemosyne/agents/browser_agent.py`
 - Modify: `src/mnemosyne/agents/supervisor.py` (supprimer `_looks_like_open_pr`/classification textuelle)
-- Modify: `src/mnemosyne/resolver/source_requests.py`
 - Test: `tests/test_source_mission.py`, `tests/test_resolver_requests.py`, `tests/test_finish_tool.py`
 
 **Interfaces:**
@@ -253,7 +252,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/mnemosyne/agents/source_mission.py src/mnemosyne/dev/agent.py src/mnemosyne/dev/tools.py src/mnemosyne/agents/browser_agent.py src/mnemosyne/agents/supervisor.py src/mnemosyne/resolver/source_requests.py tests/test_source_mission.py tests/test_finish_tool.py tests/test_resolver_requests.py tests/test_observatory_board.py
+git add src/mnemosyne/agents/source_mission.py src/mnemosyne/dev/agent.py src/mnemosyne/dev/tools.py src/mnemosyne/agents/browser_agent.py src/mnemosyne/agents/supervisor.py tests/test_source_mission.py tests/test_finish_tool.py tests/test_resolver_requests.py tests/test_observatory_board.py
 git commit -m "feat(atelier): fin de mission source structurée sans PR inutile"
 ```
 
@@ -262,7 +261,7 @@ git commit -m "feat(atelier): fin de mission source structurée sans PR inutile"
 ### Task 6: Transitions catalogue/GitHub et annulation CLI
 
 **Files:**
-- Modify: `src/mnemosyne/catalog/registry.py`, `src/mnemosyne/resolver/source_requests.py`, `src/mnemosyne/db.py`
+- Modify: `src/mnemosyne/catalog/registry.py`, `src/mnemosyne/resolver/source_requests.py`, `src/mnemosyne/agents/supervisor.py`
 - Modify: `src/mnemosyne/heartbeat/jobs.py`, `src/mnemosyne/heartbeat/scheduler.py`
 - Modify: `src/mnemosyne/cli.py`
 - Test: `tests/test_source_requests.py`, `tests/test_heartbeat_agents.py` (ou `tests/test_heartbeat_handlers.py`)
@@ -284,7 +283,7 @@ Expected: FAIL sur transitions/job/CLI absents.
 
 - [ ] **Step 3: Implementer les transitions et le job**
 
-Brancher `Catalog.sync()` sur `apply_catalog_sources` (avec flags actifs) après l'upsert, sans dépendre de `resolver.enabled`. Implémenter `refresh_pr_states` avec parsing d'URL PR GitHub, appels REST `/repos/.../pulls/<n>` et `/files` via `httpx.AsyncClient` (token `github_token` vault/env, `fetch` injectable pour les tests), sans faire échouer le job sur erreur réseau. Enregistrer le handler `source_requests` et l'enqueue conditionnel dans le scheduler (une seule job ouverte, intervalle 60 s, seulement si `db.has_pr_open_requests()`). Ajouter la sous-commande CLI et sa fonction qui appelle `cancel_request`. Mettre à jour les messages de réveil pour inclure les états/évidences structurés et ne plus employer l'ancien `reconcile_resolver_requests`.
+Brancher `Catalog.sync()` sur `apply_catalog_sources` (avec flags actifs) après l'upsert, sans dépendre de `resolver.enabled`. Implémenter `refresh_pr_states` avec parsing d'URL PR GitHub, appels REST `/repos/.../pulls/<n>` et `/files` via `httpx.AsyncClient` (token `github_token` vault/env, `fetch` injectable pour les tests), sans faire échouer le job sur erreur réseau. Enregistrer le handler `source_requests` et l'enqueue conditionnel dans le scheduler (une seule job ouverte, intervalle 60 s, seulement si `db.has_pr_open_requests()`). Ajouter la sous-commande CLI et sa fonction qui appelle `cancel_request`. Mettre à jour les messages de réveil pour inclure les états/évidences structurés et retirer l'appel `reconcile_resolver_requests` du handler Résolveur (les transitions catalogue le remplacent).
 
 - [ ] **Step 4: Run tests**
 
@@ -294,7 +293,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/mnemosyne/catalog/registry.py src/mnemosyne/resolver/source_requests.py src/mnemosyne/heartbeat/jobs.py src/mnemosyne/heartbeat/scheduler.py src/mnemosyne/cli.py tests/test_source_requests.py tests/test_heartbeat_agents.py
+git add src/mnemosyne/catalog/registry.py src/mnemosyne/resolver/source_requests.py src/mnemosyne/agents/supervisor.py src/mnemosyne/heartbeat/jobs.py src/mnemosyne/heartbeat/scheduler.py src/mnemosyne/cli.py tests/test_source_requests.py tests/test_heartbeat_agents.py
 git commit -m "feat(resolver): transitions catalogue/GitHub et annulation explicite"
 ```
 
@@ -344,6 +343,7 @@ git commit -m "feat(operator): question opérateur garée sans bloquer le worker
 **Files:**
 - Modify: `src/mnemosyne/observatory/board.py`, `src/mnemosyne/resolver/queue.py` (retirer `catalog_inventory` mort), `src/mnemosyne/db.py`, `src/mnemosyne/agents/supervisor.py` (nettoyage imports/méthodes legacy)
 - Delete: `src/mnemosyne/source_family.py` (et imports restants)
+- Modify: `web/src/lib/board.ts`, `web/src/components/BoardCard.tsx` (classes/libellés des nouveaux outcomes)
 - Modify: `agents/resolver.md`, `agents/coder.md`, `agents/browser.md`, `harness/skills/resolution-method.md`, `harness/skills/source-discovery.md`, `docs/SOURCE-REQUEST-TRIAGE.md`, `docs/RESOLVER-ADVERSARIAL.md`, `docs/OPERATEUR-TELEGRAM.md`
 - Modify tests board/prompts (`tests/test_observatory_board.py`, `tests/test_observatory.py`, éventuels tests `source_family`)
 - Test/verify: suite complète, ruff, build web si types board modifiés
