@@ -17,6 +17,13 @@ class AskOperatorParams(BaseModel):
     options: list[OperatorOption] = Field(
         min_length=2, max_length=6, description="2-6 answer choices"
     )
+    image_url: str | None = Field(
+        default=None,
+        description=(
+            "Optional public image URL shown with the question (candidate "
+            "validation). Telegram sends it as a photo; the URL stays in the text."
+        ),
+    )
 
 
 class WaitForEmailParams(BaseModel):

@@ -248,21 +248,104 @@ def test_resolver_question_is_stored_for_resolver_mailbox(config):
         db.close()
 
 
-def test_questions_are_delivered_one_at_a_time(config):
-    """The Telegram drip: a sent-but-unanswered question blocks the queue."""
+def test_questions_are_delivered_one_at_a_time_per_agent(config):
+    """One bot per agent: a coder question must not block a browser question.
+
+    Within the same agent type, only one question is on screen at a time.
+    """
     db = Database(config.db_file())
     try:
         db.enqueue_task("coder", "mission 1")
-        db.enqueue_task("browser", "mission 2")
-        db.create_ask("a1", 1, "coder", "q1", [{"label": "Oui"}])
-        db.create_ask("a2", 2, "browser", "q2", [{"label": "Oui"}])
+        db.enqueue_task("coder", "mission 2")
+        db.enqueue_task("browser", "mission 3")
+        db.create_ask("c1", 1, "coder", "coder q1", [{"label": "Oui"}])
+        db.create_ask("c2", 2, "coder", "coder q2", [{"label": "Oui"}])
+        db.create_ask("b1", 3, "browser", "browser q1", [{"label": "Oui"}])
 
-        assert telegram.next_ask_to_send(db)["id"] == "a1"
-        db.set_ask_telegram("a1", "42", 100)
-        assert telegram.next_ask_to_send(db) is None, "one question at a time"
+        assert telegram.next_ask_to_send(db)["id"] == "c1"
+        db.set_ask_telegram("c1", "42", 100)
+        assert telegram.next_ask_to_send(db)["id"] == "b1"
 
-        db.answer_ask("a1", "Oui")
-        assert telegram.next_ask_to_send(db)["id"] == "a2"
+        db.set_ask_telegram("b1", "43", 101)
+        assert telegram.next_ask_to_send(db) is None, "one question per agent"
+
+        db.answer_ask("c1", "Oui")
+        assert telegram.next_ask_to_send(db)["id"] == "c2"
+    finally:
+        db.close()
+
+
+def test_long_question_is_split_into_telegram_messages(config, monkeypatch):
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_api(token, method, payload, **kwargs):
+        calls.append((method, payload))
+        return {"result": {"message_id": 100 + len(calls)}}
+
+    monkeypatch.setattr(telegram, "_api_post", fake_api)
+    monkeypatch.setattr(telegram, "resolve_bot", lambda *args, **kwargs: ("token", "42"))
+    db = Database(config.db_file())
+    try:
+        db.enqueue_task("browser", "mission")
+        db.create_ask(
+            "long",
+            1,
+            "browser",
+            "x" * 9000,
+            [{"label": "Oui"}, {"label": "Non"}],
+        )
+        ask = db.get_ask("long")
+        sent = asyncio.run(telegram.send_ask(config, "browser", ask, None))
+        assert sent is not None
+        messages = [payload for method, payload in calls if method == "sendMessage"]
+        assert len(messages) >= 3
+        assert all(len(payload["text"]) <= telegram._TELEGRAM_TEXT_LIMIT for payload in messages)
+        assert all(payload["text"] in telegram.question_text(ask) for payload in messages)
+        assert "reply_markup" not in messages[0]
+        assert messages[-1]["reply_markup"]["inline_keyboard"]
+        assert sent[1] == 100 + len(calls)
+    finally:
+        db.close()
+
+
+def test_failed_browser_delivery_does_not_block_resolver(config, monkeypatch):
+    sent: list[str] = []
+
+    async def fake_send(cfg, agent, ask, vault_get):
+        sent.append(agent)
+        if agent == "browser":
+            return None
+        return "42", 500
+
+    monkeypatch.setattr(telegram, "send_ask", fake_send)
+    db = Database(config.db_file())
+    try:
+        db.enqueue_task("browser", "mission")
+        db.enqueue_task("resolver", "mission")
+        db.create_ask("b1", 1, "browser", "browser q", [{"label": "Oui"}])
+        db.create_ask("r1", 2, "resolver", "resolver q", [{"label": "Oui"}])
+
+        delivered = asyncio.run(telegram.send_due_asks(config, db, None))
+
+        assert sent == ["browser", "resolver"]
+        assert [ask["id"] for ask in delivered] == ["r1"]
+        assert db.get_ask("r1")["tg_message_id"] == 500
+        browser_ask = db.get_ask("b1")
+        assert browser_ask["delivery_attempts"] == 1
+        assert browser_ask["delivery_next_at"]
+    finally:
+        db.close()
+
+
+def test_failed_delivery_backs_off_before_retrying(config):
+    db = Database(config.db_file())
+    try:
+        db.enqueue_task("browser", "mission")
+        db.create_ask("b1", 1, "browser", "browser q", [{"label": "Oui"}])
+        db.record_ask_delivery_failure(
+            "b1", "message is too long", "2999-01-01T00:00:00+00:00"
+        )
+        assert telegram.next_ask_to_send(db) is None
     finally:
         db.close()
 
@@ -471,6 +554,68 @@ async def test_route_update_wakes_the_task_before_editing_the_card(config, monke
         assert handled is True
         assert calls == ["wake", "render"]
         assert db.get_ask("a1")["status"] == "answered"
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_only_one_open_question_per_agent(config):
+    """A second resolver task waits instead of stacking a second question."""
+    db = Database(config.db_file())
+    try:
+        db.enqueue_task("resolver", "mission 1")
+        db.enqueue_task("resolver", "mission 2")
+        first = asyncio.create_task(
+            telegram.ask_operator(
+                config,
+                db,
+                None,
+                agent="resolver",
+                task_id=1,
+                question="Première ?",
+                options=[{"label": "Oui"}, {"label": "Non"}],
+            )
+        )
+        ask1 = None
+        for _ in range(100):
+            pending = db.list_asks("pending")
+            if pending:
+                ask1 = pending[0]
+                break
+            await asyncio.sleep(0.01)
+        assert ask1 is not None and ask1["task_id"] == 1
+
+        second = asyncio.create_task(
+            telegram.ask_operator(
+                config,
+                db,
+                None,
+                agent="resolver",
+                task_id=2,
+                question="Seconde ?",
+                options=[{"label": "Oui"}, {"label": "Non"}],
+            )
+        )
+        await asyncio.sleep(0.2)
+        assert [ask["task_id"] for ask in db.list_asks("pending")] == [1]
+        assert db.pending_task_messages(2, "operator") == []
+
+        Mailbox(db).post(OPERATOR, "resolver", "Oui", 1)
+        db.answer_ask(ask1["id"], "Oui")
+        assert (await first)["answer"] == "Oui"
+
+        ask2 = None
+        for _ in range(100):
+            pending = db.list_asks("pending")
+            if pending:
+                ask2 = pending[0]
+                break
+            await asyncio.sleep(0.01)
+        assert ask2 is not None and ask2["task_id"] == 2
+
+        Mailbox(db).post(OPERATOR, "resolver", "Non", 2)
+        db.answer_ask(ask2["id"], "Non")
+        assert (await second)["answer"] == "Non"
     finally:
         db.close()
 

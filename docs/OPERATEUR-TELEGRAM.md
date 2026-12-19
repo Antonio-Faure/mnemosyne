@@ -43,8 +43,9 @@ ET sort du cadre écrit**.
   marque le message comme traité, pour que le superviseur ne la réinjecte pas
   au tick suivant.
 - **Aucune expiration** : le tool attend jusqu'à la réponse. Une question sans
-  réponse garde un worker et la place dans la file « une question à la fois » ;
-  il faut répondre (Telegram ou `mnemosyne answer`) ou annuler la tâche.
+  réponse garde un worker et la place dans la file « une question à la fois
+  par agent » ; il faut répondre (Telegram ou `mnemosyne answer`) ou annuler
+  la tâche.
 
 ## Ordonnancement
 
@@ -56,16 +57,37 @@ ET sort du cadre écrit**.
 4. Une activation bloquée sur `ask_operator` occupe un worker mais pas le
    canal : les autres tâches avancent. Les éventuelles tâches garées par
    l'ancien mode asynchrone restent sautées.
+5. **Une question opérateur ouverte prime sur un message système** : même si un
+   `[SOURCES READY]` est en attente, la tâche reste parkée jusqu'à la réponse.
+   Elle reprend ensuite avec la réponse **et** le message de sources. Un
+   redémarrage ne supprime ni la question en base ni le message Telegram : le
+   listener reprend `getUpdates` au même offset et la réponse reste valable.
 
-## Telegram : trois bots, une question à la fois
+## Telegram : trois bots, une question à la fois par agent
 
 - **Un bot par agent** (`coder`, `browser`, `resolver`) : tu sais toujours qui
-  parle, et les agents ne peuvent pas te poser une question en même temps.
-- **Une seule question à la fois** : la file d'attente est globale. Tant que la
-  question envoyée n'a pas de réponse, aucune autre n'est expédiée — quel que
-  soit l'agent ou la tâche. Dès que tu réponds, la suivante part.
+  parle, et chaque agent a son propre fil.
+- **Une seule question ouverte par type d'agent** : tant que la question d'un
+  agent n'a pas de réponse, aucune autre question de **ce même agent** n'est
+  enregistrée ni expédiée. Un second tâche du même agent attend son tour.
+  Les autres agents (bots séparés) peuvent avoir chacun une question en
+  parallèle : une question `browser` ne bloque plus une question `resolver`.
+  Dès que tu réponds, la question suivante de ce agent part.
 - La question part avec des **boutons inline** (2 à 6 options) + un bouton
   **✏️ Autre réponse** (tu réponds au message, texte libre, max 500 caractères).
+- **Question longue** : au-delà de 4096 caractères, Telegram refuse le
+  message. La question est découpée en plusieurs messages consécutifs ; les
+  boutons sont sur le dernier. On ne perd pas le brouillon long.
+- **Échec d'envoi** : le sender réessaie avec un backoff (2 s → 5 min), pas
+  toutes les deux secondes. Après 5 tentatives, la question passe en
+  `delivery_failed` et la tâche est réveillée avec l'échec au lieu de bloquer
+  un worker à vie.
+- **Un bot en échec ne bloque pas les autres** : à chaque tick, le sender
+  envoie au plus une question par agent. Une question `browser` non délivrée
+  n'empêche plus la question `resolver` de partir.
+- Si le tool fournit `image_url`, Telegram envoie d'abord une **photo** avec
+  la question en légende ; si l'URL n'est pas récupérable par Telegram, le
+  message texte reprend l'URL.
 - Seul **ton chat** est écouté ; tout autre expéditeur est ignoré.
 - Après ta réponse, le message Telegram est édité pour montrer le choix. Un
   bouton ancien reste utilisable : l'acquittement du clic peut expirer, la

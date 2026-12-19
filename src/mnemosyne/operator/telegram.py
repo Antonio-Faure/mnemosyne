@@ -6,8 +6,9 @@ Design (see docs/OPERATEUR-TELEGRAM.md):
   (coder, browser, resolver — never shared);
 * a question is stored (`operator_asks`), posted in the task's mailbox
   (`agent → operator`) and sent with inline keyboard buttons;
-* questions are delivered ONE AT A TIME: the next one is only sent after the
-  previous answer, so no two agents can ask at the same time;
+* questions are delivered ONE AT A TIME PER AGENT: a second question from the
+  same agent waits for the previous answer, while another agent's bot can ask
+  in parallel;
 * a tap (or a free-text reply) is routed back into the mailbox
   (`operator → agent`) and the bridge wakes the task immediately;
 * one process (the container) is the only update reader for the three bots,
@@ -20,6 +21,7 @@ import asyncio
 import json
 import os
 import secrets
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -37,6 +39,54 @@ _API = "https://api.telegram.org"
 _MAX_ANSWER = 500
 #: buttons we render ourselves; anything else is ignored
 _CALLBACK_PREFIX = "q"
+
+#: Telegram's hard limit is 4096 characters. Keep a margin so a chunk never
+#: lands exactly on the limit after Telegram's own normalization.
+_TELEGRAM_TEXT_LIMIT = 4000
+_TELEGRAM_CAPTION_LIMIT = 1024
+#: A question that cannot be delivered must not be retried every two seconds
+#: forever. After this many attempts it is marked failed and its waiter wakes.
+_MAX_DELIVERY_ATTEMPTS = 5
+_MAX_DELIVERY_BACKOFF_S = 300
+
+
+def _split_text(text: str, limit: int = _TELEGRAM_TEXT_LIMIT) -> list[str]:
+    """Split a long question on line/space boundaries, never above `limit`."""
+    value = str(text or "")
+    if not value:
+        return []
+    chunks: list[str] = []
+    while len(value) > limit:
+        cut = value.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = value.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunk = value[:cut].rstrip()
+        if chunk:
+            chunks.append(chunk)
+        value = value[cut:].lstrip()
+    if value:
+        chunks.append(value)
+    return chunks
+
+
+def _message_id(data: dict | None) -> int | None:
+    try:
+        return int(data["result"]["message_id"]) if data else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _delivery_ready(ask: dict, now: datetime | None = None) -> bool:
+    """False while a failed delivery is cooling down."""
+    raw = ask.get("delivery_next_at")
+    if not raw:
+        return True
+    try:
+        return datetime.fromisoformat(str(raw)) <= (now or datetime.now(UTC))
+    except ValueError:
+        return True
 
 
 def resolve_bot(config: Config, agent: str, vault_get) -> tuple[str, str] | None:
@@ -61,6 +111,8 @@ def question_text(ask: dict) -> str:
     """The question as the operator sees it (options numbered for the log)."""
     options = json.loads(ask["options"])
     lines = [f"❓ {ask['agent']} (tâche #{ask['task_id']}) — {ask['question']}"]
+    if ask.get("image_url"):
+        lines.append(f"🖼 {ask['image_url']}")
     for i, option in enumerate(options, start=1):
         detail = f" — {option['description']}" if option.get("description") else ""
         lines.append(f"{i}. {option['label']}{detail}")
@@ -178,52 +230,71 @@ async def _edit_message(token: str, chat_id: str, message_id: int, text: str) ->
 
 
 async def send_ask(config: Config, agent: str, ask: dict, vault_get) -> tuple[str, int] | None:
-    """Send one question to the right bot. Returns (chat_id, message_id)."""
+    """Send one question to the right bot. Returns (chat_id, last_message_id).
+
+    A question over Telegram's 4096-character limit is split into consecutive
+    messages; the inline keyboard is attached to the last one. This is not a
+    retry: it delivers the whole question instead of looping on a 400.
+    """
     bot = resolve_bot(config, agent, vault_get)
     if bot is None:
         return None
     token, chat_id = bot
-    data = await _api_post(token, "sendMessage", build_question_payload(ask, chat_id))
-    if not data:
+    payload = build_question_payload(ask, chat_id)
+    text = str(payload.get("text") or "")
+    reply_markup = payload.get("reply_markup")
+    last_message_id: int | None = None
+
+    if ask.get("image_url"):
+        if len(text) <= _TELEGRAM_CAPTION_LIMIT:
+            data = await _api_post(
+                token,
+                "sendPhoto",
+                {
+                    "chat_id": chat_id,
+                    "photo": ask["image_url"],
+                    "caption": text,
+                    "reply_markup": reply_markup,
+                },
+                quiet=True,
+            )
+            last_message_id = _message_id(data)
+            if last_message_id is not None:
+                return chat_id, last_message_id
+        else:
+            # A photo caption is capped at 1024: send a short caption, then the
+            # full question as normal messages below.
+            await _api_post(
+                token,
+                "sendPhoto",
+                {
+                    "chat_id": chat_id,
+                    "photo": ask["image_url"],
+                    "caption": f"Question #{ask.get('task_id')} — texte ci-dessous",
+                },
+                quiet=True,
+            )
+
+    chunks = _split_text(text)
+    if not chunks:
         return None
-    try:
-        return chat_id, int(data["result"]["message_id"])
-    except (KeyError, TypeError, ValueError):
+    for index, chunk in enumerate(chunks):
+        body: dict[str, Any] = {"chat_id": chat_id, "text": chunk}
+        if index == len(chunks) - 1 and reply_markup:
+            body["reply_markup"] = reply_markup
+        data = await _api_post(token, "sendMessage", body)
+        last_message_id = _message_id(data)
+        if last_message_id is None:
+            return None
+    if last_message_id is None:
         return None
+    return chat_id, last_message_id
 
 
-async def ask_operator(
-    config: Config,
-    db: Database,
-    vault_get,
-    *,
-    agent: str,
-    task_id: int,
-    question: str,
-    options: list[dict[str, Any]],
-    wait: bool = True,
+async def _wait_for_ask(
+    db: Database, ask_id: str, task_id: int, agent: str
 ) -> dict[str, Any]:
-    """Register a question and, by default, WAIT for the operator's answer.
-
-    The call is synchronous for the agent: the tool does not return until the
-    operator answers (or the timeout expires), so the agent sees the answer in
-    the same turn. Delivery still goes through the one-at-a-time Telegram
-    sender; the listener writes the answer to ``operator_asks`` and the mailbox.
-
-    There is no timeout: the tool waits until the operator answers. The task
-    keeps one worker, but the queue and the Telegram channel stay available for
-    other tasks. ``wait=False`` is reserved for tests/CLI helpers.
-    """
-    ask_id = secrets.token_hex(5)
-    mailbox = Mailbox(db)
-    body = question_text(
-        {"agent": agent, "task_id": task_id, "question": question, "options": json.dumps(options)}
-    )
-    message_id = mailbox.post(agent, OPERATOR, body, task_id)
-    db.create_ask(ask_id, task_id, agent, question, options, message_id=message_id)
-    if not wait:
-        return {"ask_id": ask_id, "status": "pending", "answer": None}
-
+    """Wait for one registered question; consume its answer exactly once."""
     while True:
         ask = db.get_ask(ask_id)
         if ask is None:
@@ -247,47 +318,197 @@ async def ask_operator(
         await asyncio.sleep(0.5)
 
 
+async def ask_operator(
+    config: Config,
+    db: Database,
+    vault_get,
+    *,
+    agent: str,
+    task_id: int,
+    question: str,
+    options: list[dict[str, Any]],
+    image_url: str | None = None,
+    wait: bool = True,
+) -> dict[str, Any]:
+    """Register a question and, by default, WAIT for the operator's answer.
+
+    The call is synchronous for the agent: the tool does not return until the
+    operator answers, so the agent sees the answer in the same turn. There is
+    **one open question per agent type**: a second task of the same agent waits
+    until the first question is answered, then registers its own. Different
+    agents have different bots and can ask in parallel. The listener writes the
+    answer to ``operator_asks`` and the mailbox.
+
+    There is no timeout: the tool waits until the operator answers. The task
+    keeps one worker, but the queue and the other agents stay available.
+    ``wait=False`` is reserved for tests/CLI helpers.
+    """
+    pending = [
+        ask for ask in db.list_asks("pending") if str(ask.get("agent") or "") == agent
+    ]
+    same_task = next(
+        (ask for ask in pending if int(ask.get("task_id") or 0) == task_id), None
+    )
+    if same_task is not None:
+        # Idempotent retry: never register a second question for one task.
+        if not wait:
+            return {
+                "ask_id": same_task["id"],
+                "status": str(same_task.get("status") or "pending"),
+                "answer": same_task.get("answer"),
+            }
+        return await _wait_for_ask(db, same_task["id"], task_id, agent)
+
+    if pending:
+        current = pending[0]
+        if not wait:
+            return {
+                "ask_id": current["id"],
+                "status": "blocked",
+                "answer": None,
+                "blocked_by_task": current.get("task_id"),
+            }
+        log.info(
+            "operator: %s already has an open question (task #%s); task #%s waits",
+            agent,
+            current.get("task_id"),
+            task_id,
+        )
+        while any(
+            str(ask.get("agent") or "") == agent for ask in db.list_asks("pending")
+        ):
+            await asyncio.sleep(1.0)
+
+    ask_id = secrets.token_hex(5)
+    mailbox = Mailbox(db)
+    body = question_text(
+        {
+            "agent": agent,
+            "task_id": task_id,
+            "question": question,
+            "options": json.dumps(options),
+            "image_url": image_url,
+        }
+    )
+    message_id = mailbox.post(agent, OPERATOR, body, task_id)
+    db.create_ask(
+        ask_id,
+        task_id,
+        agent,
+        question,
+        options,
+        message_id=message_id,
+        image_url=image_url,
+    )
+    if not wait:
+        return {"ask_id": ask_id, "status": "pending", "answer": None}
+    return await _wait_for_ask(db, ask_id, task_id, agent)
+
+
 def _awaiting_answer(ask: dict) -> bool:
     """True when this question is already on the operator's screen."""
     return bool(ask.get("tg_message_id") or ask.get("tg_prompt_id"))
 
 
-def next_ask_to_send(db: Database, *, since: str | None = None) -> dict | None:
-    """The next question to send, or None when one is already awaiting an answer.
+def next_ask_to_send(
+    db: Database,
+    *,
+    since: str | None = None,
+    exclude_agents: set[str] | None = None,
+) -> dict | None:
+    """The next question to send, one unanswered question per agent type.
 
-    This is the whole one-at-a-time mechanic: as long as a sent question has no
-    answer, nothing else is delivered — whatever the agent or the task. `since`
-    (ISO timestamp) skips a backlog created before the channel was enabled.
+    Each agent has its own bot and chat, so a browser question must not block
+    a resolver question. Within one agent type, only one question is on screen
+    at a time: the next one waits for the answer. `since` (ISO timestamp)
+    skips a backlog created before the channel was enabled.
     """
     pending = db.list_asks(status="pending")
     if since:
         pending = [ask for ask in pending if str(ask.get("created_at") or "") >= since]
-    if any(_awaiting_answer(ask) for ask in pending):
-        return None
+    skip = exclude_agents or set()
+    busy = {
+        str(ask.get("agent") or "")
+        for ask in pending
+        if _awaiting_answer(ask)
+    }
     for ask in pending:
-        if not _awaiting_answer(ask):
-            return ask
+        agent = str(ask.get("agent") or "")
+        if _awaiting_answer(ask):
+            continue
+        if agent in busy or agent in skip:
+            continue
+        if int(ask.get("delivery_attempts") or 0) >= _MAX_DELIVERY_ATTEMPTS:
+            continue
+        if not _delivery_ready(ask):
+            continue
+        return ask
     return None
+
+
+async def _deliver_one(config: Config, db: Database, ask: dict, vault_get) -> bool:
+    """Deliver one ask, recording a bounded backoff on failure."""
+    sent = await send_ask(config, ask["agent"], ask, vault_get)
+    if sent:
+        db.set_ask_telegram(ask["id"], sent[0], sent[1])
+        log.info(
+            "operator: question %s envoyée (agent %s, tâche #%s)",
+            ask["id"],
+            ask["agent"],
+            ask["task_id"],
+        )
+        return True
+    attempts = int(ask.get("delivery_attempts") or 0) + 1
+    delay = min(_MAX_DELIVERY_BACKOFF_S, 2**attempts)
+    next_at = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
+    count = db.record_ask_delivery_failure(
+        ask["id"], "telegram send failed (voir les logs)", next_at
+    )
+    if count >= _MAX_DELIVERY_ATTEMPTS:
+        db.mark_ask_delivery_failed(
+            ask["id"],
+            f"télégramme non délivrable après {count} tentatives (voir les logs)",
+        )
+        log.error(
+            "operator: question %s définitivement non délivrable (%d tentatives)",
+            ask["id"],
+            count,
+        )
+    else:
+        log.warning(
+            "operator: question %s non délivrée (%d/%d), nouvel essai dans %ds",
+            ask["id"],
+            count,
+            _MAX_DELIVERY_ATTEMPTS,
+            delay,
+        )
+    return False
+
+
+async def send_due_asks(
+    config: Config, db: Database, vault_get, *, since: str | None = None
+) -> list[dict]:
+    """Deliver at most one question per agent, so one bot cannot block another."""
+    delivered: list[dict] = []
+    attempted: set[str] = set()
+    while True:
+        ask = next_ask_to_send(db, since=since, exclude_agents=attempted)
+        if ask is None:
+            return delivered
+        agent = str(ask.get("agent") or "")
+        attempted.add(agent)
+        if await _deliver_one(config, db, ask, vault_get):
+            delivered.append(ask)
 
 
 async def send_next_ask(
     config: Config, db: Database, vault_get, *, since: str | None = None
 ) -> dict | None:
-    """Deliver the next pending question (if the channel is idle)."""
+    """Deliver the next pending question (kept for callers that send one)."""
     ask = next_ask_to_send(db, since=since)
     if ask is None:
         return None
-    sent = await send_ask(config, ask["agent"], ask, vault_get)
-    if not sent:
-        return None
-    db.set_ask_telegram(ask["id"], sent[0], sent[1])
-    log.info(
-        "operator: question %s envoyée (agent %s, tâche #%s)",
-        ask["id"],
-        ask["agent"],
-        ask["task_id"],
-    )
-    return ask
+    return ask if await _deliver_one(config, db, ask, vault_get) else None
 
 
 def _deliver(db: Database, ask: dict, answer: str) -> None:
@@ -514,9 +735,9 @@ async def poll_once(config: Config, db: Database, vault_get) -> int:
                 # advance only AFTER the update was handled: a crash mid-batch
                 # must not consume updates that were never routed
                 db.set_kv(offset_key, int(update["update_id"]) + 1)
-    # The answer (if any) just freed the channel: send the next question.
+    # The answer (if any) just freed the channel: send the next questions.
     since = db.get_kv("telegram_since") or None
-    await send_next_ask(config, db, vault_get, since=since)
+    await send_due_asks(config, db, vault_get, since=since)
     return handled
 
 
@@ -568,12 +789,12 @@ async def _poll_bot(
 
 
 async def _sender_loop(config: Config, db: Database, vault_get) -> None:
-    """Send the next queued question as soon as the channel is free."""
+    """Send one queued question per agent as soon as the channels are free."""
     interval = max(0.5, float(config.operator.send_interval_s))
     while True:
         try:
             since = db.get_kv("telegram_since") or None
-            await send_next_ask(config, db, vault_get, since=since)
+            await send_due_asks(config, db, vault_get, since=since)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - the sender must never die
