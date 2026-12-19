@@ -61,6 +61,38 @@ function waitingText(type: WaitingType): string {
   return "text-violet-300";
 }
 
+function prLabel(state: string | null | undefined): string {
+  if (state === "merged") return "PR mergée";
+  if (state === "closed") return "PR fermée";
+  if (state === "open") return "PR ouverte";
+  return "PR";
+}
+
+function PrLink({
+  url,
+  state,
+  label,
+}: {
+  url: string;
+  state?: string | null;
+  label?: string;
+}) {
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => event.stopPropagation()}
+      title={url}
+      className="inline-flex items-center gap-0.5 rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[11px] font-medium text-sky-300 no-underline hover:border-sky-400/50 hover:text-sky-200"
+    >
+      <GitPullRequest size={11} />
+      {label ?? prLabel(state)}
+    </a>
+  );
+}
+
 const STATUS_LABELS: Record<string, string> = {
   pending: "En file",
   running: "En cours",
@@ -93,12 +125,21 @@ function MissionRow({ mission }: { mission: BoardMission }) {
         className="min-w-0 truncate text-slate-300"
         title={`Mission de source #${mission.task_id ?? "?"}${
           mission.source_id ? ` · ${mission.source_id}` : ""
-        } — voir L’Atelier`}
+        } — voir L’Atelier${
+          mission.evidence_summary ? ` · ${mission.evidence_summary}` : ""
+        }`}
       >
         Mission #{mission.task_id ?? "?"}
         {mission.source_id ? ` · ${mission.source_id}` : ""}
       </span>
-      <span className={`shrink-0 whitespace-nowrap ${tone}`}>{label}</span>
+      <span
+        className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap ${tone}`}
+      >
+        {mission.pr_url ? (
+          <PrLink url={mission.pr_url} state={mission.pr_state} />
+        ) : null}
+        <span>{label}</span>
+      </span>
     </li>
   );
 }
@@ -192,10 +233,14 @@ export const BoardCard = memo(function BoardCard({
                 className={`inline-flex items-center gap-1 font-semibold ${outcomeText(
                   card.outcome,
                 )}`}
+                title={card.evidence_summary || undefined}
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-current transition-transform group-hover:scale-125" />
                 {card.outcome_label}
               </span>
+            ) : null}
+            {card.pr_url && !waiting.some((item) => item.pr_open) ? (
+              <PrLink url={card.pr_url} state={card.pr_state} />
             ) : null}
             {waiting.map((item) => (
               <span
@@ -208,17 +253,11 @@ export const BoardCard = memo(function BoardCard({
                 <WaitingIcon type={item.type} />
                 {item.label}
                 {item.pr_open && item.pr_url ? (
-                  <a
-                    href={item.pr_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    onClick={(event) => event.stopPropagation()}
-                    onKeyDown={(event) => event.stopPropagation()}
-                    className="inline-flex items-center gap-0.5 underline decoration-dotted underline-offset-2 hover:text-pink-200"
-                  >
-                    <GitPullRequest size={11} />
-                    {item.badge ?? "PR en revue"}
-                  </a>
+                  <PrLink
+                    url={item.pr_url}
+                    state={item.pr_state}
+                    label={item.badge ?? "PR en revue"}
+                  />
                 ) : null}
               </span>
             ))}

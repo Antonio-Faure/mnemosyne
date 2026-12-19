@@ -321,14 +321,37 @@ def test_prompts_state_the_structured_source_contract():
 
     for text in (coder, browser):
         assert "finish_source" in text
+        assert 'finish_source(outcome="' in text
+        assert "finish_source(outcome=" in text
+        assert "hors mission de source" in text.lower()
         assert "added" in text
         assert "abandoned" in text
         assert "PR" in text
         # No PR for a non-added outcome (abandon/refusal/coverage).
         assert "aucune pr" in text.lower() or "pas de pr" in text.lower()
 
+    assert 'finish_source(outcome="added"' in coder
+    assert "open_pr` →\n  `finish_source" in coder
+    assert "pas de scraper — `finish`" not in coder
+    assert '`send_message(to="coder")` + `finish`' not in browser
+    assert "puis `finish` avec un bilan factuel" not in browser
+    assert "`send_message(to=\"coder\")` si utile, puis sur une mission de source" in browser
+
     assert "source_family" not in resolver
     assert "source_family" not in method
     assert "source_family" not in discovery
     assert "`review`" not in method
     assert " en review " not in method
+
+
+def test_board_card_renders_structured_pr_links():
+    repo = Path(__file__).resolve().parents[1]
+    text = (repo / "web" / "src" / "components" / "BoardCard.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert 'rel="noopener noreferrer"' in text
+    assert 'target="_blank"' in text
+    assert "mission.pr_url" in text
+    assert "card.pr_url" in text
+    assert "item.pr_url" in text
+    assert "stopPropagation" in text
