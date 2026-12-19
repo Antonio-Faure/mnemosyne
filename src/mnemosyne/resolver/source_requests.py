@@ -546,6 +546,41 @@ async def _call_fetch(
     return result
 
 
+_FILES_PER_PAGE = 100
+_MAX_FILES_PAGES = 20
+
+
+async def _fetch_pr_files(
+    fetch: Callable[[str, str, dict[str, str]], Awaitable[Any]],
+    base_url: str,
+    headers: dict[str, str],
+) -> list[Any] | None:
+    """Return every changed file of a PR, iterating bounded API pages.
+
+    GitHub returns at most 30 files per page by default; ``per_page=100`` and
+    a bounded page loop keep a descriptor/connector on page 2+ discoverable.
+    Returns ``None`` when any page response is unusable (state stays unchanged).
+    """
+    collected: list[Any] = []
+    for page in range(1, _MAX_FILES_PAGES + 1):
+        url = (
+            f"{base_url}/files?per_page={_FILES_PER_PAGE}&page={page}"
+        )
+        files_data = await _call_fetch(fetch, "GET", url, headers)
+        if isinstance(files_data, dict):
+            files = files_data.get("files")
+        elif isinstance(files_data, list):
+            files = files_data
+        else:
+            return None
+        if not isinstance(files, list):
+            return None
+        collected.extend(files)
+        if len(files) < _FILES_PER_PAGE:
+            return collected
+    return collected
+
+
 def _set_pr_state(db: Database, request_ids: list[int], pr_state: str) -> None:
     if not request_ids:
         return
@@ -649,19 +684,11 @@ async def refresh_pr_states(
             )
         elif state == "merged" or (state == "closed" and merged):
             try:
-                files_data = await _call_fetch(
-                    fetch_fn, "GET", f"{base_url}/files", headers
-                )
+                files = await _fetch_pr_files(fetch_fn, base_url, headers)
             except Exception as exc:  # noqa: BLE001 - keep previous state
                 log.debug("GitHub PR files lookup failed for %s: %s", pr_url, exc)
                 continue
-            if isinstance(files_data, dict):
-                files = files_data.get("files")
-            elif isinstance(files_data, list):
-                files = files_data
-            else:
-                files = None
-            if not isinstance(files, list):
+            if files is None:
                 continue
             if _touches_source(files):
                 _set_pr_state(db, request_ids, "merged")

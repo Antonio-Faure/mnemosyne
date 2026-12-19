@@ -728,7 +728,7 @@ async def test_refresh_pr_states_merged_without_descriptor_or_connector_fails(co
         _, request_id = _pr_open_request(db, resolver, source_id="source_docs")
 
         async def fetch(method, url, headers):
-            if url.endswith("/files"):
+            if "/files" in url:
                 return {"files": [{"filename": "docs/README.md"}]}
             return {"state": "closed", "merged": True}
 
@@ -754,7 +754,8 @@ async def test_refresh_pr_states_merged_with_descriptor_stays_pr_open_until_sync
         _, request_id = _pr_open_request(db, resolver, source_id="gallica")
 
         async def fetch(method, url, headers):
-            if url.endswith("/files"):
+            if "/files" in url:
+                assert "per_page=100" in url
                 return {"files": [{"filename": "config/sources/gallica.yaml"}]}
             return {"state": "closed", "merged": True}
 
@@ -774,6 +775,53 @@ async def test_refresh_pr_states_merged_with_descriptor_stays_pr_open_until_sync
         assert request["status"] == "added"
         assert request["completed_at"] is not None
         assert db.get_task(resolver)["ready_at"] is not None
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_file",
+    [
+        "config/sources/gallica.yaml",
+        "src/mnemosyne/sources/gallica.py",
+    ],
+)
+async def test_refresh_pr_states_finds_source_on_later_files_page(
+    config, source_file
+):
+    db = _db(config)
+    try:
+        resolver = _resolver(db)
+        _, request_id = _pr_open_request(db, resolver, source_id="gallica")
+        requested_urls: list[str] = []
+
+        async def fetch(method, url, headers):
+            if "/files" in url:
+                requested_urls.append(url)
+                if "&page=1" in url:
+                    return {
+                        "files": [
+                            {"filename": f"docs/page-one-{i}.md"}
+                            for i in range(100)
+                        ]
+                    }
+                if "&page=2" in url:
+                    return {"files": [{"filename": source_file}]}
+                return {"files": []}
+            return {"state": "closed", "merged": True}
+
+        ready = await refresh_pr_states(config, db, fetch=fetch)
+
+        assert ready == []
+        request = _request(db, request_id)
+        assert request["status"] == "pr_open"
+        assert request["pr_state"] == "merged"
+        assert db.task_waiting_on_sources(resolver) is True
+        assert len(requested_urls) == 2
+        assert "per_page=100" in requested_urls[0]
+        assert "&page=1" in requested_urls[0]
+        assert "&page=2" in requested_urls[1]
     finally:
         db.close()
 
@@ -806,7 +854,7 @@ async def test_refresh_pr_states_files_fetch_error_leaves_merged_state_unchanged
         _, request_id = _pr_open_request(db, resolver, source_id="source_merged_err")
 
         async def fetch(method, url, headers):
-            if url.endswith("/files"):
+            if "/files" in url:
                 raise RuntimeError("files api down")
             return {"state": "closed", "merged": True}
 
