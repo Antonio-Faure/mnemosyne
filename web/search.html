@@ -375,6 +375,7 @@
 
     .result.is-broken img { display: none; }
     .result.is-broken .result-fallback { display: grid; }
+    .result.is-broken .result-media { display: none; }
 
     .result-source {
       margin: 12px 0 4px;
@@ -840,8 +841,11 @@
 
       const SUGGESTIONS = ["Pechelbronn", "Lacq", "derrick", "ouvriers du pétrole", "raffinerie"];
       const RECENT_KEY = "mnemosyne.recent";
+      const MAX_RESULTS = 60;
       let sourcesById = {};
       let activeController = null;
+      let currentResults = new Map();
+      let searchStarted = 0;
 
       function sourceName(id) {
         return (sourcesById[id] && sourcesById[id].name) || id || "Source inconnue";
@@ -1074,33 +1078,46 @@
         else lightbox.setAttribute("open", "");
       }
 
+      function imageCandidates(asset) {
+        const candidates = [];
+        for (const value of [asset.thumbnail_url, asset.image_url]) {
+          const url = typeof value === "string" ? value.trim() : "";
+          if (url && !candidates.includes(url)) candidates.push(url);
+        }
+        return candidates;
+      }
+
       function resultCard(asset, index) {
         const article = el("article", "result");
         const page = asset.page_url || asset.image_url || null;
-        const image = asset.thumbnail_url || asset.image_url || null;
+        const images = imageCandidates(asset);
         const title = (asset.title || "").trim() || "Sans titre";
 
-        const media = el("button", "result-media");
-        media.type = "button";
-        media.setAttribute("aria-label", `Agrandir l'image : ${title}`);
-        media.addEventListener("click", () => openLightbox(asset));
-        if (image) {
+        if (images.length) {
+          const media = el("button", "result-media");
+          media.type = "button";
+          media.setAttribute("aria-label", `Agrandir l'image : ${title}`);
+          media.addEventListener("click", () => openLightbox(asset));
           const img = document.createElement("img");
-          img.src = image;
+          let candidateIndex = 0;
+          img.src = images[candidateIndex];
           img.alt = title;
           img.loading = index < 6 ? "eager" : "lazy";
           img.decoding = "async";
           img.addEventListener("error", () => {
-            article.classList.add("is-broken");
-            img.remove();
-          }, { once: true });
+            candidateIndex += 1;
+            if (candidateIndex < images.length) {
+              img.src = images[candidateIndex];
+            } else {
+              article.classList.add("is-broken");
+              media.remove();
+            }
+          });
           media.appendChild(img);
+          article.appendChild(media);
         } else {
           article.classList.add("is-broken");
         }
-        const fallback = el("span", "result-fallback", "Image indisponible");
-        media.appendChild(fallback);
-        article.appendChild(media);
 
         article.appendChild(el("p", "result-source", sourceName(asset.source_id)));
         const heading = el("h3", "result-title");
@@ -1132,16 +1149,27 @@
         lightbox.classList.remove("is-broken");
       });
 
-      function renderResults(data, elapsedMs, query) {
+      function renderResults(data, elapsedMs, query, options = {}) {
+        const live = Boolean(options.live);
+        const timedOutSources = Array.isArray(options.timedOutSources) ? options.timedOutSources : [];
+        const count = Number(data.count || 0);
+        if (live && !count) return;
+
         clear(content);
 
         const head = el("div", "results-head");
-        const count = Number(data.count || 0);
         const title = count === 1 ? "1 résultat" : `${formatCount(count)} résultats`;
         head.appendChild(el("h2", "results-title", title));
         const meta = el("span", "results-meta");
         const seconds = (elapsedMs / 1000).toFixed(elapsedMs < 10000 ? 1 : 0).replace(".", ",");
-        meta.textContent = `pour « ${query} » · ${seconds} s`;
+        if (live) {
+          meta.textContent = `pour « ${query} » · recherche…`;
+        } else {
+          const timedOut = timedOutSources.length
+            ? ` · ${timedOutSources.length} source(s) lente(s) sans réponse`
+            : "";
+          meta.textContent = `pour « ${query} » · ${seconds} s${timedOut}`;
+        }
         head.appendChild(meta);
         content.appendChild(head);
 
@@ -1150,11 +1178,16 @@
           return;
         }
 
+        const sorted = (Array.isArray(data.results) ? data.results.slice() : [])
+          .sort((a, b) => Number(b.score || 0) - Number(a.score || 0))
+          .slice(0, MAX_RESULTS);
         const grid = el("div", "results-grid");
-        data.results.forEach((asset, index) => grid.appendChild(resultCard(asset, index)));
+        sorted.forEach((asset, index) => grid.appendChild(resultCard(asset, index)));
         content.appendChild(grid);
-        document.title = `${title} pour « ${query} » — Mnemosyne`;
-        remember(query);
+        if (!live) {
+          document.title = `${title} pour « ${query} » — Mnemosyne`;
+          remember(query);
+        }
       }
 
       function currentQuery() {
@@ -1162,10 +1195,7 @@
       }
 
       function paramsFor(query) {
-        // Per-source limit. A single source gets a fuller page; the federated
-        // search stays lean so one slow source cannot dominate the request.
-        const limit = sourceSelect.value ? "12" : "8";
-        const params = new URLSearchParams({ q: query, limit });
+        const params = new URLSearchParams({ q: query, limit: String(MAX_RESULTS) });
         if (sourceSelect.value) params.set("source", sourceSelect.value);
         const from = Number(yearFrom.value);
         const to = Number(yearTo.value);
@@ -1207,6 +1237,17 @@
         }
       }
 
+      function mergeBatch(batchResults) {
+        for (const result of batchResults || []) {
+          if (result && result.id) currentResults.set(result.id, result);
+        }
+        const merged = Array.from(currentResults.values())
+          .sort((a, b) => Number(b.score || 0) - Number(a.score || 0))
+          .slice(0, MAX_RESULTS);
+        currentResults = new Map(merged.map((result) => [result.id, result]));
+        return merged;
+      }
+
       async function runSearch({ push = false } = {}) {
         const query = currentQuery();
         if (!query) {
@@ -1219,21 +1260,85 @@
         if (activeController) activeController.abort();
         const controller = new AbortController();
         activeController = controller;
+        currentResults = new Map();
+        searchStarted = performance.now();
 
         setBusy(true);
         showLoading();
-        const started = performance.now();
 
+        let finished = false;
         try {
-          const response = await fetch(`/search?${paramsFor(query).toString()}`, {
+          const response = await fetch(`/search/stream?${paramsFor(query).toString()}`, {
             signal: controller.signal,
-            headers: { Accept: "application/json" },
+            headers: { Accept: "application/x-ndjson" },
           });
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const data = await response.json();
-          const elapsed = performance.now() - started;
-          renderResults(data, elapsed, query);
-          syncUrl(query, push);
+          if (!response.body) throw new Error("flux indisponible");
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+
+          const handleEvent = (event) => {
+            if (controller.signal.aborted || !event || typeof event !== "object") return;
+            if (event.type === "batch") {
+              const merged = mergeBatch(event.results);
+              const elapsed = Number.isFinite(event.elapsed_ms)
+                ? event.elapsed_ms
+                : performance.now() - searchStarted;
+              renderResults(
+                { count: currentResults.size, results: merged },
+                elapsed,
+                query,
+                { live: true }
+              );
+            } else if (event.type === "done") {
+              finished = true;
+              const finalResults = Array.isArray(event.results) ? event.results : [];
+              currentResults = new Map(
+                finalResults.filter((result) => result && result.id).map((result) => [result.id, result])
+              );
+              renderResults(
+                { count: Number(event.count ?? finalResults.length), results: finalResults },
+                Number.isFinite(event.elapsed_ms) ? event.elapsed_ms : performance.now() - searchStarted,
+                query,
+                { live: false, timedOutSources: event.timed_out_sources }
+              );
+              syncUrl(query, push);
+              if (activeController === controller) setBusy(false);
+            }
+          };
+
+          const drain = () => {
+            let newline = buffer.indexOf("\n");
+            while (newline >= 0) {
+              const line = buffer.slice(0, newline).trim();
+              buffer = buffer.slice(newline + 1);
+              if (line) handleEvent(JSON.parse(line));
+              newline = buffer.indexOf("\n");
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            drain();
+          }
+          buffer += decoder.decode();
+          drain();
+          if (buffer.trim()) handleEvent(JSON.parse(buffer));
+
+          if (!finished && !controller.signal.aborted) {
+            const finalResults = Array.from(currentResults.values());
+            renderResults(
+              { count: finalResults.length, results: finalResults },
+              performance.now() - searchStarted,
+              query,
+              { live: false, timedOutSources: [] }
+            );
+            syncUrl(query, push);
+          }
         } catch (error) {
           if (error && error.name === "AbortError") return;
           showError();

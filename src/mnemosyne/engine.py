@@ -6,6 +6,8 @@ Shared by the CLI, the aggregation API and the heartbeat.
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 from mnemosyne.catalog import Catalog
@@ -74,8 +76,134 @@ class Engine:
         # one record: collapse identical title+creator across sources
         return dedup_across_sources(normalize(merged))
 
+    async def search_stream(
+        self,
+        query: str,
+        source_ids: list[str] | None = None,
+        limit: int = 60,
+        *,
+        date_from: int | None = None,
+        date_to: int | None = None,
+        deadline_s: float | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Query sources in parallel and yield each batch as soon as it arrives.
+
+        Slow or dead sources are cancelled at the deadline and reported in the
+        final ``done`` event; they never hold the other sources hostage.
+        """
+        started = time.monotonic()
+
+        def elapsed_ms() -> int:
+            return int((time.monotonic() - started) * 1000)
+
+        if deadline_s is None:
+            deadline_s = self.config.api.search_deadline_s
+        deadline = started + max(0.0, deadline_s)
+
+        descriptors = sorted(
+            (
+                d
+                for d in self.catalog.list()
+                if d.enabled and (source_ids is None or d.id in source_ids)
+            ),
+            key=lambda d: (-d.priority, d.id),
+        )
+        if not descriptors:
+            yield {
+                "type": "done",
+                "assets": [],
+                "timed_out_sources": [],
+                "elapsed_ms": elapsed_ms(),
+            }
+            return
+
+        per_source = (
+            limit
+            if len(descriptors) == 1
+            else min(limit, self.config.api.search_per_source_limit)
+        )
+        tasks: dict[asyncio.Task[list[Asset]], SourceDescriptor] = {
+            asyncio.create_task(
+                self._search_one(
+                    d,
+                    query,
+                    per_source,
+                    date_from=date_from,
+                    date_to=date_to,
+                )
+            ): d
+            for d in descriptors
+        }
+        pending: set[asyncio.Task[list[Asset]]] = set(tasks)
+        seen_ids: set[str] = set()
+        accumulated: list[Asset] = []
+        timed_out_sources: list[str] = []
+
+        try:
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    break
+                for task in tasks:
+                    if task not in done:
+                        continue
+                    descriptor = tasks[task]
+                    if task.cancelled():
+                        timed_out_sources.append(descriptor.id)
+                        continue
+                    exc = task.exception()
+                    if exc is not None:
+                        log.debug("source search failed: %s", exc)
+                        continue
+                    fresh = [
+                        asset
+                        for asset in normalize(task.result() or [])
+                        if asset.id not in seen_ids
+                    ][:per_source]
+                    seen_ids.update(asset.id for asset in fresh)
+                    accumulated.extend(fresh)
+                    yield {
+                        "type": "batch",
+                        "source_id": descriptor.id,
+                        "assets": fresh,
+                        "elapsed_ms": elapsed_ms(),
+                    }
+
+            if pending:
+                expired = [task for task in tasks if task in pending]
+                for task in expired:
+                    task.cancel()
+                await asyncio.gather(*expired, return_exceptions=True)
+                timed_out_sources.extend(tasks[task].id for task in expired)
+                pending.clear()
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        yield {
+            "type": "done",
+            "assets": accumulated,
+            "timed_out_sources": timed_out_sources,
+            "elapsed_ms": elapsed_ms(),
+        }
+
     async def _search_one(
-        self, descriptor: SourceDescriptor, query: str, limit: int
+        self,
+        descriptor: SourceDescriptor,
+        query: str,
+        limit: int,
+        *,
+        date_from: int | None = None,
+        date_to: int | None = None,
     ) -> list[Asset]:
         connector = build_connector(descriptor, self.http)
         if connector is None:
@@ -95,9 +223,15 @@ class Engine:
             # make the descriptor's declared politeness real (seconds per call)
             self.governor.set_domain_interval(domain_of(descriptor.base_url), 1.0 / float(rate))
         index = DedupIndex()
+        filters: dict[str, Any] = {}
+        if date_from is not None:
+            filters["date_from"] = date_from
+        if date_to is not None:
+            filters["date_to"] = date_to
         try:
             assets = await asyncio.wait_for(
-                connector.search(query, limit=limit), timeout=SOURCE_SEARCH_TIMEOUT_S
+                connector.search(query, limit=limit, **filters),
+                timeout=SOURCE_SEARCH_TIMEOUT_S,
             )
         except TimeoutError:
             log.warning(
