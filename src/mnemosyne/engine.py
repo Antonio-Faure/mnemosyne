@@ -19,6 +19,7 @@ from mnemosyne.models import Asset, SourceDescriptor, SourceState
 from mnemosyne.normalize import DedupIndex, dedup_across_sources, normalize
 from mnemosyne.reputation import Governor, GovernorBlocked
 from mnemosyne.secrets import export_vault_secrets
+from mnemosyne.source_flags import active_flags, active_source_ids, flag_summary
 from mnemosyne.sources import build_connector
 
 log = get_logger("engine")
@@ -27,6 +28,21 @@ log = get_logger("engine")
 #: page through APIs (10 s pacing, 30 s HTTP timeout, 3 retries) and one dead
 #: host would otherwise stall every caller — the resolver included.
 SOURCE_SEARCH_TIMEOUT_S = 60.0
+
+
+def _is_permanent_failure(exc: Exception) -> bool:
+    """Auth/config errors are real immediately; network/anti-bot errors get a retry."""
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in (
+            "clé api absente",
+            "api key",
+            "unauthorized",
+            "401",
+            "invalid token",
+        )
+    )
 
 
 class Engine:
@@ -47,11 +63,17 @@ class Engine:
         query: str,
         source_ids: list[str] | None = None,
         limit: int = 20,
+        *,
+        date_from: int | None = None,
+        date_to: int | None = None,
     ) -> list[Asset]:
+        blocked = active_source_ids()
         descriptors = [
             d
             for d in self.catalog.list()
-            if d.enabled and (source_ids is None or d.id in source_ids)
+            if d.enabled
+            and d.id not in blocked
+            and (source_ids is None or d.id in source_ids)
         ]
         if not descriptors:
             return []
@@ -63,7 +85,16 @@ class Engine:
             return []
 
         results = await asyncio.gather(
-            *(self._search_one(d, query, limit) for d in descriptors),
+            *(
+                self._search_one(
+                    d,
+                    query,
+                    limit,
+                    date_from=date_from,
+                    date_to=date_to,
+                )
+                for d in descriptors
+            ),
             return_exceptions=True,
         )
         merged: list[Asset] = []
@@ -100,11 +131,14 @@ class Engine:
             deadline_s = self.config.api.search_deadline_s
         deadline = started + max(0.0, deadline_s)
 
+        blocked = active_source_ids()
         descriptors = sorted(
             (
                 d
                 for d in self.catalog.list()
-                if d.enabled and (source_ids is None or d.id in source_ids)
+                if d.enabled
+                and d.id not in blocked
+                and (source_ids is None or d.id in source_ids)
             ),
             key=lambda d: (-d.priority, d.id),
         )
@@ -223,14 +257,14 @@ class Engine:
             # make the descriptor's declared politeness real (seconds per call)
             self.governor.set_domain_interval(domain_of(descriptor.base_url), 1.0 / float(rate))
         index = DedupIndex()
-        filters: dict[str, Any] = {}
-        if date_from is not None:
-            filters["date_from"] = date_from
-        if date_to is not None:
-            filters["date_to"] = date_to
         try:
             assets = await asyncio.wait_for(
-                connector.search(query, limit=limit, **filters),
+                connector.search(
+                    query,
+                    limit=limit,
+                    date_from=date_from,
+                    date_to=date_to,
+                ),
                 timeout=SOURCE_SEARCH_TIMEOUT_S,
             )
         except TimeoutError:
@@ -245,51 +279,96 @@ class Engine:
             return []
         except Exception as exc:  # noqa: BLE001 - one provider must not break the call
             log.warning("%s search error: %s", descriptor.id, exc)
-            await self._degrade(descriptor.id, str(exc))
+            await self._degrade(
+                descriptor.id,
+                str(exc),
+                permanent=_is_permanent_failure(exc),
+            )
             return []
         self.governor.record("search")
+        record = self.db.get_source(descriptor.id)
+        if record and (
+            record.get("state") != SourceState.CONNECTED.value
+            or int(record.get("failure_count") or 0) > 0
+        ):
+            # A real successful search is stronger evidence than a failed
+            # probe: clear a transient degraded state immediately.
+            self.db.record_source_success(descriptor.id)
         fresh = [a for a in normalize(assets) if not index.is_duplicate(a)]
         for a in fresh:
             index.add(a)
         return fresh
 
     # ── verify ───────────────────────────────────────────────────────────
-    async def verify(self, source_id: str) -> bool:
+    async def verify(self, source_id: str) -> bool | None:
+        """Check one source. None means the check was deferred by the governor."""
         descriptor = self.catalog.get(source_id)
         if descriptor is None:
             return False
         connector = build_connector(descriptor, self.http)
         if connector is None:
             return False
-        try:
-            ok = await connector.health()
-        except Exception as exc:  # noqa: BLE001
-            await self._degrade(source_id, str(exc))
-            return False
-        self.catalog.set_state(
-            source_id, SourceState.CONNECTED if ok else SourceState.DEGRADED
-        )
-        return ok
+        last_error: Exception | str | None = None
+        for attempt in range(2):
+            try:
+                ok = await connector.health()
+            except GovernorBlocked as exc:
+                # Local cooldown: not evidence about the source. Retry later.
+                log.info("verify %s deferred: %s", source_id, exc)
+                return None
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                if attempt == 0:
+                    # Cloudflare/429/timeouts are often a one-shot glitch.
+                    await asyncio.sleep(1.5)
+                    continue
+                threshold = 1 if _is_permanent_failure(exc) else 2
+                self.db.record_source_failure(
+                    source_id, str(exc), threshold=threshold
+                )
+                return False
+            if ok:
+                self.db.record_source_success(source_id)
+                return True
+            last_error = "health check returned False"
+            if attempt == 0:
+                await asyncio.sleep(1.5)
+        self.db.record_source_failure(source_id, str(last_error or "health check failed"))
+        return False
 
-    async def _degrade(self, source_id: str, error: str) -> None:
+    async def _degrade(
+        self, source_id: str, error: str, *, permanent: bool = False
+    ) -> None:
         try:
-            self.catalog.set_state(source_id, SourceState.DEGRADED, error)
+            self.db.record_source_failure(
+                source_id, error, threshold=1 if permanent else 2
+            )
         except Exception:  # noqa: BLE001
             pass
 
     # ── introspection ────────────────────────────────────────────────────
     def status(self) -> dict[str, Any]:
         sources = []
+        flags = active_flags()
         for record in self.db.list_sources():
             descriptor = record["descriptor"]
+            source_id = str(record["id"])
             sources.append(
                 {
-                    "id": record["id"],
+                    "id": source_id,
                     "name": descriptor.get("name"),
                     "state": record["state"],
                     "protocol": descriptor.get("protocol"),
                     "auth": descriptor.get("auth"),
                     "last_error": record["last_error"],
+                    "failure_count": record.get("failure_count", 0),
+                    "last_ok_at": record.get("last_ok_at"),
+                    "last_checked_at": record.get("last_checked_at"),
+                    "temporary_flag": (
+                        flag_summary(source_id, flags[source_id])
+                        if source_id in flags
+                        else None
+                    ),
                 }
             )
         return {

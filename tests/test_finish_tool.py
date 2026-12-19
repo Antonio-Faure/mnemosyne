@@ -58,3 +58,43 @@ def test_prompts_name_the_native_finish_tool():
         text = (repo / "agents" / name).read_text(encoding="utf-8")
         assert "finish(reason" in text, f"{name} does not document finish()"
         assert "task_done" not in text, f"{name} still mentions task_done"
+
+
+def test_resolver_wait_for_sources_is_a_second_finish_tool(config):
+    """The resolver must stop cleanly while its sources are being built."""
+    from stirrup import Agent
+    from stirrup.tools.finish import SIMPLE_FINISH_TOOL
+
+    from mnemosyne.resolver.agent import ResolverToolProvider
+
+    class FakeClient:
+        context_window_tokens = 100_000
+
+    db = Database(config.db_file())
+    try:
+        task = db.enqueue_task("resolver", "wait for a source")
+        db.set_task_status(task, "running", agent="resolver")
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task)
+        assert "wait_for_sources" not in {tool.name for tool in provider._tools()}
+        agent = Agent(
+            client=FakeClient(),
+            name="resolver_finish_test",
+            tools=[],
+            finish_tool=[SIMPLE_FINISH_TOOL, provider.wait_for_sources_tool()],
+        )
+        assert set(agent.finish_tools) == {"finish", "wait_for_sources"}
+    finally:
+        db.close()
+
+
+def test_runtime_prompts_require_french():
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    for name in ("resolver.md", "coder.md", "browser.md"):
+        text = (repo / "agents" / name).read_text(encoding="utf-8")
+        assert "LANGUE — FRANÇAIS" in text, f"{name} lacks the French directive"
+        assert "français" in text
+        assert "TU ANNONCES CE QUE TU FAIS" in text, f"{name} lacks the status directive"
+        assert "**Maintenant**" in text
+        assert "**Ensuite**" in text

@@ -734,7 +734,14 @@ def _cmd_sources(args: argparse.Namespace) -> int:
     rows = engine.catalog.list()
     for d in rows:
         status = "enabled" if d.enabled else "disabled"
-        print(f"{d.id:18} {d.protocol.value:7} auth={d.auth.value:8} [{status}] {d.name}")
+        record = engine.db.get_source(d.id) or {}
+        state = str(record.get("state") or "?")
+        failures = int(record.get("failure_count") or 0)
+        suffix = f" failures={failures}" if failures else ""
+        print(
+            f"{d.id:18} {state:10} {d.protocol.value:7} auth={d.auth.value:8} "
+            f"[{status}] {d.name}{suffix}"
+        )
     return 0
 
 
@@ -744,6 +751,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
     async def run() -> int:
         engine = Engine(cfg)
         try:
+            # A descriptor edit must be visible without a full restart.
+            engine.catalog.sync()
             assets = await engine.search(args.query, source_ids=args.source, limit=args.limit)
         finally:
             await engine.aclose()
@@ -777,7 +786,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
         for domain, pressure in (gov.get("pressure_by_domain") or {}).items():
             print(f"  slow domain: {domain} ×{pressure}")
         for s in status["sources"]:
-            print(f"  {s['id']:18} {s['state']}")
+            extra = ""
+            if s.get("failure_count"):
+                extra += f" failures={s['failure_count']}"
+            if s.get("last_error"):
+                extra += f" last_error={str(s['last_error'])[:100]}"
+            print(f"  {s['id']:18} {s['state']}{extra}")
         return 0
 
     return asyncio.run(run())

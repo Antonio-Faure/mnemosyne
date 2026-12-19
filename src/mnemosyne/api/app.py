@@ -19,6 +19,7 @@ from mnemosyne.logger import get_logger
 from mnemosyne.models import Asset
 from mnemosyne.normalize import dedup_across_sources
 from mnemosyne.search_ranking import lexical_score
+from mnemosyne.source_flags import active_flags, flag_summary
 
 log = get_logger("api")
 
@@ -74,6 +75,7 @@ def create_app() -> FastAPI:
     @app.get("/sources")
     async def sources() -> list[dict]:
         engine: Engine = app.state.engine
+        flags = active_flags()
         return [
             {
                 "id": d.id,
@@ -85,6 +87,9 @@ def create_app() -> FastAPI:
                 "license": d.license,
                 "enabled": d.enabled,
                 "tags": d.tags,
+                "temporary_flag": (
+                    flag_summary(d.id, flags[d.id]) if d.id in flags else None
+                ),
             }
             for d in engine.catalog.list()
         ]

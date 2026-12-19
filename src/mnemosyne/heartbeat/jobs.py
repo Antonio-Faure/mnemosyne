@@ -6,9 +6,10 @@ A handler returns an optional dict of payload updates used when the job recurs.
 from __future__ import annotations
 
 import random
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from mnemosyne.config import Config
@@ -20,6 +21,8 @@ from mnemosyne.notify import Notifier
 from mnemosyne.vault import Vault
 
 log = get_logger("heartbeat")
+
+_last_source_reconcile = 0.0
 
 
 def _vault_get(ctx: JobContext):
@@ -68,18 +71,54 @@ def handler(kind: str):
 @handler("verify")
 async def handle_verify(ctx: JobContext, job: Job) -> dict | None:
     source_id = job.payload["source_id"]
-    ok = await ctx.engine.verify(source_id)
-    state = "ok" if ok else "degraded"
-    from mnemosyne.util import utcnow_iso
+    from mnemosyne.source_flags import active_source_ids
 
-    ctx.engine.db.set_kv(f"verify_at:{source_id}", utcnow_iso())
-    log.info("verify %s → %s", source_id, state)
-    if not ok:
-        ctx.journal.append(f"source `{source_id}` degraded/failing", level="warn", source="verify")
-        await ctx.notifier.send(f"source `{source_id}` is degraded/failing", "warn")
-        return {"_activity": f"verify {source_id} → {state}"}
-    # a healthy verify is a silent run (visible only with "runs silencieux")
-    return None
+    if source_id in active_source_ids():
+        log.debug("verify %s skipped (temporary flag)", source_id)
+        return None
+    ok = await ctx.engine.verify(source_id)
+    db = ctx.engine.db
+    record = db.get_source(source_id) or {}
+    state = str(record.get("state") or "")
+    now = datetime.now(UTC)
+    db.set_kv(f"verify_at:{source_id}", now.isoformat())
+    if ok is None:
+        # Local cooldown: do not count it as a source failure.
+        db.set_kv(
+            f"verify_retry_at:{source_id}",
+            (now + timedelta(minutes=30)).isoformat(),
+        )
+        ctx.journal.append(
+            f"source `{source_id}` : vérification reportée (cooldown)",
+            source="verify",
+        )
+        return {"_activity": f"verify {source_id} → reporté"}
+    if ok:
+        db.delete_kv(f"verify_retry_at:{source_id}")
+        return None
+    if state == "degraded":
+        retry_at = now + timedelta(minutes=60)
+        db.set_kv(f"verify_retry_at:{source_id}", retry_at.isoformat())
+        detail = str(record.get("last_error") or "échec de vérification")[:240]
+        ctx.journal.append(
+            f"source `{source_id}` dégradée : {detail}",
+            level="warn",
+            source="verify",
+        )
+        await ctx.notifier.send(
+            f"source `{source_id}` dégradée : {detail}", "warn"
+        )
+        return {"_activity": f"verify {source_id} → degraded"}
+    # A single 403/429/timeout is not a verdict: keep the state, retry soon.
+    retry_at = now + timedelta(minutes=30)
+    db.set_kv(f"verify_retry_at:{source_id}", retry_at.isoformat())
+    ctx.journal.append(
+        f"source `{source_id}` : échec transitoire, état conservé, nouvelle "
+        "vérification dans 30 min",
+        level="warn",
+        source="verify",
+    )
+    return {"_activity": f"verify {source_id} → échec transitoire"}
 
 
 @handler("warmup")
@@ -223,11 +262,23 @@ def _connexion_candidate(ctx: JobContext):
 
 
 @handler("agency")
-async def handle_agency(ctx: JobContext, job: Job) -> dict | None:
-    """Background agent turn: run one pending agent message (turn-taking)."""
+async def _run_agent_family(
+    ctx: JobContext,
+    *,
+    agents: tuple[str, ...],
+    lease: str,
+    warmup_only: bool | None = None,
+) -> dict | None:
     from mnemosyne.agents.supervisor import run_pending_once
 
-    ran = await run_pending_once(ctx.config, journal=ctx.journal, vault_get=_vault_get(ctx))
+    ran = await run_pending_once(
+        ctx.config,
+        journal=ctx.journal,
+        vault_get=_vault_get(ctx),
+        agents=agents,
+        lease=lease,
+        warmup_only=warmup_only,
+    )
     if ran:
         log.info("agency background ran agent: %s", ran.get("agent"))
         return {
@@ -236,13 +287,63 @@ async def handle_agency(ctx: JobContext, job: Job) -> dict | None:
     return None
 
 
+@handler("agency")
+async def handle_agency(ctx: JobContext, _job: Job) -> dict | None:
+    """Atelier worker: one coder/browser session at a time (lease `agency`)."""
+    return await _run_agent_family(
+        ctx,
+        agents=("coder", "browser"),
+        lease="agency",
+        warmup_only=False,
+    )
+
+
+@handler("warmup_worker")
+async def handle_warmup_worker(ctx: JobContext, _job: Job) -> dict | None:
+    """Warmup worker: browser-only, can run beside an Atelier coder session."""
+    return await _run_agent_family(
+        ctx,
+        agents=("browser",),
+        lease="warmup",
+        warmup_only=True,
+    )
+
+
 @handler("resolver")
 async def handle_resolver(ctx: JobContext, job: Job) -> dict | None:
-    """Second permanent loop: one resolver activation per tick."""
-    from mnemosyne.agents.supervisor import run_pending_once
+    """Second permanent loop: one resolver activation per tick.
+
+    Before running, wake at most one resolution whose linked source missions are
+    terminal. This is the progressive re-queue: a new source is retested by one
+    resolution per tick, not by every linked resolution at once.
+    """
+    from mnemosyne.agents.mailbox import Mailbox
+    from mnemosyne.agents.supervisor import (
+        reconcile_resolver_requests,
+        run_pending_once,
+        wake_next_resolver,
+    )
+    from mnemosyne.db import Database
 
     if not ctx.config.resolver.enabled:
         return {"interval_s": 300}
+    db = Database(ctx.config.db_file())
+    try:
+        global _last_source_reconcile
+        now = time.monotonic()
+        if now - _last_source_reconcile >= 60:
+            _last_source_reconcile = now
+            try:
+                reconciled = reconcile_resolver_requests(ctx.config, db)
+                if reconciled:
+                    log.info("source requests reconciled: %s resolution(s)", reconciled)
+            except Exception as exc:  # noqa: BLE001 - repair must not stop the loop
+                log.warning("source request reconciliation failed: %s", exc)
+        woke = wake_next_resolver(db, Mailbox(db))
+    finally:
+        db.close()
+    if woke:
+        log.info("resolver wake: task #%s", woke)
     ran = await run_pending_once(
         ctx.config,
         journal=ctx.journal,

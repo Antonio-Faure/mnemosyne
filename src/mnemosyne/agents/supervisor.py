@@ -181,9 +181,9 @@ _RUNNERS["resolver"] = _run_resolver
 #: frees the driver after ~5 min while a live one never loses it
 BROWSER_LEASE_S = LEASE_TTL_S
 
-#: one pilot at a time: two concurrent supervisors would run two coder turns in
-#: the same git worktree and two browser turns against the same Chrome session.
-#: Held per activation and renewed while it runs (no time cap).
+#: One coder and one browser activation may run together; the per-agent
+#: `coder`/`browser` leases still prevent two sessions of the same kind. The
+#: worker lease (agency:coder / agency:browser) only serialises a family.
 AGENCY_LEASE_S = LEASE_TTL_S
 
 
@@ -282,13 +282,17 @@ def _is_transient_provider_error(exc: BaseException) -> bool:
     return False
 
 
-def _acquire_browser_lease(db: Database, agent: str) -> bool | None:
-    """True = lease held, False = not needed, None = needed but taken."""
-    if agent != "browser":
+def _acquire_agent_lease(db: Database, agent: str) -> bool | None:
+    """True = lease held, False = not needed, None = needed but taken.
+
+    Coder and browser have SEPARATE exclusive leases: one coder session and one
+    browser session may run at the same time, but never two of the same kind.
+    """
+    if agent not in ("browser", "coder"):
         return False
-    if db.try_lease("browser", ttl_s=BROWSER_LEASE_S):
+    if db.try_lease(agent, ttl_s=BROWSER_LEASE_S):
         return True
-    log.info("browser lease held elsewhere; skipping this activation")
+    log.info("%s lease held elsewhere; skipping this activation", agent)
     return None
 
 
@@ -332,6 +336,14 @@ async def _activate_session(
     else:
         task_text = inject_reply(config, agent, task)
     db.touch_task_activation(task_id)
+    if agent == "resolver" and not messages and task["status"] == "running":
+        # A process restart killed the previous activation: the counters were
+        # for that attempt, not for a new one. Keep the assets, reset the caps.
+        db.reset_resolver_budgets(task_id)
+        log.info(
+            "resolver #%s : budgets réinitialisés après reprise interrompue",
+            task_id,
+        )
 
     outcome = None
     error: str | None = None
@@ -436,6 +448,26 @@ async def _activate_session(
             "branch": getattr(outcome, "branch", None), "error": None}
 
 
+def _looks_like_open_pr(note: str | None) -> bool:
+    """True when the mission note suggests a PR is open but not merged yet."""
+    text = (note or "").casefold()
+    return any(
+        token in text
+        for token in (
+            "pull request",
+            "pr #",
+            "pr ouverte",
+            "pr opened",
+            "pr en revue",
+            "en revue",
+            "merge en attente",
+            "non mergée",
+            "non mergee",
+            "not merged",
+        )
+    )
+
+
 def _complete_resolver_dependencies(
     config: Config,
     db: Database,
@@ -444,21 +476,37 @@ def _complete_resolver_dependencies(
     status: str,
     note: str | None,
 ) -> None:
-    """Wake resolver sessions whose requested sources just became terminal.
+    """Mark resolver source requests terminal and schedule the linked wakes.
 
     A finished Atelier task is not enough: the source must actually exist in the
-    catalog. An open PR (or a helper-only mission) is not a source.
+    catalog, be enabled, and not be temporarily flagged.  An open PR (or a
+    helper-only mission) is not a usable source.  The wake itself is deliberately
+    NOT posted here: one resolution is woken per resolver tick, oldest first, so
+    a new source is not hit by every linked resolution at once.
     """
+    if status == "review":
+        # A PR is still open: keep the request parked (not failed). The
+        # reconciliation pass will mark it done when the source appears.
+        db.annotate_resolver_requests_for_agent_task(
+            task_id,
+            status="review",
+            note=note or "source en revue (PR non mergée) : en attente de merge",
+        )
+        return
+
     if status == "done":
         from mnemosyne.catalog import Catalog
+        from mnemosyne.source_flags import active_flags
 
         catalog = Catalog(config.sources_path, db)
-        known = {descriptor.id for descriptor in catalog.load_descriptors()}
+        descriptors = {descriptor.id: descriptor for descriptor in catalog.load_descriptors()}
+        known = set(descriptors)
+        flags = active_flags()
         requests = [
             request
             for request in db.all_resolver_requests()
             if int(request.get("agent_task_id") or 0) == task_id
-            and request.get("status") in ("pending", "running")
+            and request.get("status") in ("pending", "running", "review")
         ]
         missing = sorted(
             {
@@ -468,11 +516,47 @@ def _complete_resolver_dependencies(
                 and str(request.get("source_id")) not in known
             }
         )
+        disabled = sorted(
+            {
+                str(request.get("source_id"))
+                for request in requests
+                if request.get("source_id")
+                and str(request.get("source_id")) in descriptors
+                and not descriptors[str(request.get("source_id"))].enabled
+            }
+        )
+        flagged = sorted(
+            {
+                str(request.get("source_id"))
+                for request in requests
+                if request.get("source_id")
+                and str(request.get("source_id")) in flags
+            }
+        )
+        problems = []
         if missing:
+            problems.append("source absente du catalogue : " + ", ".join(missing))
+        if disabled:
+            problems.append("source désactivée globalement : " + ", ".join(disabled))
+        if flagged:
+            problems.append("source temporairement flaggée : " + ", ".join(flagged))
+        if problems:
+            if _looks_like_open_pr(note):
+                # The mission finished (finish tool) but its PR is still
+                # pending: do not turn a late merge into a definitive failure.
+                db.annotate_resolver_requests_for_agent_task(
+                    task_id,
+                    status="review",
+                    note=(
+                        note
+                        or "source en revue (PR non mergée) : en attente de merge"
+                    ),
+                )
+                return
             status = "failed"
             suffix = (
-                "source absente du catalogue (PR non mergée ou mission de "
-                "reconnaissance seule) : " + ", ".join(missing)
+                "PR non mergée, mission de reconnaissance seule, ou source "
+                "inutilisable — " + " ; ".join(problems)
             )
             note = f"{note} — {suffix}" if note else suffix
         elif requests:
@@ -490,24 +574,63 @@ def _complete_resolver_dependencies(
             continue
         # A new source means a fresh retest: reset the search budgets, but keep
         # the assets already seen for provenance of earlier candidates.
-        payload = json.loads(resolver.get("payload") or "{}")
-        payload["_search_calls"] = 0
-        payload["_source_search_calls"] = 0
-        payload["_web_research_calls"] = 0
-        db.update_task_payload(resolver_id, payload)
-        requests = db.resolver_requests(resolver_id)
-        lines = [
-            "[SOURCES READY]",
-            f"Les {len(requests)} source(s) demandée(s) sont terminales.",
-        ]
-        for request in requests:
-            label = request.get("source_name") or request.get("source_id") or "source"
-            lines.append(
-                f"- {label}: {request.get('status')}"
-                + (f" ({request.get('note')})" if request.get("note") else "")
-            )
-        lines.append("Relance le test de la phrase avec la meta API à jour.")
-        mailbox.post("system", "resolver", "\n".join(lines), resolver_id)
+        db.reset_resolver_budgets(resolver_id)
+        db.set_resolver_ready(resolver_id)
+
+
+def reconcile_resolver_requests(config: Config, db: Database) -> int:
+    """Repair source requests whose source has since appeared in the catalog.
+
+    This is the late-merge safety net: a PR can land after the mission closed
+    or while a review request was parked. We flip those requests to ``done``
+    and make the linked resolution ready for the next resolver tick.
+    """
+    from mnemosyne.catalog import Catalog
+    from mnemosyne.source_flags import active_flags
+
+    catalog = Catalog(config.sources_path, db)
+    descriptors = {descriptor.id: descriptor for descriptor in catalog.load_descriptors()}
+    flagged = active_flags()
+    available = {
+        source_id
+        for source_id, descriptor in descriptors.items()
+        if descriptor.enabled and source_id not in flagged
+    }
+    if not available:
+        return 0
+    resolver_ids = db.reconcile_resolver_requests(available)
+    for resolver_id in resolver_ids:
+        if db.task_waiting_on_sources(resolver_id):
+            continue
+        resolver = db.get_task(resolver_id)
+        if resolver is None or resolver.get("status") != "running":
+            continue
+        db.reset_resolver_budgets(resolver_id)
+        db.set_resolver_ready(resolver_id)
+    return len(resolver_ids)
+
+
+def wake_next_resolver(db: Database, mailbox: Mailbox) -> int | None:
+    """Post `[SOURCES READY]` to the oldest ready resolution, one per tick."""
+    task = db.next_ready_resolver()
+    if task is None:
+        return None
+    resolver_id = int(task["id"])
+    requests = db.resolver_requests(resolver_id)
+    lines = [
+        "[SOURCES READY]",
+        f"Les {len(requests)} source(s) demandée(s) sont terminales.",
+    ]
+    for request in requests:
+        label = request.get("source_name") or request.get("source_id") or "source"
+        lines.append(
+            f"- {label}: {request.get('status')}"
+            + (f" ({request.get('note')})" if request.get("note") else "")
+        )
+    lines.append("Relance le test de la phrase avec la meta API à jour.")
+    mailbox.post("system", "resolver", "\n".join(lines), resolver_id)
+    db.clear_resolver_ready(resolver_id)
+    return resolver_id
 
 
 async def _renew_own_loop(db: Database, interval_s: float = 60.0) -> None:
@@ -531,6 +654,7 @@ async def run_pending_once(
     vault_get=None,
     agents: tuple[str, ...] = ("coder", "browser"),
     lease: str = "agency",
+    warmup_only: bool | None = None,
 ) -> dict | None:
     """Background activation: the running task continues first, else the oldest
     pending task starts. Called by the heartbeat. Idle => no agent, no cost.
@@ -546,10 +670,10 @@ async def run_pending_once(
     mailbox = Mailbox(db)
     if not db.try_lease(lease, ttl_s=AGENCY_LEASE_S, owner=f"heartbeat:{os.getpid()}"):
         return None
-    held_browser: bool | None = False
+    held_agent: bool | None = False
     renew: asyncio.Task | None = None
     try:
-        task = db.next_task(agents=agents)
+        task = db.next_task(agents=agents, warmup=warmup_only)
         if task is None:
             return None
         if task["status"] == "pending":
@@ -569,8 +693,8 @@ async def run_pending_once(
             else:
                 agent = recipients[0]
                 messages = mailbox.pending_for(task["id"], agent)
-        held_browser = _acquire_browser_lease(db, agent)
-        if held_browser is None:
+        held_agent = _acquire_agent_lease(db, agent)
+        if held_agent is None:
             return None
         if agent == "coder" and not config.dev.enabled:
             # safety switch: the coder stays parked (the task keeps its place)
@@ -647,7 +771,7 @@ async def run_pending_once(
                         db,
                         mailbox,
                         task["id"],
-                        "done" if close_status == "done" else "failed",
+                        str(close_status),
                         result.get("close_note"),
                     )
             task_now = db.get_task(task["id"])
@@ -689,8 +813,8 @@ async def run_pending_once(
             renew.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await renew
-        if held_browser:
-            db.release_own_lease("browser")
+        if held_agent:
+            db.release_own_lease(agent)
         db.release_own_lease(lease)
         db.close()
 

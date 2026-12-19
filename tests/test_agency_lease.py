@@ -1,9 +1,11 @@
-"""One pilot at a time: a second supervisor must not run activations concurrently.
+"""One Atelier pilot at a time: a second supervisor must not run Atelier
+activations concurrently.
 
-Two concurrent supervisors would run two coder sessions in the same git
-worktree (and two browser sessions against the same Chrome). The `agency`
-lease serialises them; a queued task is never lost — the running pilot (or
-the next tick) drains the queue.
+Two concurrent Atelier supervisors would run two coder sessions in the same git
+worktree or two browser sessions against the same Chrome. The `agency` lease
+serialises Atelier work; the separate `warmup` worker may run a browser warmup
+beside an Atelier coder, but the `browser` lease still forbids two browsers.
+A queued task is never lost — the running pilot (or the next tick) drains it.
 """
 
 from __future__ import annotations

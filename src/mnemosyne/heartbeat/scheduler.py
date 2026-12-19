@@ -28,7 +28,7 @@ AGENCY_INTERVAL_S = 120  # check the agent mailbox every 2 minutes (idle = free)
 
 #: Job runs whose real trace is the task session: keep them out of the sidebar
 #: by default (visible with "inclure les runs silencieux").
-SILENT_JOB_KINDS = frozenset({"agency", "warmup", "resolver"})
+SILENT_JOB_KINDS = frozenset({"agency", "warmup", "warmup_worker", "resolver"})
 
 
 class Heartbeat:
@@ -122,9 +122,13 @@ class Heartbeat:
                 log.debug("skipping %s (no connector yet)", d.id)
                 continue
             supported += 1
+            retry_at = self.engine.db.get_kv(f"verify_retry_at:{d.id}")
             last_verify = self.engine.db.get_kv(f"verify_at:{d.id}")
             due_at = utcnow_iso()
-            if last_verify:
+            if retry_at:
+                # a flaky provider gets a short retry instead of the 6 h cycle
+                due_at = str(retry_at)
+            elif last_verify:
                 try:
                     seen = datetime.fromisoformat(str(last_verify))
                     if (datetime.now(UTC) - seen).total_seconds() < VERIFY_INTERVAL_S:
@@ -158,6 +162,14 @@ class Heartbeat:
             self.engine.db.enqueue(
                 Job(kind="warmup", payload={"interval_s": WARMUP_INTERVAL_S}, priority=20)
             )
+        if warmup and not self.engine.db.has_open_job("warmup_worker"):
+            self.engine.db.enqueue(
+                Job(
+                    kind="warmup_worker",
+                    payload={"interval_s": AGENCY_INTERVAL_S},
+                    priority=30,
+                )
+            )
         if not self.engine.db.has_open_job("watchdog"):
             self.engine.db.enqueue(
                 Job(kind="watchdog", payload={"interval_s": WATCHDOG_INTERVAL_S}, priority=99)
@@ -178,7 +190,11 @@ class Heartbeat:
             )
         if not self.engine.db.has_open_job("agency"):
             self.engine.db.enqueue(
-                Job(kind="agency", payload={"interval_s": AGENCY_INTERVAL_S}, priority=30)
+                Job(
+                    kind="agency",
+                    payload={"interval_s": AGENCY_INTERVAL_S},
+                    priority=30,
+                )
             )
         if self.config.resolver.enabled and not self.engine.db.has_open_job("resolver"):
             self.engine.db.enqueue(
@@ -285,7 +301,13 @@ class Heartbeat:
         self.stop()
 
     def release_own_leases(self) -> None:
-        for name in ("agency", "browser", "resolver"):
+        for name in (
+            "agency",
+            "browser",
+            "coder",
+            "warmup",
+            "resolver",
+        ):
             try:
                 self.engine.db.release_own_lease(name)
             except Exception as exc:  # noqa: BLE001 - shutdown must never raise
@@ -351,7 +373,7 @@ class Heartbeat:
         db.open_job_session(job.id, job.kind, payload=job.payload)
         started = time.monotonic()
         try:
-            if job.kind in ("agency", "resolver"):
+            if job.kind in ("agency", "warmup_worker", "resolver"):
                 # Agent sessions are judged on progress (the stall marker),
                 # never on a clock. The resolver may wait indefinitely on an
                 # operator answer; it must not be killed by a mechanical timeout.

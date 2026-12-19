@@ -27,6 +27,7 @@ services:
       # import the live bind-mounted source instead of the immutable /app/src
       # copy baked at build time: source edits then need only a restart.
       PYTHONPATH: /repo/src
+      MNEMOSYNE_SOURCE_FLAGS: /app/source-flags.json
       # the coder agent works on the real (mounted) repo, so both agents live here
       MNEMOSYNE_DEV_REPO: /repo
     volumes:
@@ -36,6 +37,7 @@ services:
       - ./journal:/app/journal
       - ./control:/app/control
       - ./config:/app/config:ro
+      - ${HOME}/.config/mnemosyne/source-flags.json:/app/source-flags.json:ro
       # reuse the OpenCode Go token opencode caches after login (read-only)
       - ${HOME}/.local/share/opencode:/opencode-auth:ro
     ports:
@@ -60,6 +62,7 @@ services:
     environment:
       MNEMOSYNE_CONFIG: /app/config/config.yaml
       PYTHONPATH: /repo/src
+      MNEMOSYNE_SOURCE_FLAGS: /app/source-flags.json
     volumes:
       - ./:/repo
       - ./data:/app/data
@@ -67,6 +70,7 @@ services:
       - ./journal:/app/journal
       - ./control:/app/control
       - ./config:/app/config:ro
+      - ${HOME}/.config/mnemosyne/source-flags.json:/app/source-flags.json:ro
     ports:
       - "127.0.0.1:8090:8080"   # observatory UI + API (local only)
     restart: unless-stopped

@@ -159,3 +159,25 @@ async def test_the_daily_search_cap_is_its_own_ceiling(config, monkeypatch):
     finally:
         await engine.aclose()
     assert assets == []
+
+
+@pytest.mark.asyncio
+async def test_engine_forwards_date_filters_to_connectors(config, monkeypatch):
+    seen: list[dict] = []
+
+    class DateConnector(Connector):
+        async def search(self, query, limit=20, **filters):
+            seen.append(dict(filters))
+            return []
+
+    monkeypatch.setattr(
+        "mnemosyne.engine.build_connector", lambda descriptor, http: DateConnector(descriptor, http)
+    )
+    engine = Engine(config)
+    engine.catalog.sync()
+    try:
+        await engine.search("Citroën", date_from=1933, date_to=1935)
+    finally:
+        await engine.aclose()
+    assert seen and seen[0]["date_from"] == 1933
+    assert seen[0]["date_to"] == 1935

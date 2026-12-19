@@ -77,7 +77,9 @@ def check_invariants(
                 )
 
         running = db.list_tasks(status="running")
-        agency_alive = any(job["kind"] == "agency" for job in db.running_jobs())
+        agency_alive = any(
+            job["kind"] in ("agency", "warmup_worker") for job in db.running_jobs()
+        )
         for task in running:
             age = _age_minutes(task.get("last_activation_at"))
             if age is None:
@@ -88,7 +90,7 @@ def check_invariants(
                     f"({age:.0f} min)"
                 )
 
-        for lease_name in ("browser", "agency"):
+        for lease_name in ("browser", "coder", "warmup", "agency"):
             dead_pid = db.lease_holder_dead_pid(lease_name)
             if dead_pid:
                 alerts.append(f"bail {lease_name} tenu par un processus disparu ({dead_pid})")
