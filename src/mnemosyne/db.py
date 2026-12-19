@@ -2587,8 +2587,19 @@ class Database:
         return int(row["delivery_attempts"]) if row else 0
 
     def mark_ask_delivery_failed(self, ask_id: str, error: str) -> None:
-        """Stop retrying an undeliverable question and wake its waiter."""
+        """Stop retrying an undeliverable question and wake its parked task.
+
+        The agent -> operator mailbox message is closed (so `next_task` no
+        longer skips the task) and a system notice is posted to the agent so
+        it can shorten/retry the question or continue without it. One
+        transaction keeps the ask state and mailbox consistent.
+        """
         with self._lock:
+            row = self._conn.execute(
+                """SELECT task_id, agent, message_id, status
+                   FROM operator_asks WHERE id = ?""",
+                (ask_id,),
+            ).fetchone()
             self._conn.execute(
                 """UPDATE operator_asks
                    SET status = 'delivery_failed', delivery_error = ?,
@@ -2596,6 +2607,35 @@ class Database:
                    WHERE id = ?""",
                 (error[:1000], ask_id),
             )
+            if row is not None and row["status"] != "delivery_failed":
+                now = utcnow_iso()
+                if row["message_id"] is not None:
+                    self._conn.execute(
+                        """UPDATE messages SET status = 'handled', handled_at = ?,
+                                  note = ? WHERE id = ?""",
+                        (
+                            now,
+                            "question non délivrable à l'opérateur — tâche réveillée",
+                            int(row["message_id"]),
+                        ),
+                    )
+                notice = (
+                    f"La question #{ask_id} n'a pas pu être délivrée à "
+                    f"l'opérateur après plusieurs tentatives ({error[:300]}). "
+                    "La tâche est réveillée : reformule-la plus courte (sans "
+                    "image si besoin) ou poursuis sans cette question."
+                )
+                self._conn.execute(
+                    """INSERT INTO messages
+                       (task_id, sender, recipient, body, status, created_at)
+                       VALUES (?, 'system', ?, ?, 'pending', ?)""",
+                    (
+                        int(row["task_id"]),
+                        str(row["agent"]),
+                        notice,
+                        now,
+                    ),
+                )
             self._conn.commit()
 
     def set_ask_prompt(self, ask_id: str, prompt_id: int) -> None:

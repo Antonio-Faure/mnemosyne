@@ -678,8 +678,10 @@ class ResolverToolProvider(ToolProvider):
         `ask_operator` only registers the question and ends the turn. The
         operator's answer comes back as a mailbox message on the next
         activation; each answered validation question is tied to the image the
-        operator actually saw, exactly like the former synchronous tool. The
-        sync is idempotent (one review per ask_id).
+        operator actually saw, exactly like the former synchronous tool. Only
+        explicitly image-bound questions (`image_url`) produce a review: a
+        general answer (e.g. about a source) must never validate a later
+        illustration. The sync is idempotent (one review per ask_id).
         """
         if self.task_id is None:
             return
@@ -711,15 +713,17 @@ class ResolverToolProvider(ToolProvider):
             )
             if decision is None:
                 continue
+            shown_url = str(ask.get("image_url") or "").strip() or None
+            if shown_url is None:
+                # No image was shown with the question: the answer cannot
+                # validate (or be attributed to) any illustration.
+                continue
             illustration = self.db.get_resolver_illustration_for_task(self.task_id)
             if illustration is None:
                 continue
-            shown_url = str(ask.get("image_url") or "") or None
             current_url = str(illustration.get("image_url") or "") or None
-            same_image = (
-                shown_url is None
-                or normalise_image_url(shown_url)
-                == normalise_image_url(current_url or "")
+            same_image = normalise_image_url(shown_url) == normalise_image_url(
+                current_url or ""
             )
             asset_id = (
                 str(illustration.get("asset_id") or "") or None
@@ -732,7 +736,7 @@ class ResolverToolProvider(ToolProvider):
                     ask_id=ask_id,
                     decision=decision,
                     asset_id=asset_id,
-                    image_url=shown_url or current_url,
+                    image_url=shown_url,
                     notes=answer[:1000],
                 )
                 reviewed.add(ask_id)

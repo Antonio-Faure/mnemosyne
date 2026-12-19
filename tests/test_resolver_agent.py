@@ -1851,6 +1851,139 @@ def test_operator_review_is_tied_to_the_image_the_operator_saw(config):
         db.close()
 
 
+def test_answered_ask_without_image_cannot_validate_a_later_illustration(
+    config, monkeypatch
+):
+    async def fake(url, **kwargs):
+        return _fake_image_check(url)
+
+    monkeypatch.setattr("mnemosyne.resolver.agent.inspect_image", fake)
+    from mnemosyne.operator import telegram
+    from mnemosyne.operator.models import AskOperatorParams
+
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        result = asyncio.run(
+            provider.ask_operator_tool().executor(
+                AskOperatorParams(
+                    question="Valide l'accès à cette source ?",
+                    options=[{"label": "Valide"}, {"label": "Refuse"}],
+                )
+            )
+        )
+        assert result.success is True
+        ask = db.pending_asks_for(task_id)[0]
+        assert ask["image_url"] is None
+        order = telegram.handle_update(
+            db,
+            "resolver",
+            {
+                "callback_query": {
+                    "id": "cb1",
+                    "data": f"q:{ask['id']}:0",
+                    "message": {"chat": {"id": 42}},
+                }
+            },
+        )
+        assert order["kind"] == "answered"
+
+        resumed = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        _seed_asset(resumed, "asset-b", "https://example.org/b.jpg")
+        tools = {tool.name: tool for tool in asyncio.run(resumed.__aenter__())}
+        assert db.latest_resolver_review(task_id) is None
+        recorded = asyncio.run(
+            tools["record_illustration"].executor(
+                RecordIllustrationParams(
+                    image_url="https://example.org/b.jpg",
+                    sentence="In 1914, Belgium was invaded.",
+                    context="contexte",
+                    image_context="image B",
+                    asset_id="asset-b",
+                )
+            )
+        )
+        assert recorded.success is True
+        verdict = asyncio.run(
+            tools["record_result"].executor(
+                RecordResultParams(status="match", asset_id="asset-b")
+            )
+        )
+        assert verdict.success is False
+        assert "pas été validée" in verdict.content
+        assert db.list_resolver_reviews(task_id) == []
+    finally:
+        db.close()
+
+
+def test_image_bound_answer_validates_that_image_after_resume(config, monkeypatch):
+    async def fake(url, **kwargs):
+        return _fake_image_check(url)
+
+    monkeypatch.setattr("mnemosyne.resolver.agent.inspect_image", fake)
+    from mnemosyne.operator import telegram
+    from mnemosyne.operator.models import AskOperatorParams
+
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        _seed_asset(provider, "asset-a", "https://example.org/a.jpg")
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        recorded = asyncio.run(
+            tools["record_illustration"].executor(
+                RecordIllustrationParams(
+                    image_url="https://example.org/a.jpg",
+                    sentence="In 1914, Belgium was invaded.",
+                    context="contexte",
+                    image_context="image A",
+                    asset_id="asset-a",
+                )
+            )
+        )
+        assert recorded.success is True
+        asked = asyncio.run(
+            provider.ask_operator_tool().executor(
+                AskOperatorParams(
+                    question="Valide cette image ?",
+                    options=[{"label": "Valide"}, {"label": "Refuse"}],
+                    image_url="https://example.org/a.jpg",
+                )
+            )
+        )
+        assert asked.success is True
+        ask = db.pending_asks_for(task_id)[0]
+        order = telegram.handle_update(
+            db,
+            "resolver",
+            {
+                "callback_query": {
+                    "id": "cb1",
+                    "data": f"q:{ask['id']}:0",
+                    "message": {"chat": {"id": 42}},
+                }
+            },
+        )
+        assert order["kind"] == "answered"
+
+        resumed = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(resumed.__aenter__())}
+        review = db.latest_resolver_review(task_id)
+        assert review["decision"] == "valide"
+        assert review["asset_id"] == "asset-a"
+        assert review["image_url"] == "https://example.org/a.jpg"
+        verdict = asyncio.run(
+            tools["record_result"].executor(
+                RecordResultParams(status="match", asset_id="asset-a")
+            )
+        )
+        assert verdict.success is True
+        assert db.get_resolver_result(task_id)["status"] == "match"
+    finally:
+        db.close()
+
+
 def test_resolver_ask_operator_is_a_finish_tool(config):
     from mnemosyne.operator.models import AskOperatorParams
 

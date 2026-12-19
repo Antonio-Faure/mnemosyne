@@ -475,6 +475,80 @@ def test_failed_delivery_backs_off_before_retrying(config):
         db.close()
 
 
+def test_permanently_failed_delivery_wakes_the_parked_task(config, monkeypatch):
+    """A question that can never be delivered must not park the task forever."""
+    async def fake_send(cfg, agent, ask, vault_get):
+        return None
+
+    monkeypatch.setattr(telegram, "send_ask", fake_send)
+    db = Database(config.db_file())
+    try:
+        db.enqueue_task("resolver", "mission")
+        db.set_task_status(1, "running", agent="resolver")
+        registered = telegram.register_ask(
+            db,
+            agent="resolver",
+            task_id=1,
+            question="Valide ?",
+            options=[{"label": "Oui"}, {"label": "Non"}],
+        )
+        ask_id = registered["ask_id"]
+        message_id = db.get_ask(ask_id)["message_id"]
+        assert db.next_task(agents=("resolver",)) is None
+
+        for _ in range(telegram._MAX_DELIVERY_ATTEMPTS):
+            asyncio.run(
+                telegram._deliver_one(config, db, db.get_ask(ask_id), None)
+            )
+
+        ask = db.get_ask(ask_id)
+        assert ask["status"] == "delivery_failed"
+        assert db.pending_asks_for(1) == []
+        assert db.pending_task_messages(1, "operator") == []
+        original = next(
+            message
+            for message in db.list_messages(limit=50)
+            if message["id"] == message_id
+        )
+        assert original["status"] == "handled"
+        notices = db.pending_task_messages(1, "resolver")
+        assert len(notices) == 1
+        assert notices[0]["sender"] == "system"
+        assert "pas pu être délivrée" in notices[0]["body"]
+        task = db.next_task(agents=("resolver",))
+        assert task is not None and task["id"] == 1
+    finally:
+        db.close()
+
+
+def test_register_ask_does_not_leave_orphan_message_on_create_failure(
+    config, monkeypatch
+):
+    db = Database(config.db_file())
+    try:
+        db.enqueue_task("resolver", "mission")
+
+        def broken_create_ask(*args, **kwargs):
+            raise RuntimeError("database indisponible")
+
+        monkeypatch.setattr(db, "create_ask", broken_create_ask)
+        with pytest.raises(RuntimeError):
+            telegram.register_ask(
+                db,
+                agent="resolver",
+                task_id=1,
+                question="Valide ?",
+                options=[{"label": "Oui"}, {"label": "Non"}],
+            )
+        assert db.pending_task_messages(1, "operator") == []
+        assert any(
+            message["status"] == "failed"
+            for message in db.list_messages(limit=50)
+        )
+    finally:
+        db.close()
+
+
 def test_register_ask_does_not_send_immediately(config, monkeypatch):
     """Registration parks the task; delivery still belongs to the sender."""
     sent: list[str] = []

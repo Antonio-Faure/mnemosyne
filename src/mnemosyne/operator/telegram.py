@@ -355,15 +355,22 @@ def register_ask(
         }
     )
     message_id = mailbox.post(agent, OPERATOR, body, task_id)
-    db.create_ask(
-        ask_id,
-        task_id,
-        agent,
-        question,
-        options,
-        message_id=message_id,
-        image_url=image_url,
-    )
+    try:
+        db.create_ask(
+            ask_id,
+            task_id,
+            agent,
+            question,
+            options,
+            message_id=message_id,
+            image_url=image_url,
+        )
+    except Exception:
+        # Never leave an orphan agent -> operator message parking the task.
+        mailbox.mark(
+            message_id, "failed", note="création de la question opérateur échouée"
+        )
+        raise
     return {
         "ask_id": ask_id,
         "status": "pending",
