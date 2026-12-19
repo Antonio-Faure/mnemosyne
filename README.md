@@ -100,7 +100,7 @@ documentation et l'historique sont publics.
 
 ## Pour les développeurs
 
-Le code est sous licence MIT. Les contributions sont bienvenues, en particulier
+Le code est sous licence MITNC-1.0. Les contributions sont bienvenues, en particulier
 les connexions vers des institutions peu couvertes et les corrections
 d'informations. Ouvrez une issue ou une pull request :
 <https://github.com/Antonio-Faure/mnemosyne>.
@@ -216,7 +216,7 @@ dans `harness/skills/`.
 
 ## Licence
 
-MIT.
+MITNC-1.0.
 
 ---
 
@@ -314,7 +314,7 @@ documentation and history are public.
 
 ### For developers
 
-The code is MIT-licensed. Contributions are welcome, especially connections to
+The code is licensed under MITNC-1.0. Contributions are welcome, especially connections to
 under-covered institutions and information fixes. Open an issue or a pull
 request: <https://github.com/Antonio-Faure/mnemosyne>.
 
@@ -426,4 +426,4 @@ Agent prompts live in `agents/*.md` and method skills in `harness/skills/`.
 
 ### Licence
 
-MIT.
+MITNC-1.0.

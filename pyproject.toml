@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "Free and open source federated access to historical image archives — live queries, no image copies, provenance and rights attached."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 authors = [{ name = "Antonio-Faure" }]
 keywords = ["archives", "images", "iiif", "glam", "cultural-heritage", "federated-search"]
 classifiers = [
