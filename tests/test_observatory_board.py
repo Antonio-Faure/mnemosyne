@@ -176,6 +176,22 @@ def test_done_mission_with_failed_request_is_not_source_added(config):
         db.close()
 
 
+def test_archived_missions_are_hidden_from_the_atelier_board(config):
+    db = _db(config)
+    try:
+        mission = _mission(db, "vieille_mission")
+        db.set_task_status(mission, "failed", agent="coder", note="quota 429")
+        before = build_board(db, "atelier")
+        assert next(c for c in before["columns"] if c["id"] == "failed")["count"] == 1
+
+        db.set_task_status(mission, "archived", agent="coder")
+        after = build_board(db, "atelier")
+        assert all(card["task_id"] != mission for card in after["cards"])
+        assert next(c for c in after["columns"] if c["id"] == "failed")["count"] == 0
+    finally:
+        db.close()
+
+
 def test_review_is_terminal_and_atelier_shows_missions_without_request(config):
     db = _db(config)
     try:
@@ -185,6 +201,26 @@ def test_review_is_terminal_and_atelier_shows_missions_without_request(config):
         card = next(card for card in board["cards"] if card["task_id"] == task_id)
         assert card["column"] == "done"
         assert card["outcome"] == "review"
+    finally:
+        db.close()
+
+
+def test_warmup_browser_sessions_are_hidden_from_the_atelier_board(config):
+    db = _db(config)
+    try:
+        mission = _mission(db, "source_x")
+        db.set_task_status(mission, "done", agent="coder")
+        warmup = db.enqueue_task(
+            "browser",
+            "MISSION WARMUP (~5 min, lecture seule)",
+            payload={"kind": "warmup"},
+        )
+        db.set_task_status(warmup, "done", agent="browser")
+
+        board = build_board(db, "atelier")
+        ids = {card["task_id"] for card in board["cards"]}
+        assert mission in ids
+        assert warmup not in ids
     finally:
         db.close()
 
@@ -211,5 +247,29 @@ def test_pending_mailbox_message_is_waiting_not_running(config):
             if card["task_id"] == mission
         )
         assert mission_card["column"] == "waiting"
+    finally:
+        db.close()
+
+
+def test_atelier_triage_first_duplicate_and_slop(config):
+    db = _db(config)
+    try:
+        first = _mission(db, "source_x")
+        duplicate = _mission(db, "source_x")
+        technical = db.enqueue_task("coder", "Mission technique sans source")
+        invalid = _mission(db, "gallica_browser")
+        alias_first = _mission(db, "la_contemporaine")
+        alias_duplicate = _mission(db, "la_contemporaine_argonnaute")
+
+        board = build_board(db, "atelier")
+        cards = {card["task_id"]: card for card in board["cards"]}
+
+        assert cards[first]["triage"] == "first"
+        assert cards[duplicate]["triage"] == "duplicate"
+        assert "déjà demandée" in cards[duplicate]["triage_reason"]
+        assert cards[technical]["triage"] == "slop"
+        assert cards[invalid]["triage"] == "slop"
+        assert cards[alias_first]["triage"] == "first"
+        assert cards[alias_duplicate]["triage"] == "duplicate"
     finally:
         db.close()

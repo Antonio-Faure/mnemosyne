@@ -24,8 +24,37 @@ export interface ObsEvent {
   payload: Record<string, any> | null;
 }
 
-export interface SessionsResponse {
-  sessions: Session[];
-  latest_event_id: number;
-  silent_count: number;
+export interface ResolverResultReview {
+  decision: string;
+  notes: string | null;
+  reviewed_at: string | null;
+}
+
+export interface ResolverResult {
+  task_id: number;
+  segment_id: string;
+  sentence: string;
+  context: string;
+  image_context: string;
+  status: string;
+  status_label: string;
+  asset_id: string | null;
+  image_url: string | null;
+  page_url: string | null;
+  source_id: string | null;
+  source_name: string | null;
+  width: number | null;
+  height: number | null;
+  image_bytes: number | null;
+  image_format: string | null;
+  evidence: string;
+  illustration_evidence: string;
+  review: ResolverResultReview | null;
+  has_image: boolean;
+  validated: boolean;
+  updated_at: string;
+}
+
+export interface ResultsResponse {
+  results: ResolverResult[];
 }

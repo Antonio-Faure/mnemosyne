@@ -44,6 +44,8 @@ export interface BoardCard {
   waiting: BoardWaiting[];
   outcome: string | null;
   outcome_label: string | null;
+  triage?: "first" | "duplicate" | "slop" | null;
+  triage_reason?: string | null;
   created_at: string;
   updated_at: string;
   request_count: number | null;
@@ -72,15 +74,24 @@ export interface BoardColumn {
   cards: BoardCard[];
 }
 
+export interface BoardTemporaryFlag {
+  source_id: string;
+  name?: string | null;
+  reason: string;
+  until: string | null;
+  temporary: boolean;
+}
+
 export interface BoardResponse {
   board: BoardId;
   generated_at: string;
+  temporary_flags?: BoardTemporaryFlag[];
   columns: BoardColumn[];
-  cards: BoardCard[];
+  cards?: BoardCard[];
 }
 
 export async function fetchBoard(board: BoardId): Promise<BoardResponse> {
-  const response = await fetch(`/api/obs/tasks?board=${board}`);
+  const response = await fetch(`/api/obs/tasks?board=${board}&compact=1`);
   if (!response.ok) throw new Error(`board: HTTP ${response.status}`);
   return (await response.json()) as BoardResponse;
 }
@@ -99,10 +110,10 @@ export const COLUMN_HINTS: Record<BoardId, Record<ColumnId, string>> = {
     failed: "technique, budget, annulation",
   },
   atelier: {
-    queued: "missions de source créées",
+    queued: "missions codeur/navigateur créées",
     running: "session codeur ou navigateur active",
     waiting: "opérateur, e-mail ou accès",
-    done: "sources traitées",
+    done: "missions traitées",
     failed: "accès, technique, abandon",
   },
 };
@@ -143,6 +154,19 @@ export function outcomeClass(outcome: string | null | undefined): string {
 
 export function waitingClass(type: WaitingType | null | undefined): string {
   return type ? WAITING_CLASSES[type] : "border-ink-600 bg-ink-700/40 text-slate-400";
+}
+
+export const AGENT_COLORS: Record<string, string> = {
+  resolver: "#be185d",
+  browser: "#0369a1",
+  coder: "#4f46e5",
+  orchestrator: "#1d4ed8",
+  operator: "#92400e",
+  system: "#6f6557",
+};
+
+export function agentColor(agent: string | null | undefined): string {
+  return AGENT_COLORS[agent ?? ""] ?? "#6f6557";
 }
 
 export function agentLabel(agent: string | null | undefined): string {

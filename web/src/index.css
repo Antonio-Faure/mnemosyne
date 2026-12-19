@@ -3,7 +3,7 @@
 @tailwind utilities;
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 }
 
 html,
@@ -14,18 +14,28 @@ body,
 
 body {
   margin: 0;
-  background: #080c11;
+  background: #f4eddf;
+  color: #3a342c;
+  font-family:
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    "Helvetica Neue",
+    Arial,
+    sans-serif;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
 
 ::selection {
-  background: #38bdf866;
-  color: #f8fafc;
+  background: #bae6fd;
+  color: #0c4a6e;
 }
 
 :focus-visible {
-  outline: 2px solid #38bdf8;
+  outline: 2px solid #0284c7;
   outline-offset: 2px;
 }
 
@@ -33,12 +43,6 @@ button,
 input,
 select {
   font: inherit;
-}
-
-@keyframes obs-spin {
-  to {
-    --obs-angle: 360deg;
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -53,7 +57,7 @@ select {
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: #243045 transparent;
+  scrollbar-color: #c9bda6 transparent;
 }
 
 *::-webkit-scrollbar {
@@ -62,7 +66,7 @@ select {
 }
 
 *::-webkit-scrollbar-thumb {
-  background: #243045;
+  background: #c9bda6;
   border-radius: 8px;
 }
 
@@ -70,74 +74,21 @@ select {
   background: transparent;
 }
 
-.react-flow__attribution {
-  display: none;
-}
-
-.react-flow__controls {
-  box-shadow: none;
-}
-
-.react-flow__controls-button {
-  border-bottom: 1px solid #1b2534;
-}
-
-.react-flow__controls-button:hover {
-  background: #151d2a;
-}
-
-.react-flow__controls-button svg {
-  fill: #94a3b8;
-}
-
-.react-flow__edge-path {
-  transition: stroke 160ms ease, opacity 160ms ease;
-}
-
-/* Rotating light ring around the element currently in progress. */
-@property --obs-angle {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
-}
-
-.obs-live {
-  position: relative;
-}
-
-.obs-live::before {
-  content: "";
-  position: absolute;
-  inset: var(--obs-inset, -2px);
-  padding: 2px;
-  border-radius: inherit;
-  background: conic-gradient(
-    from var(--obs-angle),
-    transparent 0deg 55deg,
-    var(--obs-color, #38bdf8) 80deg,
-    #ffffff 92deg,
-    transparent 125deg,
-    transparent 360deg
-  );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  mask-composite: exclude;
-  animation: obs-spin 2.6s linear infinite;
-  pointer-events: none;
-}
-
-/* Assistant markdown, sized for the activity transcript. */
+/* Assistant markdown, sized for the session transcript. */
 .md {
-  font-size: 12.5px;
-  line-height: 1.65;
-  color: #dbe3ee;
+  max-width: 640px;
+  font-size: 14px;
+  line-height: 1.7;
+  color: #3a342c;
   overflow-wrap: anywhere;
   text-wrap: pretty;
+}
+
+@media (max-width: 640px) {
+  .md {
+    max-width: none;
+    font-size: 15px;
+  }
 }
 
 .md > :first-child {
@@ -171,26 +122,27 @@ select {
 .md h3,
 .md h4 {
   margin: 0.7em 0 0.3em;
-  color: #f1f5f9;
+  color: #2b2620;
   font-weight: 600;
 }
 
 .md h1 {
-  font-size: 14px;
+  font-size: 18px;
 }
 
 .md h2 {
-  font-size: 13px;
+  font-size: 16px;
 }
 
 .md h3 {
-  font-size: 12.5px;
+  font-size: 15px;
 }
 
 .md code {
   padding: 0.08em 0.3em;
   border-radius: 4px;
-  background: #151d2a;
+  background: #efe4d2;
+  color: #2b2620;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.92em;
 }
@@ -200,24 +152,25 @@ select {
   padding: 0.6em 0.7em;
   overflow-x: auto;
   border-radius: 6px;
-  background: #0b0f14;
+  background: #efe4d2;
 }
 
 .md pre code {
   padding: 0;
   background: transparent;
+  color: #2b2620;
 }
 
 .md a {
-  color: #38bdf8;
+  color: #0369a1;
   text-decoration: underline;
 }
 
 .md blockquote {
   margin: 0.5em 0;
   padding-left: 0.7em;
-  border-left: 2px solid #243045;
-  color: #94a3b8;
+  border-left: 2px solid #d6c7ae;
+  color: #6f6557;
 }
 
 .md table {
@@ -229,16 +182,345 @@ select {
 .md th,
 .md td {
   padding: 0.25em 0.5em;
-  border: 1px solid #243045;
+  border: 1px solid #d6c7ae;
   text-align: left;
 }
 
 .md strong {
-  color: #f1f5f9;
+  color: #2b2620;
 }
 
 .md hr {
   margin: 0.6em 0;
   border: 0;
-  border-top: 1px solid #243045;
+  border-top: 1px solid #d6c7ae;
+}
+
+/* ---------------------------------------------------------------------------
+   Motion & rendering budget
+   Animations only touch transform/opacity (compositor-only). Offscreen
+   blocks use content-visibility so long sessions and boards do not keep
+   layout/paint work alive.
+--------------------------------------------------------------------------- */
+
+@keyframes obs-rise {
+  from {
+    transform: translateY(5px);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes obs-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes obs-panel {
+  from {
+    transform: translateY(8px) scale(0.994);
+  }
+  to {
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes obs-pop {
+  0% {
+    transform: scale(0.72);
+  }
+  70% {
+    transform: scale(1.06);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes obs-ping {
+  0% {
+    opacity: 0.5;
+    transform: scale(0.55);
+  }
+  70%,
+  100% {
+    opacity: 0;
+    transform: scale(1.7);
+  }
+}
+
+@keyframes obs-shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.obs-enter {
+  animation: obs-rise 220ms cubic-bezier(0.22, 0.68, 0.32, 1) both;
+}
+
+.obs-fade {
+  animation: obs-fade 170ms ease-out both;
+}
+
+.obs-panel {
+  animation: obs-panel 240ms cubic-bezier(0.22, 0.68, 0.32, 1) both;
+}
+
+.obs-pop {
+  animation: obs-pop 200ms cubic-bezier(0.3, 1.35, 0.5, 1) both;
+}
+
+/* Skip layout/paint for cards that are outside the viewport.
+   Intrinsic sizes approximate the real card so scrollbars stay stable. */
+.obs-cv-board {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 140px;
+}
+
+.obs-cv-result {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 440px;
+}
+
+@media (hover: hover) {
+  .obs-lift {
+    transition:
+      transform 160ms ease,
+      box-shadow 160ms ease,
+      border-color 160ms ease,
+      background-color 160ms ease;
+  }
+
+  .obs-lift:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 14px 30px -24px rgba(60, 45, 20, 0.55);
+  }
+}
+
+/* Small live indicator with a soft radiating ring. */
+.obs-live-dot {
+  position: relative;
+  isolation: isolate;
+}
+
+.obs-live-dot::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 9999px;
+  border: 1px solid currentColor;
+  animation: obs-ping 2.4s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+/* Skeleton blocks: one moving highlight rather than a full repaint pulse. */
+.obs-skeleton {
+  position: relative;
+  overflow: hidden;
+}
+
+.obs-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.42),
+    transparent
+  );
+  animation: obs-shimmer 1.5s ease-in-out infinite;
+}
+
+/* ---------------------------------------------------------------------------
+   Micro-interactions
+   One shared language: press, lift, glass, underline, nudge. Everything is
+   transform/opacity/color only; no layout animation.
+--------------------------------------------------------------------------- */
+
+:root {
+  --obs-ease: cubic-bezier(0.22, 0.68, 0.32, 1);
+  --obs-fast: 140ms;
+  --obs-med: 200ms;
+}
+
+button,
+[role="button"],
+summary,
+a {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button,
+[role="button"] {
+  transition:
+    transform var(--obs-fast) var(--obs-ease),
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+@media (hover: hover) {
+  button:not(:disabled):active,
+  [role="button"]:active {
+    transform: scale(0.985);
+  }
+}
+
+.obs-press:active {
+  transform: scale(0.97) !important;
+}
+
+/* Translucent surface for sticky headers and modal chrome. Used sparingly:
+   backdrop-filter is expensive on large scroll areas. */
+.obs-glass {
+  background-color: rgba(250, 244, 232, 0.76);
+  -webkit-backdrop-filter: blur(12px) saturate(1.05);
+  backdrop-filter: blur(12px) saturate(1.05);
+}
+
+/* Slow highlight sweeping across a primary action. */
+.obs-sheen {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+}
+
+.obs-sheen::before {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  background: linear-gradient(
+    100deg,
+    transparent 30%,
+    rgba(255, 255, 255, 0.4) 50%,
+    transparent 70%
+  );
+  transform: translateX(-130%) skewX(-12deg);
+  transition: transform 520ms var(--obs-ease);
+  pointer-events: none;
+  content: "";
+}
+
+@media (hover: hover) {
+  .obs-sheen:hover::before {
+    transform: translateX(130%) skewX(-12deg);
+  }
+}
+
+/* Animated link underline. */
+.obs-link {
+  position: relative;
+  text-decoration: none;
+}
+
+.obs-link::after {
+  position: absolute;
+  right: 0;
+  bottom: -2px;
+  left: 0;
+  height: 1px;
+  background: currentColor;
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 180ms var(--obs-ease);
+  content: "";
+}
+
+@media (hover: hover) {
+  .obs-link:hover::after {
+    transform: scaleX(1);
+  }
+}
+
+/* Hairline of light on the top edge of a lifted card. */
+.obs-lift {
+  position: relative;
+}
+
+.obs-lift::after {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.75),
+    transparent
+  );
+  opacity: 0;
+  transition: opacity 180ms ease;
+  pointer-events: none;
+  content: "";
+}
+
+@media (hover: hover) {
+  .obs-lift:hover::after {
+    opacity: 1;
+  }
+}
+
+/* Gentle float for empty-state icons only. */
+@keyframes obs-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+.obs-float {
+  animation: obs-float 4.5s ease-in-out infinite;
+}
+
+/* Very subtle zoom on a loaded result image. */
+.obs-image-zoom img {
+  transition:
+    transform 280ms var(--obs-ease),
+    filter 280ms var(--obs-ease);
+}
+
+@media (hover: hover) {
+  .obs-image-zoom:hover img {
+    filter: saturate(1.03);
+    transform: scale(1.012);
+  }
+}
+
+/* Chevrons and icons that move with their row. */
+.obs-nudge {
+  transition: transform 160ms var(--obs-ease);
+}
+
+@media (hover: hover) {
+  .group:hover .obs-nudge {
+    transform: translateX(1px);
+  }
+}
+
+/* Scrollbar thumb reacts to hover. */
+*::-webkit-scrollbar-thumb {
+  transition: background-color 160ms ease;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #bfae93;
+}
+
+summary {
+  transition: color 160ms ease;
+}
+
+summary:hover {
+  color: #0369a1;
 }

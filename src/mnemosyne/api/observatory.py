@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from mnemosyne.config import get_config
 from mnemosyne.db import Database
-from mnemosyne.observatory.board import BOARDS, build_board
+from mnemosyne.observatory.board import BOARDS, _resolver_text, build_board
 
 router = APIRouter(prefix="/api/obs", tags=["observatory"])
 
@@ -59,13 +59,99 @@ def _event(row: dict) -> dict:
 @router.get("/tasks")
 def list_board_tasks(
     board: Annotated[str, Query(pattern="^(resolver|atelier)$")] = "resolver",
+    compact: bool = False,
 ) -> dict:
-    """The two Kanbans: resolutions (resolver) or source missions (atelier)."""
+    """The two Kanbans: resolutions (resolver) or source missions (atelier).
+
+    ``compact=1`` drops the top-level ``cards`` copy (the columns already
+    carry every card), halving the payload for the web client.
+    """
     if board not in BOARDS:
         raise HTTPException(status_code=400, detail="unknown board")
     db = _connect()
     try:
-        return build_board(db, board)
+        data = build_board(db, board)
+        if compact:
+            data.pop("cards", None)
+        return data
+    finally:
+        db.close()
+
+
+_RESULT_STATUS_LABELS = {
+    "match": "Correspondance",
+    "partial": "Partiel",
+    "no_match": "Aucun match",
+    "ambiguous": "Ambigu",
+}
+
+
+@router.get("/results")
+def list_results() -> dict:
+    """Read-only gallery: verdict + chosen image + sentence context.
+
+    Includes no_match/ambiguous results without an image so the evidence and
+    the resolver's context are still visible.
+    """
+    db = _connect()
+    try:
+        rows = db.list_resolver_results_overview()
+        names = {
+            str(record["id"]): (record["descriptor"] or {}).get("name")
+            for record in db.list_sources()
+        }
+        results = []
+        for row in rows:
+            task = db.get_task(int(row["resolver_task_id"]))
+            phrase, segment, _ = (
+                _resolver_text(task) if task else ("", "", None)
+            )
+            source_id = str(row.get("source_id") or "")
+            image_url = row.get("image_url")
+            review_decision = row.get("review_decision")
+            review = (
+                {
+                    "decision": review_decision,
+                    "notes": row.get("review_notes"),
+                    "reviewed_at": row.get("review_at"),
+                }
+                if review_decision
+                else None
+            )
+            results.append(
+                {
+                    "task_id": int(row["resolver_task_id"]),
+                    "segment_id": (
+                        row.get("illustration_segment_id")
+                        or row.get("result_segment_id")
+                        or segment
+                    ),
+                    "sentence": row.get("sentence") or phrase,
+                    "context": row.get("context") or "",
+                    "image_context": row.get("image_context") or "",
+                    "status": row.get("status"),
+                    "status_label": _RESULT_STATUS_LABELS.get(
+                        str(row.get("status") or ""), str(row.get("status") or "")
+                    ),
+                    "asset_id": row.get("result_asset_id"),
+                    "image_url": image_url,
+                    "page_url": row.get("page_url"),
+                    "source_id": source_id or None,
+                    "source_name": names.get(source_id) or source_id or None,
+                    "width": row.get("width"),
+                    "height": row.get("height"),
+                    "image_bytes": row.get("image_bytes"),
+                    "image_format": row.get("image_format"),
+                    "evidence": row.get("result_evidence") or "",
+                    "illustration_evidence": row.get("illustration_evidence") or "",
+                    "review": review,
+                    "has_image": bool(image_url),
+                    "validated": review_decision == "valide",
+                    "updated_at": row.get("illustration_updated_at")
+                    or row.get("result_updated_at"),
+                }
+            )
+        return {"results": results}
     finally:
         db.close()
 

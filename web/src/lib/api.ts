@@ -1,16 +1,4 @@
-import type { ObsEvent, Session, SessionsResponse } from "./types";
-
-export async function fetchSessions(
-  includeSilent: boolean,
-  family: "all" | "task" | "job",
-): Promise<SessionsResponse> {
-  const params = new URLSearchParams({ limit: "200" });
-  if (includeSilent) params.set("include_silent", "true");
-  if (family !== "all") params.set("family", family);
-  const response = await fetch(`/api/obs/sessions?${params.toString()}`);
-  if (!response.ok) throw new Error(`sessions: HTTP ${response.status}`);
-  return (await response.json()) as SessionsResponse;
-}
+import type { ObsEvent, ResultsResponse, Session } from "./types";
 
 const TERMINAL_STATUSES = new Set(["done", "failed", "review", "cancelled"]);
 
@@ -29,13 +17,16 @@ function eventRank(event: ObsEvent): number {
   return 0;
 }
 
-export function orderEvents(events: ObsEvent[]): ObsEvent[] {
-  return [...events].sort(
-    (a, b) =>
-      a.ts.localeCompare(b.ts) ||
-      eventRank(a) - eventRank(b) ||
-      a.id - b.id,
+export function compareEvents(a: ObsEvent, b: ObsEvent): number {
+  return (
+    a.ts.localeCompare(b.ts) ||
+    eventRank(a) - eventRank(b) ||
+    a.id - b.id
   );
+}
+
+export function orderEvents(events: ObsEvent[]): ObsEvent[] {
+  return [...events].sort(compareEvents);
 }
 
 export async function fetchSession(sessionId: string): Promise<Session | null> {
@@ -59,4 +50,10 @@ export async function fetchSessionEvents(sessionId: string): Promise<ObsEvent[]>
 
 export function sessionIsLive(session: Session | null): boolean {
   return !!session && !session.ended_at;
+}
+
+export async function fetchResults(): Promise<ResultsResponse> {
+  const response = await fetch("/api/obs/results");
+  if (!response.ok) throw new Error(`results: HTTP ${response.status}`);
+  return (await response.json()) as ResultsResponse;
 }

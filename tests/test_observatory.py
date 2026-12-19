@@ -396,4 +396,102 @@ def test_api_serves_the_two_kanbans(config, monkeypatch):
     atelier = client.get("/api/obs/tasks?board=atelier").json()
     assert atelier["board"] == "atelier"
     assert atelier["cards"] == []
+    compact = client.get("/api/obs/tasks?board=resolver&compact=1").json()
+    assert "cards" not in compact
+    assert compact["columns"]
     assert client.get("/api/obs/tasks?board=nope").status_code == 422
+
+
+def test_board_payload_is_gzipped(config, monkeypatch):
+    db = Database(config.db_file())
+    for index in range(8):
+        db.enqueue_task("resolver", f"Phrase : test {index}.")
+    db.close()
+
+    client = _client(config, monkeypatch)
+    response = client.get(
+        "/api/obs/tasks?board=resolver&compact=1",
+        headers={"Accept-Encoding": "gzip"},
+    )
+    assert response.status_code == 200
+    assert response.headers.get("content-encoding") == "gzip"
+    assert "cards" not in response.json()
+
+
+def _resolver_task(db, text: str = "Une phrase de test.", segment: str = "yt_v_1") -> int:
+    return db.enqueue_task(
+        "resolver",
+        f"Phrase : {text}",
+        payload={
+            "kind": "resolver",
+            "segment_id": segment,
+            "corpus": {
+                "id": segment,
+                "text": text,
+                "start_s": 1.0,
+                "video": {"id": "v", "title": "Vidéo"},
+            },
+        },
+    )
+
+
+def test_api_lists_resolver_results_with_image_and_context(config, monkeypatch):
+    db = Database(config.db_file())
+    task_id = _resolver_task(db, "André Citroën fonde l'entreprise.", "yt_v_1")
+    db.record_resolver_result(
+        task_id,
+        segment_id="yt_v_1",
+        status="partial",
+        asset_id="asset-1",
+        evidence="Evidence from record_result",
+    )
+    db.upsert_resolver_illustration(
+        task_id,
+        segment_id="yt_v_1",
+        sentence="André Citroën fonde l'entreprise.",
+        context="Contexte de la phrase",
+        image_url="https://example.org/image.jpg",
+        image_context="Ce que montre l'image",
+        page_url="https://example.org/notice",
+        source_id="europeana",
+        width=1200,
+        height=800,
+        evidence="Droits : domaine public",
+    )
+    db.record_resolver_review(
+        task_id,
+        ask_id="ask-1",
+        decision="valide",
+        asset_id="asset-1",
+        image_url="https://example.org/image.jpg",
+        notes="Valide",
+    )
+    missing_id = _resolver_task(db, "Phrase sans image.", "yt_v_2")
+    db.record_resolver_result(
+        missing_id,
+        segment_id="yt_v_2",
+        status="no_match",
+        evidence="Aucun document défendable.",
+    )
+    db.close()
+
+    client = _client(config, monkeypatch)
+    payload = client.get("/api/obs/results").json()
+    assert len(payload["results"]) == 2
+    with_image = next(r for r in payload["results"] if r["task_id"] == task_id)
+    assert with_image["sentence"] == "André Citroën fonde l'entreprise."
+    assert with_image["context"] == "Contexte de la phrase"
+    assert with_image["image_context"] == "Ce que montre l'image"
+    assert with_image["image_url"] == "https://example.org/image.jpg"
+    assert with_image["page_url"] == "https://example.org/notice"
+    assert with_image["has_image"] is True
+    assert with_image["validated"] is True
+    assert with_image["review"]["decision"] == "valide"
+    assert with_image["source_id"] == "europeana"
+    assert with_image["source_name"]
+
+    without_image = next(r for r in payload["results"] if r["task_id"] == missing_id)
+    assert without_image["sentence"] == "Phrase sans image."
+    assert without_image["has_image"] is False
+    assert without_image["status_label"] == "Aucun match"
+    assert "Aucun document" in without_image["evidence"]

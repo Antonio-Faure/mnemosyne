@@ -619,6 +619,27 @@ export function describeTool(name: string, args: unknown): ToolDescription {
   }
 
   const steps: string[] = [];
+  if (!object && typeof args === "string") {
+    // The event store clips long arguments; recover the useful leading fields
+    // so the activity feed still says what the tool was asked to do.
+    const path =
+      args.match(/"path"\s*:\s*"([^"]+)"/)?.[1] ??
+      args.match(/"file_path"\s*:\s*"([^"]+)"/)?.[1];
+    const tool = name.toLowerCase();
+    if (typeof path === "string") {
+      if (tool.includes("write") || tool.includes("edit")) {
+        steps.push(`Écrire dans ${path}`);
+      } else if (tool.includes("list")) {
+        steps.push(`Lister ${path}`);
+      } else {
+        steps.push(`Lire ${path}`);
+      }
+    }
+    const query = args.match(/"query"\s*:\s*"([^"]+)"/)?.[1];
+    if (query) steps.push(`Rechercher : « ${truncate(query, 80)} »`);
+    const url = args.match(/"url"\s*:\s*"([^"]+)"/)?.[1];
+    if (url) steps.push(`Récupérer l'URL : ${compactUrl(url)}`);
+  }
   if (object) {
     const path = object.path ?? object.file ?? object.filename;
     const url = object.url;

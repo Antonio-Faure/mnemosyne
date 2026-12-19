@@ -17,6 +17,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from mnemosyne.db import Database
+from mnemosyne.source_family import source_alias
+from mnemosyne.source_flags import active_flags, flag_summary
 
 BOARDS = ("resolver", "atelier")
 
@@ -169,6 +171,10 @@ def _mission_outcome(task: dict, requests: list[dict]) -> str | None:
     if status == "done":
         if requests:
             statuses = {str(request.get("status") or "") for request in requests}
+            if "review" in statuses:
+                return "review"
+            if "covered" in statuses:
+                return "already_covered"
             if "failed" in statuses:
                 # A done Atelier task is not a source: the supervisor only
                 # marks a request done when the descriptor exists.
@@ -563,6 +569,40 @@ def _summarise(column: dict, cards: list[dict]) -> dict:
     return column
 
 
+_INVALID_SOURCE_SUFFIXES = ("_browser", "_fetch", "_proxy", "_mirror")
+
+
+def _triage_missions(tasks: list[dict]) -> dict[int, tuple[str, str | None]]:
+    """Classify Atelier tasks: first source request, duplicate, or slop."""
+    seen: dict[str, int] = {}
+    out: dict[int, tuple[str, str | None]] = {}
+    for task in sorted(tasks, key=lambda item: int(item["id"])):
+        task_id = int(task["id"])
+        payload = _payload(task)
+        kind = str(payload.get("kind") or "")
+        source_id = str(payload.get("source_id") or "").strip()
+        if kind != "resolver_source":
+            out[task_id] = ("slop", "hors demande de source")
+            continue
+        if not source_id:
+            out[task_id] = ("slop", "source_id absent")
+            continue
+        lowered = source_id.lower()
+        if lowered.endswith(_INVALID_SOURCE_SUFFIXES):
+            out[task_id] = ("slop", "identifiant de contournement")
+            continue
+        alias = source_alias(source_id)
+        if alias in seen:
+            out[task_id] = (
+                "duplicate",
+                f"déjà demandée par mission #{seen[alias]}",
+            )
+        else:
+            out[task_id] = ("first", None)
+            seen[alias] = task_id
+    return out
+
+
 def build_board(db: Database, board: str) -> dict:
     """Build one of the two read-only boards."""
     if board not in BOARDS:
@@ -587,6 +627,7 @@ def build_board(db: Database, board: str) -> dict:
             task
             for task in db.list_tasks(limit=2000)
             if task.get("start_agent") == "resolver"
+            and task.get("status") != "archived"
         ]
         cards = [_resolver_card(db, task, mission_cards=mission_cards) for task in tasks]
     else:
@@ -594,11 +635,21 @@ def build_board(db: Database, board: str) -> dict:
             task
             for task in db.list_tasks(limit=2000)
             if task.get("start_agent") in ("coder", "browser")
+            and task.get("status") != "archived"
+            # Warmups are browser sessions, not Atelier missions: they have no
+            # source, no resolver request and no outcome to show on this board.
+            and _payload(task).get("kind") != "warmup"
         ]
         cards = [
             _mission_card(db, task, groups.get(int(task["id"]), []))
             for task in tasks
         ]
+
+    triage = _triage_missions(tasks) if board == "atelier" else {}
+    for card in cards:
+        info = triage.get(int(card["task_id"]))
+        if info:
+            card["triage"], card["triage_reason"] = info
 
     columns = _columns(board)
     by_column = {column["id"]: [] for column in columns}
@@ -610,9 +661,20 @@ def build_board(db: Database, board: str) -> dict:
             key=lambda card: str(card.get("updated_at") or ""), reverse=True
         )
 
+    names = {
+        str(record["id"]): (record["descriptor"] or {}).get("name")
+        for record in db.list_sources()
+    }
     return {
         "board": board,
         "generated_at": datetime.now(UTC).isoformat(),
+        "temporary_flags": [
+            {
+                **flag_summary(source_id, flag),
+                "name": names.get(source_id),
+            }
+            for source_id, flag in sorted(active_flags().items())
+        ],
         "columns": [
             _summarise(column, by_column.get(column["id"], [])) for column in columns
         ],

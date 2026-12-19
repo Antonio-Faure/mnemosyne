@@ -10,12 +10,13 @@ export function useSessionStream(
   sessionId: string | null,
   initialAfter: number,
   onEvent: (event: ObsEvent) => void,
+  enabled = true,
 ): void {
   const handler = useRef(onEvent);
   handler.current = onEvent;
 
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId || !enabled) return;
     const url = `/api/obs/stream?session=${encodeURIComponent(
       sessionId,
     )}&after=${initialAfter}`;

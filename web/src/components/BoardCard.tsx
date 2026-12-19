@@ -1,6 +1,5 @@
+import { memo } from "react";
 import {
-  ArrowRight,
-  Bot,
   Boxes,
   KeyRound,
   Layers,
@@ -11,10 +10,9 @@ import {
 } from "lucide-react";
 
 import {
+  agentColor,
   agentLabel,
-  outcomeClass,
   relativeTime,
-  waitingClass,
   type BoardCard as BoardCardModel,
   type BoardMission,
   type BoardResolution,
@@ -22,52 +20,44 @@ import {
 } from "../lib/board";
 
 function WaitingIcon({ type }: { type: WaitingType }) {
-  if (type === "operator") return <UserRound size={11} />;
-  if (type === "sources") return <Layers size={11} />;
-  if (type === "email") return <Mail size={11} />;
-  return <KeyRound size={11} />;
+  if (type === "operator") return <UserRound size={12} />;
+  if (type === "sources") return <Layers size={12} />;
+  if (type === "email") return <Mail size={12} />;
+  return <KeyRound size={12} />;
 }
 
-function Badge({
-  children,
-  className,
-  title,
-}: {
-  children: React.ReactNode;
-  className: string;
-  title?: string;
-}) {
-  return (
-    <span
-      title={title}
-      className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none ${className}`}
-    >
-      {children}
-    </span>
-  );
+function outcomeText(outcome: string | null | undefined): string {
+  switch (outcome) {
+    case "match":
+    case "source_added":
+      return "text-emerald-300";
+    case "partial":
+    case "already_covered":
+      return "text-teal-300";
+    case "ambiguous":
+    case "abandon":
+      return "text-orange-300";
+    case "technique":
+    case "access_denied":
+      return "text-rose-300";
+    case "budget":
+      return "text-red-300";
+    case "cancelled":
+      return "text-slate-300";
+    case "no_match":
+    case "refused":
+    case "no_source":
+      return "text-slate-200";
+    default:
+      return "text-slate-400";
+  }
 }
 
-function AgentTrail({ card }: { card: BoardCardModel }) {
-  const agents = card.agents.length ? card.agents : [card.agent ?? "—"];
-  return (
-    <div className="mt-2 flex flex-wrap items-center gap-1 text-[10.5px] text-slate-500">
-      <Bot size={11} className="text-slate-500" />
-      {agents.map((agent, index) => (
-        <span key={`${agent}-${index}`} className="inline-flex items-center gap-1">
-          {index > 0 ? <ArrowRight size={9} className="text-slate-600" /> : null}
-          <span
-            className={
-              agent === card.current_agent
-                ? "rounded bg-sky-500/10 px-1 py-0.5 text-sky-300"
-                : ""
-            }
-          >
-            {agentLabel(agent)}
-          </span>
-        </span>
-      ))}
-    </div>
-  );
+function waitingText(type: WaitingType): string {
+  if (type === "operator") return "text-amber-300";
+  if (type === "sources") return "text-pink-300";
+  if (type === "email") return "text-sky-300";
+  return "text-violet-300";
 }
 
 const STATUS_LABELS: Record<string, string> = {
@@ -80,12 +70,6 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 function MissionRow({ mission }: { mission: BoardMission }) {
-  const tone =
-    mission.outcome !== null && mission.outcome !== undefined
-      ? outcomeClass(mission.outcome)
-      : mission.waiting_on
-        ? waitingClass(mission.waiting_on)
-        : "border-ink-600 bg-ink-700/40 text-slate-400";
   const label =
     mission.outcome_label ??
     (mission.waiting_on
@@ -97,155 +81,199 @@ function MissionRow({ mission }: { mission: BoardMission }) {
             ? "Opérateur"
             : "Sources"
       : STATUS_LABELS[mission.status ?? ""] ?? mission.status ?? "—");
+  const tone = mission.outcome
+    ? outcomeText(mission.outcome)
+    : mission.waiting_on
+      ? waitingText(mission.waiting_on)
+      : "text-slate-400";
   return (
-    <li className="flex items-start justify-between gap-2 rounded-md bg-ink-900/70 px-2 py-1.5">
-      <span className="min-w-0 truncate text-[11px] text-slate-400">
-        <span className="text-slate-300">Mission #{mission.task_id ?? "?"}</span>
+    <li className="flex items-baseline justify-between gap-2 text-[12px]">
+      <span
+        className="min-w-0 truncate text-slate-300"
+        title={`Mission de source #${mission.task_id ?? "?"}${
+          mission.source_id ? ` · ${mission.source_id}` : ""
+        } — voir L’Atelier`}
+      >
+        Mission #{mission.task_id ?? "?"}
         {mission.source_id ? ` · ${mission.source_id}` : ""}
       </span>
-      <Badge className={tone}>{label}</Badge>
+      <span className={`shrink-0 whitespace-nowrap ${tone}`}>{label}</span>
     </li>
   );
 }
 
 function ResolutionRow({ resolution }: { resolution: BoardResolution }) {
+  const label =
+    resolution.outcome_label ??
+    STATUS_LABELS[resolution.status] ??
+    resolution.status;
   const tone =
-    resolution.outcome !== null && resolution.outcome !== undefined
-      ? outcomeClass(resolution.outcome)
+    resolution.outcome
+      ? outcomeText(resolution.outcome)
       : resolution.status === "waiting"
-        ? waitingClass("operator")
-        : "border-ink-600 bg-ink-700/40 text-slate-400";
+        ? waitingText("operator")
+        : "text-slate-400";
   return (
-    <li className="flex items-start justify-between gap-2 rounded-md bg-ink-900/70 px-2 py-1.5">
-      <span className="min-w-0">
-        <span className="block truncate text-[11px] text-slate-300" title={resolution.title}>
-          #{resolution.task_id} · {resolution.title}
-        </span>
-        <span className="block truncate text-[10.5px] text-slate-500">
-          {resolution.segment_id}
-        </span>
+    <li className="flex items-baseline justify-between gap-2 text-[12px]">
+      <span
+        className="min-w-0 truncate text-slate-300"
+        title={`Résolution #${resolution.task_id} · ${resolution.title} — voir Le Résolveur`}
+      >
+        #{resolution.task_id} · {resolution.title}
       </span>
-      <Badge className={tone}>
-        {resolution.outcome_label ?? STATUS_LABELS[resolution.status] ?? resolution.status}
-      </Badge>
+      <span className={`shrink-0 whitespace-nowrap ${tone}`}>{label}</span>
     </li>
   );
 }
 
-export function BoardCard({
+export const BoardCard = memo(function BoardCard({
   card,
   onOpen,
+  showAgent = false,
 }: {
   card: BoardCardModel;
-  onOpen?: () => void;
+  onOpen?: (card: BoardCardModel) => void;
+  showAgent?: boolean;
 }) {
   const waiting = card.waiting ?? [];
-  const dependencyCount =
-    card.kind === "resolution" ? card.missions.length : card.resolutions.length;
+  const deps = card.kind === "resolution" ? card.missions : card.resolutions;
+  const visibleDeps = deps.slice(0, 2);
+  const hiddenDeps = deps.length - visibleDeps.length;
+  const currentAgent = card.current_agent ?? card.agent;
 
   return (
     <article
       role={onOpen ? "button" : undefined}
       tabIndex={onOpen ? 0 : undefined}
-      onClick={onOpen}
+      onClick={(event) => {
+        if (!onOpen) return;
+        event.currentTarget.focus();
+        onOpen(card);
+      }}
       onKeyDown={(event) => {
         if (!onOpen) return;
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          onOpen();
+          onOpen(card);
         }
       }}
-      className={`group rounded-lg border border-ink-700/80 bg-ink-850/95 p-2.5 shadow-sm transition hover:border-ink-600 hover:bg-ink-800 ${
-        onOpen ? "cursor-pointer focus-visible:ring-1 focus-visible:ring-sky-500/60" : ""
+      className={`group obs-cv-board obs-lift rounded-lg border border-ink-700/80 bg-ink-850/95 p-3 transition hover:border-sky-500/40 hover:bg-ink-800 focus-visible:border-sky-500/50  ${
+        onOpen ? "cursor-pointer" : ""
       }`}
     >
-      <div className="flex items-start gap-2">
-        <span className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-md bg-ink-800 text-slate-400 ring-1 ring-inset ring-ink-700">
+      <div className="flex items-start gap-2.5">
+        <span className="mt-0.5 grid h-6 w-6 shrink-0 place-items-center text-slate-400 transition-colors group-hover:text-slate-300">
           {card.kind === "resolution" ? (
-            <ScanSearch size={12} strokeWidth={1.8} />
+            <ScanSearch size={13} strokeWidth={1.8} />
           ) : (
-            <Boxes size={12} strokeWidth={1.8} />
+            <Boxes size={13} strokeWidth={1.8} />
           )}
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1">
-            {waiting.map((item) => (
-              <Badge
-                key={item.type}
-                className={waitingClass(item.type)}
-                title={item.detail || undefined}
-              >
-                <WaitingIcon type={item.type} />
-                {item.label}
-              </Badge>
-            ))}
-            {card.outcome_label ? (
-              <Badge className={outcomeClass(card.outcome)}>{card.outcome_label}</Badge>
-            ) : null}
-            {card.kind === "resolution" && (card.source_count ?? 0) > 0 ? (
-              <Badge className="border-pink-500/25 bg-pink-500/10 text-pink-300">
-                <Layers size={10} />
-                {card.source_count} source{(card.source_count ?? 0) > 1 ? "s" : ""}
-              </Badge>
-            ) : null}
-            {card.kind === "mission" && (card.request_count ?? 0) > 0 ? (
-              <Badge className="border-sky-500/25 bg-sky-500/10 text-sky-300">
-                <Layers size={10} />
-                {card.request_count} résolution{(card.request_count ?? 0) > 1 ? "s" : ""}
-              </Badge>
-            ) : null}
-          </div>
           <h3
-            className="mt-1.5 line-clamp-3 text-[12.5px] font-medium leading-snug text-slate-100"
+            className="line-clamp-3 text-[13px] font-medium leading-snug text-slate-100"
             title={card.title}
           >
             {card.title}
           </h3>
           {card.subtitle ? (
-            <p className="mt-0.5 truncate text-[10.5px] text-slate-500" title={card.subtitle}>
+            <p
+              className="mt-0.5 truncate text-[12px] text-slate-400"
+              title={card.subtitle}
+            >
               {card.subtitle}
             </p>
           ) : null}
+
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
+            {card.outcome_label ? (
+              <span
+                className={`inline-flex items-center gap-1 font-semibold ${outcomeText(
+                  card.outcome,
+                )}`}
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-current transition-transform group-hover:scale-125" />
+                {card.outcome_label}
+              </span>
+            ) : null}
+            {waiting.map((item) => (
+              <span
+                key={item.type}
+                className={`inline-flex items-center gap-1 ${waitingText(
+                  item.type,
+                )}`}
+                title={item.detail || undefined}
+              >
+                <WaitingIcon type={item.type} />
+                {item.label}
+              </span>
+            ))}
+            {card.kind === "resolution" && (card.source_count ?? 0) > 0 ? (
+              <span className="text-slate-400">
+                {card.source_count} source{(card.source_count ?? 0) > 1 ? "s" : ""}
+              </span>
+            ) : null}
+            {showAgent && currentAgent ? (
+              <span className="inline-flex items-center gap-1 text-slate-400">
+                <span
+                  className="h-1.5 w-1.5 rounded-full transition-transform group-hover:scale-125"
+                  style={{ background: agentColor(currentAgent) }}
+                />
+                {agentLabel(currentAgent)}
+              </span>
+            ) : null}
+          </div>
         </div>
       </div>
 
-      <AgentTrail card={card} />
-
-      {dependencyCount > 0 ? (
-        <div className="mt-2 border-t border-ink-700/70 pt-2">
-          <div className="mb-1 flex items-center justify-between text-[9.5px] uppercase tracking-[0.14em] text-slate-500">
-            <span>{card.kind === "resolution" ? "Sources demandées" : "Résolutions liées"}</span>
-            <span>{dependencyCount}</span>
-          </div>
-          <ul className="max-h-36 space-y-1 overflow-y-auto pr-0.5">
+      {deps.length > 0 ? (
+        <div className="mt-2.5">
+          <div className="text-[11.5px] font-medium text-slate-400">
             {card.kind === "resolution"
-              ? card.missions.map((mission, index) => (
-                  <MissionRow key={`${mission.task_id}-${index}`} mission={mission} />
-                ))
-              : card.resolutions.map((resolution) => (
-                  <ResolutionRow key={resolution.task_id} resolution={resolution} />
-                ))}
+              ? "Missions de source demandées"
+              : "Résolutions liées"}{" "}
+            · {deps.length}
+          </div>
+          <ul className="mt-1 space-y-0.5">
+            {visibleDeps.map((dependency, index) =>
+              card.kind === "resolution" ? (
+                <MissionRow
+                  key={`${(dependency as BoardMission).task_id}-${index}`}
+                  mission={dependency as BoardMission}
+                />
+              ) : (
+                <ResolutionRow
+                  key={(dependency as BoardResolution).task_id}
+                  resolution={dependency as BoardResolution}
+                />
+              ),
+            )}
           </ul>
-          {card.kind === "resolution" && waiting.length > 0 ? (
-            <p className="mt-1 text-[10px] leading-snug text-pink-300/80">
-              {waiting
-                .filter((item) => item.type === "sources" && item.detail)
-                .map((item) => item.detail)
-                .join(" · ")}
-            </p>
+          {hiddenDeps > 0 ? (
+            <div className="mt-0.5 text-[11.5px] text-slate-400">
+              +{hiddenDeps} autre{hiddenDeps > 1 ? "s" : ""}
+            </div>
           ) : null}
         </div>
       ) : null}
 
-      <footer className="mt-2 flex items-center justify-between border-t border-ink-700/60 pt-1.5 text-[9.5px] text-slate-500">
-        <span>tâche #{card.task_id}</span>
-        <span className="inline-flex items-center gap-1" title={onOpen ? "Ouvrir la session" : card.updated_at}>
+      <footer className="mt-2.5 flex items-center justify-between text-[11.5px] text-slate-400">
+        <span>
+          {card.kind === "resolution" ? "résolution" : "mission"} #{card.task_id}
+        </span>
+        <span
+          className="inline-flex items-center gap-1"
+          title={onOpen ? "Ouvrir la session" : card.updated_at}
+        >
           {relativeTime(card.updated_at)}
           {onOpen ? (
-            <PanelRight size={10} className="opacity-0 transition group-hover:opacity-100" />
+            <PanelRight
+              size={12}
+              className="obs-nudge text-slate-400 transition-colors group-hover:text-sky-300 group-focus-visible:text-sky-300"
+            />
           ) : null}
         </span>
       </footer>
     </article>
   );
-}
+});

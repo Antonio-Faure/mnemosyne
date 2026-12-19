@@ -1,74 +1,10 @@
 import type { Session } from "./types";
 
-export const TYPE_COLORS: Record<string, string> = {
-  warmup: "#2dd4bf",
-  connexion: "#f59e0b",
-  connect: "#a78bfa",
-  browser: "#38bdf8",
-  coder: "#818cf8",
-  verify: "#22d3ee",
-  discover: "#f472b6",
-  agency: "#60a5fa",
-  journal: "#94a3b8",
-  watchdog: "#fb923c",
-};
-
-export function typeColor(type: string): string {
-  return TYPE_COLORS[type] ?? "#94a3b8";
-}
-
-/** Session color: the system warmup (planner) is deliberately distinct from
- * the browser warmup (Gmail/navigation account). */
-export function sessionColor(session: Session): string {
-  if (session.type === "warmup" && session.family === "job") return "#64748b";
-  return typeColor(session.type);
-}
-
-export function sessionTypeLabel(session: Session): string {
-  if (session.type === "warmup") {
-    return session.family === "job" ? "warmup système" : "warmup navigateur";
-  }
-  return session.type;
-}
-
-export function sessionFamilyLabel(session: Session): string {
-  if (session.family === "job") return "job système";
-  if (session.agent === "browser") return "navigateur";
-  if (session.agent === "coder") return "codeur";
-  if (session.agent === "resolver") return "résolveur";
-  return "tâche";
-}
-
 export function formatTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "—";
   return date.toLocaleTimeString("fr-FR", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
-/** HH:MM — for dense navigation rows. */
-export function formatClock(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleTimeString("fr-FR", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-export function fullTimestamp(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString("fr-FR", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
@@ -103,7 +39,9 @@ export function durationLabel(session: Session): string {
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
   const hours = Math.floor(minutes / 60);
-  return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
+  if (hours < 24) return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
+  const days = Math.floor(hours / 24);
+  return `${days} j ${hours % 24} h`;
 }
 
 export function formatNumber(value: number | null | undefined): string {
