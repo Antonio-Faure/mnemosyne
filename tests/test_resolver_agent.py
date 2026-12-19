@@ -6,11 +6,14 @@ import asyncio
 import io
 import json
 
+import pytest
 import yaml
 from PIL import Image
+from pydantic import ValidationError
 from stirrup.core.models import EmptyParams
 
 from mnemosyne.agents.mailbox import Mailbox
+from mnemosyne.catalog import Catalog
 from mnemosyne.db import Database
 from mnemosyne.engine import SearchReport
 from mnemosyne.resolver.agent import (
@@ -32,6 +35,11 @@ from mnemosyne.resolver.agent import (
     _source_document_types,
 )
 from mnemosyne.resolver.hashing import dhash, hamming
+from mnemosyne.resolver.source_requests import (
+    cancel_request,
+    create_source_mission,
+    record_mission_outcome,
+)
 
 
 def _db(config) -> Database:
@@ -117,6 +125,7 @@ def test_request_source_creates_agent_task_and_dependency(config):
                     source_id="kbr_be",
                     source_name="KBR Belgium",
                     reason="1914 Belgium photos",
+                    verification_query="Citroën 1933",
                     agent="coder",
                     api_url="https://api.kbr.be/",
                 )
@@ -130,9 +139,12 @@ def test_request_source_creates_agent_task_and_dependency(config):
         assert payload["kind"] == "resolver_source"
         assert payload["resolver_task_id"] == task_id
         assert payload["source_id"] == "kbr_be"
+        assert payload["verification_query"] == "Citroën 1933"
         requests = db.resolver_requests(task_id)
         assert len(requests) == 1
         assert requests[0]["agent_task_id"] == agent_task["id"]
+        assert requests[0]["status"] == "open"
+        assert requests[0]["verification_query"] == "Citroën 1933"
         assert db.task_waiting_on_sources(task_id) is True
         wait_msg = asyncio.run(
             provider.wait_for_sources_tool().executor(WaitForSourcesParams())
@@ -217,12 +229,15 @@ def test_request_source_refuses_a_source_already_in_the_catalog(config):
                     source_id="gallica",
                     source_name="Gallica again",
                     reason="1914 photos",
+                    verification_query="Citroën 1933",
                     api_url="https://example.invalid/SRU",
                 )
             )
         )
         assert result.success is False
         assert "déjà au catalogue" in result.content
+        assert "gallica" in result.content
+        assert "catalog_toggle" in result.content
         assert db.resolver_requests(task_id) == []
         asyncio.run(provider.__aexit__(None, None, None))
     finally:
@@ -243,15 +258,19 @@ def test_request_source_allows_a_same_host_specialisation(config):
                     source_id="gallica_photos_v2",
                     source_name="Gallica again",
                     reason="photos only, the sibling returns books",
+                    verification_query="Citroën 1933 photographie",
                     api_url="https://example.invalid/iiif/search",
                     specialisation=True,
+                    profile_of="gallica",
                 )
             )
         )
         assert result.success is True
-        assert "déjà couvert" in result.content
-        assert "profil de recherche" in result.content
-        assert len(db.resolver_requests(task_id)) == 1
+        requests = db.resolver_requests(task_id)
+        assert len(requests) == 1
+        assert requests[0]["profile_of"] == "gallica"
+        assert requests[0]["verification_query"] == "Citroën 1933 photographie"
+        assert requests[0]["requested_source_id"] == "gallica_photos_v2"
         asyncio.run(provider.__aexit__(None, None, None))
     finally:
         db.close()
@@ -370,8 +389,15 @@ def test_record_result_cannot_self_validate_while_a_question_is_open(config):
         db.close()
 
 
-def test_request_source_refuses_a_similar_name(config):
-    """`gallica_bnf` / `wellcome_collection`: same source under a new id."""
+def test_request_source_refuses_a_similar_name(config, sources_dir):
+    """`gallica_bnf` is a declared alias of `gallica`: ask for the canonical source."""
+    _write_source(
+        sources_dir,
+        "gallica",
+        enabled=True,
+        notes="Bibliothèque nationale de France.",
+        aliases=["gallica_bnf"],
+    )
     db = _db(config)
     try:
         task_id = _seed_task(db, config)
@@ -384,12 +410,15 @@ def test_request_source_refuses_a_similar_name(config):
                     source_id="gallica_bnf",
                     source_name="Gallica (BnF) — presse & photographie",
                     reason="press photos",
+                    verification_query="Citroën 1933 photographie",
                     api_url="https://api.bnf.fr/",
                 )
             )
         )
         assert result.success is False
         assert "déjà couverte" in result.content
+        assert "gallica" in result.content
+        assert "catalog_toggle" in result.content
         assert db.resolver_requests(task_id) == []
         asyncio.run(provider.__aexit__(None, None, None))
     finally:
@@ -407,6 +436,7 @@ def test_request_source_refuses_a_source_already_requested(config):
             source_id="kbr_be",
             source_name="KBR Belgium",
             reason="1914 Belgium photos",
+            verification_query="Citroën 1933",
             api_url="https://api.kbr.be/",
         )
         first = asyncio.run(by_name["request_source"].executor(params))
@@ -435,6 +465,7 @@ def test_request_source_is_refused_while_onboarding_is_frozen(config):
                     source_id="kbr_be",
                     source_name="KBR Belgium",
                     reason="1914 Belgium photos",
+                    verification_query="Citroën 1933",
                     api_url="https://api.kbr.be/",
                 )
             )
@@ -770,21 +801,26 @@ def _write_source(
     enabled: bool,
     notes: str,
     tags: list[str] | None = None,
+    aliases: list[str] | None = None,
+    profile_of: str | None = None,
 ) -> None:
+    descriptor = {
+        "id": source_id,
+        "name": source_id.title(),
+        "protocol": "rest",
+        "base_url": f"https://{source_id}.example.invalid/api",
+        "auth": "none",
+        "enabled": enabled,
+        "notes": notes,
+        "tags": tags or [],
+        "seeds": ["test seed"],
+    }
+    if aliases:
+        descriptor["aliases"] = aliases
+    if profile_of:
+        descriptor["profile_of"] = profile_of
     (sources_dir / f"{source_id}.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "id": source_id,
-                "name": source_id.title(),
-                "protocol": "rest",
-                "base_url": f"https://{source_id}.example.invalid/api",
-                "auth": "none",
-                "enabled": enabled,
-                "notes": notes,
-                "tags": tags or [],
-                "seeds": ["test seed"],
-            }
-        ),
+        yaml.safe_dump(descriptor),
         encoding="utf-8",
     )
 
@@ -1180,6 +1216,7 @@ def test_request_source_refuses_a_bypass_specialisation(config):
                     source_id="gallica_browser",
                     source_name="Gallica via navigateur",
                     reason="contournement du 403 Cloudflare",
+                    verification_query="Citroën 1933 photographie",
                     api_url="https://example.invalid/iiif",
                     specialisation=True,
                 )
@@ -1190,16 +1227,17 @@ def test_request_source_refuses_a_bypass_specialisation(config):
         second = asyncio.run(
             tools["request_source"].executor(
                 RequestSourceParams(
-                    source_id="gallica_photos_bypass",
+                    source_id="gallica_fetch",
                     source_name="Gallica photos",
-                    reason="contournement du 403 Cloudflare",
+                    reason="récupération via fetch",
+                    verification_query="Citroën 1933 photographie",
                     api_url="https://example.invalid/iiif",
                     specialisation=True,
                 )
             )
         )
         assert second.success is False
-        assert "spécialisation refusée" in second.content
+        assert "identifiant de source refusé" in second.content
         assert db.resolver_requests(task_id) == []
         asyncio.run(provider.__aexit__(None, None, None))
     finally:
@@ -1335,8 +1373,10 @@ def test_specialisation_is_not_blocked_by_the_similar_name_check(config):
                     source_id="gallica_photos_v3",
                     source_name="Gallica (BnF)",
                     reason="photographies seulement, le connecteur général renvoie des livres",
+                    verification_query="Citroën 1933 photographie",
                     api_url="https://example.invalid/iiif",
                     specialisation=True,
+                    profile_of="gallica",
                 )
             )
         )
@@ -1567,6 +1607,7 @@ def test_request_source_requires_an_endpoint_url(config):
                     source_id="kbr_be",
                     source_name="KBR Belgium",
                     reason="1914 Belgium photos",
+                    verification_query="Citroën 1933",
                 )
             )
         )
@@ -1591,7 +1632,7 @@ def test_inventory_shows_state_and_document_types(config, sources_dir):
         tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
         result = asyncio.run(tools["catalog_inventory"].executor(EmptyParams()))
         assert result.success is True
-        assert "état=" in result.content
+        assert "state=" in result.content
         assert "types: industrie, photo" in result.content
         assert "types de documents:" in result.content
         assert "photo (1)" in result.content
@@ -1652,6 +1693,7 @@ def test_request_source_rejects_image_and_social_endpoints(config):
                     source_id="photo_host",
                     source_name="Photo host",
                     reason="photos",
+                    verification_query="Citroën 1933",
                     api_url="https://example.org/photo.jpg",
                 )
             )
@@ -1665,6 +1707,7 @@ def test_request_source_rejects_image_and_social_endpoints(config):
                     source_id="photo_host",
                     source_name="Photo host",
                     reason="photos",
+                    verification_query="Citroën 1933",
                     api_url="https://www.facebook.com/archive",
                 )
             )
@@ -2009,6 +2052,7 @@ def test_request_source_refuses_terminal_same_id_even_with_specialisation(config
             source_id="source_done",
             source_name="Source done",
             reason="first request",
+            verification_query="Citroën 1933",
             api_url="https://example.invalid/api",
         )
         first = asyncio.run(tools["request_source"].executor(params))
@@ -2030,37 +2074,230 @@ def test_request_source_refuses_terminal_same_id_even_with_specialisation(config
         db.close()
 
 
-def test_request_source_refuses_same_family_without_specialisation(config):
+def test_request_source_params_require_verification_query():
+    with pytest.raises(ValidationError):
+        RequestSourceParams(
+            source_id="kbr_be",
+            source_name="KBR Belgium",
+            reason="1914 Belgium photos",
+            api_url="https://api.kbr.be/",
+        )
+    with pytest.raises(ValidationError):
+        RequestSourceParams(
+            source_id="kbr_be",
+            source_name="KBR Belgium",
+            reason="1914 Belgium photos",
+            verification_query="ab",
+            api_url="https://api.kbr.be/",
+        )
+
+
+def test_request_source_requires_profile_of_for_existing_profile_prefix(
+    config, sources_dir
+):
+    _write_source(
+        sources_dir,
+        "gallica_presse",
+        enabled=True,
+        notes="Presse Gallica.",
+        profile_of="gallica",
+    )
     db = _db(config)
     try:
         task_id = _seed_task(db, config)
         provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
         tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
-        first = asyncio.run(
+        result = asyncio.run(
             tools["request_source"].executor(
                 RequestSourceParams(
-                    source_id="test_family_articles",
-                    source_name="Test family articles",
-                    reason="press articles",
-                    api_url="https://example.invalid/SRU",
+                    source_id="gallica_presse_contenu",
+                    source_name="Gallica presse contenu",
+                    reason="contenu éditorial",
+                    verification_query="Citroën 1933 contenu",
+                    api_url="https://gallica.bnf.fr/SRU",
                 )
             )
         )
-        assert first.success is True
-        second = asyncio.run(
-            tools["request_source"].executor(
-                RequestSourceParams(
-                    source_id="test_family_fascicules",
-                    source_name="Test family fascicules",
-                    reason="another press profile",
-                    api_url="https://example.invalid/SRU",
-                )
-            )
-        )
-        assert second.success is False
-        assert "même famille" in second.content
-        assert len(db.resolver_requests(task_id)) == 1
+        assert result.success is False
+        assert "gallica_presse" in result.content
+        assert "profile_of" in result.content
+        assert db.resolver_requests(task_id) == []
         asyncio.run(provider.__aexit__(None, None, None))
+    finally:
+        db.close()
+
+
+def test_request_source_accepts_declared_profile_and_persists_contract(
+    config, sources_dir
+):
+    _write_source(
+        sources_dir,
+        "gallica_presse",
+        enabled=True,
+        notes="Presse Gallica.",
+        profile_of="gallica",
+    )
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        result = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="gallica_presse_contenu",
+                    source_name="Gallica presse contenu",
+                    reason="contenu éditorial distinct de la presse générique",
+                    verification_query='"Citroën" 1933 contenu',
+                    api_url="https://gallica.bnf.fr/SRU",
+                    specialisation=True,
+                    profile_of="gallica_presse",
+                )
+            )
+        )
+        assert result.success is True
+        requests = db.resolver_requests(task_id)
+        assert len(requests) == 1
+        request = requests[0]
+        assert request["source_id"] == "gallica_presse_contenu"
+        assert request["profile_of"] == "gallica_presse"
+        assert request["verification_query"] == '"Citroën" 1933 contenu'
+        mission = db.get_task(request["agent_task_id"])
+        assert mission is not None
+        payload = json.loads(mission["payload"])
+        assert payload["source_id"] == "gallica_presse_contenu"
+        assert payload["profile_of"] == "gallica_presse"
+        assert payload["verification_query"] == '"Citroën" 1933 contenu'
+        assert '"Citroën" 1933 contenu' in mission["objective"]
+        assert "gallica_presse" in mission["objective"]
+        asyncio.run(provider.__aexit__(None, None, None))
+    finally:
+        db.close()
+
+
+def test_catalog_inventory_exposes_identity_health_flags_and_request_status(
+    config, sources_dir, monkeypatch, tmp_path
+):
+    _write_source(
+        sources_dir,
+        "gallica",
+        enabled=True,
+        notes="Bibliothèque nationale de France.",
+        aliases=["gallica_bnf"],
+    )
+    _write_source(
+        sources_dir,
+        "gallica_presse",
+        enabled=True,
+        notes="Presse Gallica.",
+        profile_of="gallica",
+    )
+    flags = tmp_path / "flags.json"
+    flags.write_text(
+        json.dumps({"gallica": {"reason": "maintenance", "temporary": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MNEMOSYNE_SOURCE_FLAGS", str(flags))
+    db = _db(config)
+    try:
+        Catalog(config.sources_path, db).sync()
+        db.record_source_failure("gallica_presse", "HTTP 503 upstream", threshold=1)
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        created = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="gallica_presse_contenu",
+                    source_name="Gallica presse contenu",
+                    reason="contenu éditorial",
+                    verification_query="Citroën 1933 contenu",
+                    api_url="https://gallica.bnf.fr/SRU",
+                    specialisation=True,
+                    profile_of="gallica_presse",
+                )
+            )
+        )
+        assert created.success is True
+        request = db.resolver_requests(task_id)[0]
+        record_mission_outcome(
+            db,
+            int(request["agent_task_id"]),
+            outcome="added",
+            summary="source ajoutée",
+            evidence="1 asset vérifié",
+            pr_url="https://github.com/o/r/pull/9",
+            verification={"query": "Citroën 1933 contenu", "assets": 1},
+        )
+        inventory = asyncio.run(tools["catalog_inventory"].executor(EmptyParams()))
+        content = inventory.content
+        assert "canonical_id=gallica" in content
+        assert "aliases=gallica_bnf" in content
+        assert "profile_of=gallica" in content
+        assert "root_id=gallica" in content
+        assert "state=degraded" in content
+        assert "failure_count=1" in content
+        assert "last_error=HTTP 503 upstream" in content
+        assert "temporary_flag=maintenance" in content
+        presse_line = next(
+            line
+            for line in content.splitlines()
+            if line.startswith("- gallica_presse —")
+        )
+        assert "global=activée" in presse_line
+        assert "profile_of=gallica" in presse_line
+        assert "temporary_flag" not in presse_line
+        assert "status=pr_open" in content
+        assert "evidence=" in content
+        assert "1 asset vérifié" in content
+        assert "pr_url=https://github.com/o/r/pull/9" in content
+        assert "pr_state=open" in content
+        asyncio.run(provider.__aexit__(None, None, None))
+    finally:
+        db.close()
+
+
+def test_wait_for_sources_reads_only_open_and_pr_open(config):
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        mission_id, request_id = create_source_mission(
+            db,
+            resolver_task_id=task_id,
+            sentence_id="yt_demo_1",
+            source_id="wait_source",
+            source_name="Wait source",
+            verification_query="Citroën 1933",
+            objective="Intégrer Wait source",
+        )
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        open_result = asyncio.run(
+            provider.wait_for_sources_tool().executor(WaitForSourcesParams())
+        )
+        assert open_result.success is True
+        assert "1 source" in open_result.content
+        assert "open" in open_result.content
+
+        record_mission_outcome(
+            db,
+            mission_id,
+            outcome="added",
+            summary="PR ouverte",
+            evidence="1 asset",
+            pr_url="https://github.com/o/r/pull/1",
+        )
+        pr_result = asyncio.run(
+            provider.wait_for_sources_tool().executor(WaitForSourcesParams())
+        )
+        assert pr_result.success is True
+        assert "pr_open" in pr_result.content
+
+        cancel_request(db, request_id, actor="operator", reason="abandon")
+        terminal_result = asyncio.run(
+            provider.wait_for_sources_tool().executor(WaitForSourcesParams())
+        )
+        assert terminal_result.success is False
+        assert "aucune source" in terminal_result.content
     finally:
         db.close()
 
@@ -2077,6 +2314,7 @@ def test_inventory_lists_atelier_source_requests(config):
                     source_id="inventory_source",
                     source_name="Inventory source",
                     reason="inventory test",
+                    verification_query="Citroën 1933",
                     api_url="https://example.invalid/api",
                 )
             )
@@ -2085,43 +2323,45 @@ def test_inventory_lists_atelier_source_requests(config):
         inventory = asyncio.run(tools["catalog_inventory"].executor(EmptyParams()))
         assert "Demandes de source (Atelier)" in inventory.content
         assert "inventory_source" in inventory.content
+        assert "status=open" in inventory.content
         assert "une source = une mission" in inventory.content
         asyncio.run(provider.__aexit__(None, None, None))
     finally:
         db.close()
 
 
-def test_request_source_refuses_alias_same_source_even_with_specialisation(config):
+def test_request_source_refuses_alias_same_source_even_with_specialisation(
+    config, sources_dir
+):
+    _write_source(
+        sources_dir,
+        "terre_blanche",
+        enabled=True,
+        notes="Collection Citroën.",
+        aliases=["citroen_heritage"],
+    )
     db = _db(config)
     try:
         task_id = _seed_task(db, config)
         provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
         tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
-        first = asyncio.run(
+        result = asyncio.run(
             tools["request_source"].executor(
                 RequestSourceParams(
                     source_id="citroen_heritage",
                     source_name="Citroën heritage",
-                    reason="first alias",
-                    api_url="https://example.invalid/api",
-                )
-            )
-        )
-        assert first.success is True
-        second = asyncio.run(
-            tools["request_source"].executor(
-                RequestSourceParams(
-                    source_id="conservatoire_citroen",
-                    source_name="Conservatoire Citroën",
                     reason="same institution, new name",
+                    verification_query="Citroën 1933",
                     api_url="https://example.invalid/api",
                     specialisation=True,
                 )
             )
         )
-        assert second.success is False
-        assert "déjà" in second.content
-        assert len(db.resolver_requests(task_id)) == 1
+        assert result.success is False
+        assert "déjà" in result.content
+        assert "terre_blanche" in result.content
+        assert "catalog_toggle" in result.content
+        assert db.resolver_requests(task_id) == []
         asyncio.run(provider.__aexit__(None, None, None))
     finally:
         db.close()

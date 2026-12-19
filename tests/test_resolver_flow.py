@@ -25,6 +25,7 @@ from mnemosyne.resolver.agent import (
     build_system_prompt,
 )
 from mnemosyne.resolver.decision import DecisionResult
+from mnemosyne.resolver.source_requests import create_source_mission
 
 
 def _db(config) -> Database:
@@ -174,16 +175,18 @@ def test_request_source_links_to_an_open_mission(config):
         first_id = _seed_task(db, config)
         second_id = db.enqueue_task("resolver", "second sentence")
         db.set_task_status(second_id, "running", agent="resolver")
-        mission_id = db.enqueue_task(
-            "browser", "add the source", payload={"kind": "resolver_source"}
-        )
-        db.create_resolver_request(
-            first_id,
+        mission_id, first_request = create_source_mission(
+            db,
+            resolver_task_id=first_id,
             sentence_id="yt_demo_1",
             source_id="kbr_be",
             source_name="KBR Belgium",
-            agent_task_id=mission_id,
+            api_url="https://api.kbr.be/",
+            verification_query='"Belgique" 1914',
+            reason="1914 Belgium photos",
+            objective="Intégrer KBR Belgium",
         )
+        assert first_request
         provider = ResolverToolProvider(config, Mailbox(db), task_id=second_id)
         tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
         before = len(db.list_tasks())
@@ -193,6 +196,7 @@ def test_request_source_links_to_an_open_mission(config):
                     source_id="kbr_be",
                     source_name="KBR Belgium",
                     reason="1914 Belgium photos",
+                    verification_query="Citroën 1933",
                     api_url="https://api.kbr.be/",
                 )
             )
@@ -203,6 +207,8 @@ def test_request_source_links_to_an_open_mission(config):
         linked = db.resolver_requests(second_id)
         assert len(linked) == 1
         assert linked[0]["agent_task_id"] == mission_id
+        assert linked[0]["status"] == "open"
+        assert linked[0]["verification_query"] == '"Belgique" 1914'
     finally:
         db.close()
 

@@ -7,6 +7,7 @@ import json
 
 import pytest
 import yaml
+from stirrup.core.models import EmptyParams
 
 from mnemosyne.agents.mailbox import Mailbox
 from mnemosyne.connectors.base import Connector
@@ -305,6 +306,59 @@ def test_sanitize_search_error_redacts_known_env_secret_values(monkeypatch):
     assert "TOPSECRET" not in error
     assert "upstream said" in error
     assert "<redacted>" in error
+
+
+@pytest.mark.asyncio
+async def test_degraded_source_last_error_is_sanitized_at_storage(config, monkeypatch):
+    leaked = (
+        "Client error '403 Forbidden' for url "
+        "'https://api.europeana.eu/record/v2/search.json?wskey=SUPERSECRET&query=usine'"
+    )
+
+    class Leaky(Connector):
+        async def search(self, query, limit=20, **filters):
+            raise RuntimeError(leaked)
+
+    monkeypatch.setattr("mnemosyne.engine.build_connector", lambda d, http: Leaky(d, http))
+    engine = _engine(config)
+    try:
+        await engine.search_report("usine", source_ids=["gallica"])
+        record = engine.db.get_source("gallica")
+    finally:
+        await engine.aclose()
+        engine.db.close()
+
+    assert record is not None
+    assert record["failure_count"] == 1
+    last_error = record["last_error"] or ""
+    assert "SUPERSECRET" not in last_error
+    assert "wskey=" not in last_error
+    assert "403 Forbidden" in last_error
+    assert "api.europeana.eu/record/v2/search.json" in last_error
+
+
+def test_catalog_inventory_sanitizes_stored_last_error(config):
+    leaked = (
+        "Client error '403 Forbidden' for url "
+        "'https://api.europeana.eu/search.json?wskey=RAWSECRET&query=usine'"
+    )
+    engine = _engine(config)
+    engine.db.record_source_failure("gallica", leaked, threshold=1)
+    engine.db.close()
+    db = _db(config)
+    try:
+        task_id = _seed_task(db)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        inventory = asyncio.run(tools["catalog_inventory"].executor(EmptyParams()))
+        content = inventory.content
+        assert "RAWSECRET" not in content
+        assert "wskey=" not in content
+        assert "last_error=" in content
+        assert "api.europeana.eu/search.json" in content
+        asyncio.run(provider.__aexit__(None, None, None))
+    finally:
+        db.close()
 
 
 @pytest.mark.asyncio

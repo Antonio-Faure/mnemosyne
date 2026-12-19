@@ -33,7 +33,7 @@ from mnemosyne.agents.session_cache import cache_base_dir, persist_session
 from mnemosyne.browser.stirrup_client import build_agent_client
 from mnemosyne.config import Config
 from mnemosyne.db import Database
-from mnemosyne.engine import Engine, SourceSearchStatus
+from mnemosyne.engine import Engine, SourceSearchStatus, sanitize_search_error
 from mnemosyne.http import HttpClient, domain_of
 from mnemosyne.journal import Journal
 from mnemosyne.logger import get_logger
@@ -53,8 +53,18 @@ from mnemosyne.resolver.hashing import dhash, hamming
 from mnemosyne.resolver.imagecheck import inspect_image, normalise_image_url
 from mnemosyne.resolver.judge import JudgeConfig, judge_candidates
 from mnemosyne.resolver.ranking import rank as rank_assets
+from mnemosyne.resolver.source_requests import (
+    ACTIVE_STATES,
+    create_source_mission,
+    link_existing_mission,
+)
 from mnemosyne.resolver.triage import TriageConfig, TriageKind, triage_leads
-from mnemosyne.source_family import source_alias, source_family
+from mnemosyne.source_identity import (
+    SourceIdentityError,
+    is_workaround_source_id,
+    resolve_source_identity,
+    validate_source_request,
+)
 from mnemosyne.util import ensure_dir, finish_text, load_prompt
 from mnemosyne.websearch import (
     resolve_tinyfish_key,
@@ -132,32 +142,6 @@ def _format_search_sources(sources: list[SourceSearchStatus]) -> str:
             "vérifie leur état (catalog_inventory) ou réessaie."
         )
     return "\n".join(lines)
-
-
-#: Connector words only: "Library of Congress" and "Library of Congress — Prints"
-#: stay different sources, while "Gallica (BnF)" and "gallica_bnf" are the same.
-_GLUE = frozenset(
-    {
-        "the", "of", "de", "la", "le", "les", "des", "du", "and", "et", "a", "à",
-        "en", "for", "pour", "sur", "collections", "collection", "fonds",
-    }
-)
-
-
-def _name_tokens(*values: str | None) -> set[str]:
-    words: set[str] = set()
-    for value in values:
-        for raw in str(value or "").replace("_", " ").replace("-", " ").split():
-            word = raw.strip("()[].,;:!?/\\'\"").lower()
-            if len(word) >= 3 and word not in _GLUE:
-                words.add(word)
-    return words
-
-
-def _same_source(a: set[str], b: set[str], threshold: float = 0.6) -> bool:
-    if not a or not b:
-        return False
-    return len(a & b) / len(a | b) >= threshold
 
 
 def _parse_bing_rss(xml_text: str, limit: int = 6) -> list[dict[str, str]]:
@@ -480,6 +464,20 @@ class RequestSourceParams(BaseModel):
     source_id: str = Field(description="Stable proposed source id, e.g. 'kbr_be'")
     source_name: str = Field(description="Human-readable source name")
     reason: str = Field(description="Why this source is needed for the sentence")
+    verification_query: str = Field(
+        min_length=3,
+        description=(
+            "Obligatory concrete verification query that must return at least "
+            "one valid asset for the sentence/subject once the source is added."
+        ),
+    )
+    profile_of: str | None = Field(
+        default=None,
+        description=(
+            "Existing source id whose family this source specialises (required "
+            "for a profile such as gallica_presse_contenu under gallica_presse)."
+        ),
+    )
     agent: Literal["coder", "browser"] = Field(
         default="coder", description="Agent to use (browser if auth/API research is needed)"
     )
@@ -815,27 +813,46 @@ class ResolverToolProvider(ToolProvider):
         """Finish-tool executor: end the activation only while sources wait.
 
         As a Stirrup *finish tool*, a successful result terminates the session
-        cleanly instead of trusting the model to stop after a text result. A
-        failure (no pending source) keeps the session alive.
+        cleanly instead of trusting the model to stop after a text result. Only
+        requests in ``open`` or ``pr_open`` are active; a failure (no active
+        source) keeps the session alive.
         """
         if self.task_id is None:
             return _fail("aucune session resolver ouverte")
-        pending = self.db.pending_resolver_requests(self.task_id)
+        requests = self.db.resolver_requests(self.task_id)
+        pending = [
+            row
+            for row in requests
+            if str(row.get("status") or "") in ACTIVE_STATES
+        ]
         if not pending:
+            terminal = [
+                f"{row.get('source_name') or row.get('source_id') or '?'} "
+                f"({row.get('status') or '?'})"
+                for row in requests
+            ]
+            detail = (
+                " — demande(s) terminale(s) : " + ", ".join(terminal)
+                if terminal
+                else ""
+            )
             return _fail(
-                "aucune source en attente : continue ton travail, ne termine pas "
-                "la session avec wait_for_sources."
+                "aucune source en attente (open/pr_open)"
+                + detail
+                + " : continue ton travail, ne termine pas la session avec "
+                "wait_for_sources."
             )
         names = ", ".join(
-            str(row.get("source_name") or row.get("source_id") or "?")
+            f"{row.get('source_name') or row.get('source_id') or '?'} "
+            f"[{row.get('status') or '?'}]"
             for row in pending
         )
         count = len(pending)
         reason = " ".join(str(p.reason or "").split()) or "Sources en attente"
         return _ok(
             f"{reason} — {count} source{'s' if count > 1 else ''} en attente "
-            f"({names}). Session mise en pause ; le superviseur te réveillera "
-            "quand toutes les sources liées seront terminales."
+            f"(open/pr_open) : {names}. Session mise en pause ; le superviseur "
+            "te réveillera quand aucune demande liée ne restera open ou pr_open."
         )
 
     def wait_for_sources_tool(self) -> Tool:
@@ -843,16 +860,16 @@ class ResolverToolProvider(ToolProvider):
 
         Both are finish tools, so calling `wait_for_sources` actually ends the
         activation; the supervisor keeps the task running because its source
-        requests are still pending.
+        requests are still active.
         """
         return Tool(
             name="wait_for_sources",
             description=(
-                "End this resolver turn while the sources you requested are "
-                "still being built. Call it only after request_source and when "
-                "you cannot progress without the source. The supervisor wakes "
-                "you when all linked sources are terminal. If no source is "
-                "pending, this tool fails and you must continue."
+                "End this resolver turn while source requests in `open` or "
+                "`pr_open` are still pending. Call it only after request_source "
+                "and when you cannot progress without the source. The supervisor "
+                "wakes you when no linked request remains open or pr_open. If no "
+                "request is open/pr_open, this tool fails and you must continue."
             ),
             parameters=WaitForSourcesParams,
             executor=self.wait_for_sources,
@@ -1632,41 +1649,58 @@ class ResolverToolProvider(ToolProvider):
             )
             if not descriptors:
                 return _ok("aucune source déclarée")
-            flags = active_flags()
+            descriptor_list = list(descriptors)
+            known_ids = {descriptor.id for descriptor in descriptors}
+            active_flags_map = active_flags()
             enabled = {
                 descriptor.id
                 for descriptor in descriptors
-                if descriptor.enabled and descriptor.id not in flags
+                if descriptor.enabled and descriptor.id not in active_flags_map
             }
             scope = self._source_scope
-            active_scope = {source_id for source_id in scope if source_id not in flags}
+            active_scope = {
+                source_id for source_id in scope if source_id not in active_flags_map
+            }
             health = {row["id"]: row for row in self.db.list_sources()}
             lines: list[str] = []
             for descriptor in descriptors:
+                identity = resolve_source_identity(descriptor_list, descriptor.id)
+                canonical_id = identity.canonical_id or descriptor.id
+                root_id = identity.root_id or descriptor.id
                 in_scope = descriptor.id in active_scope
                 state = health.get(descriptor.id) or {}
+                state_value = str(state.get("state") or "?")
+                aliases = ", ".join(descriptor.aliases) if descriptor.aliases else "—"
                 bits = [
                     f"{descriptor.id} — {descriptor.name}",
+                    f"canonical_id={canonical_id}",
+                    f"aliases={aliases}",
+                    f"profile_of={descriptor.profile_of or '—'}",
+                    f"root_id={root_id}",
                     f"global={'activée' if descriptor.enabled else 'désactivée'}",
                     f"recherche={'oui' if in_scope else 'non'}",
-                    f"état={state.get('state') or '?'}",
+                    f"state={state_value}",
+                    f"failure_count={int(state.get('failure_count') or 0)}",
                 ]
                 if state.get("updated_at"):
                     bits.append(f"maj={state['updated_at']}")
-                if state.get("failure_count"):
-                    bits.append(f"échecs consécutifs={state['failure_count']}")
                 if state.get("last_ok_at"):
                     bits.append(f"dernier OK={str(state['last_ok_at'])[:16]}")
-                last_error = " ".join(str(state.get("last_error") or "").split())
-                if last_error:
+                raw_error = state.get("last_error")
+                if raw_error:
+                    last_error = " ".join(
+                        sanitize_search_error(str(raw_error)).split()
+                    )
                     if len(last_error) > 140:
                         last_error = last_error[:137].rstrip() + "…"
-                    bits.append("dernière erreur=" + last_error)
-                if descriptor.id in flags:
-                    summary = flag_summary(descriptor.id, flags[descriptor.id])
+                    bits.append("last_error=" + last_error)
+                if descriptor.id in active_flags_map:
+                    summary = flag_summary(
+                        descriptor.id, active_flags_map[descriptor.id]
+                    )
                     until = summary.get("until")
                     bits.append(
-                        "temporaire: "
+                        "temporary_flag="
                         + str(summary.get("reason"))
                         + (f" (jusqu'au {until})" if until else "")
                     )
@@ -1749,54 +1783,69 @@ class ResolverToolProvider(ToolProvider):
             request_groups: dict[str, list[dict]] = {}
             for request in self.db.all_resolver_requests():
                 source_id = str(request.get("source_id") or "").strip().lower()
-                if not source_id:
+                if not source_id or is_workaround_source_id(source_id):
                     continue
-                if source_id.endswith(("_browser", "_fetch", "_proxy", "_mirror")):
-                    continue
-                family = source_family(source_id)
-                if family:
-                    request_groups.setdefault(family, []).append(request)
+                identity = resolve_source_identity(descriptor_list, source_id)
+                key = identity.canonical_id or source_id
+                request_groups.setdefault(key, []).append(request)
             request_lines: list[str] = []
             if request_groups:
                 request_lines.append(
                     "Demandes de source (Atelier) — une source = une mission, "
-                    "les variantes sont regroupées par famille :"
+                    "regroupées par identité canonique :"
                 )
                 ordered_groups = sorted(
                     request_groups.items(),
                     key=lambda item: int(item[1][-1]["id"]),
                     reverse=True,
                 )
-                for family, requests in ordered_groups[:8]:
+                for canonical_key, requests in ordered_groups[:8]:
                     latest = requests[-1]
                     mission_id = int(latest.get("agent_task_id") or 0)
                     mission = self.db.get_task(mission_id) if mission_id else None
                     mission_status = str((mission or {}).get("status") or "introuvable")
                     request_status = str(latest.get("status") or "?")
-                    catalog = (
+                    catalog_state = (
                         "au catalogue"
-                        if family in self._known_sources()
+                        if canonical_key in known_ids
                         else "hors catalogue"
                     )
-                    flags = [f"{len(requests)} demande(s)"]
-                    flags.append(f"demande={request_status}")
-                    flags.append(f"mission={mission_status}")
-                    if request_status == "covered":
-                        flags.append("déjà couverte — utilise la source canonique")
-                    request_lines.append(
-                        f"- {family} — mission #{mission_id or '?'} "
-                        f"· {catalog} · " + " · ".join(flags)
+                    request_bits = [
+                        f"{len(requests)} demande(s)",
+                        f"canonical_id={canonical_key}",
+                    ]
+                    requested = str(latest.get("requested_source_id") or "").strip()
+                    if requested and requested.lower() != canonical_key:
+                        request_bits.append(f"requested_source_id={requested}")
+                    if latest.get("profile_of"):
+                        request_bits.append(f"profile_of={latest.get('profile_of')}")
+                    request_bits.append(f"status={request_status}")
+                    request_bits.append(f"mission={mission_status}")
+                    evidence_text = " ".join(
+                        str(latest.get("evidence") or "").split()
                     )
-                if len(request_groups) > 8:
+                    if len(evidence_text) > 180:
+                        evidence_text = evidence_text[:177].rstrip() + "…"
+                    request_bits.append(f"evidence={evidence_text or '—'}")
+                    request_bits.append(f"pr_url={latest.get('pr_url') or '—'}")
+                    request_bits.append(f"pr_state={latest.get('pr_state') or '—'}")
+                    if request_status == "covered":
+                        request_bits.append(
+                            "déjà couverte — utilise la source canonique"
+                        )
                     request_lines.append(
-                        f"- … {len(request_groups) - 8} autre(s) source(s) demandée(s)"
+                        f"- {canonical_key} — mission #{mission_id or '?'} "
+                        f"· {catalog_state} · " + " · ".join(request_bits)
+                    )
+                if len(ordered_groups) > 8:
+                    request_lines.append(
+                        f"- … {len(ordered_groups) - 8} autre(s) source(s) demandée(s)"
                     )
                 request_lines.append(
-                    "Règle : une source = une mission ; une mission ouverte se lie, "
-                    "une mission terminale ne se recrée pas. Si une famille est au "
-                    "catalogue, utilise la source canonique (ex. `gallica_presse`) "
-                    "et ne demande pas de variante `_articles`, `_fascicules`, "
-                    "`_images_items`."
+                    "Règle : une source = une mission ; une mission active "
+                    "(open/pr_open) se lie, une mission terminale ne se recrée pas. "
+                    "Vérifie l'identité canonique (alias/profile_of) et utilise "
+                    "catalog_toggle avant toute demande."
                 )
             return _ok(
                 header
@@ -1915,295 +1964,180 @@ class ResolverToolProvider(ToolProvider):
                     "l'URL fournie pointe vers un réseau social ou une "
                     "encyclopédie, pas vers une source archivistique."
                 )
-            lowered_id = p.source_id.strip().lower()
-            if not lowered_id:
-                return _fail(
-                    "source_id manquant : donne un identifiant stable en snake_case."
-                )
-            if lowered_id.endswith(("_browser", "_fetch", "_proxy", "_mirror")):
-                return _fail(
-                    "identifiant de source refusé : une source n'est pas un "
-                    "navigateur, un proxy ou un miroir de récupération d'images. "
-                    "Demande une vraie archive/API, ou abstiens-toi."
-                )
-            if p.specialisation:
-                lowered = f"{p.source_id} {p.source_name} {p.reason}".lower()
-                bypass_words = (
-                    "contourn",
-                    "bypass",
-                    "proxy",
-                    "miroir",
-                    "cloudflare",
-                    "waf",
-                    "récupération d'images",
-                    "recuperation d'images",
-                    "fix resolver 403",
-                )
-                if any(word in lowered for word in bypass_words):
-                    return _fail(
-                        "spécialisation refusée : une source n'est pas un "
-                        "contournement de 403/Cloudflare ni un proxy d'images. "
-                        "Corrige le fetcher, utilise une variante officielle, "
-                        "change d'image ou abstiens-toi."
-                    )
+
             known = self._known_sources()
-            wanted = _name_tokens(p.source_id, p.source_name)
-            if p.source_id in known:
-                descriptor = known[p.source_id]
+            descriptors = list(known.values())
+            try:
+                identity = validate_source_request(
+                    descriptors,
+                    p.source_id,
+                    profile_of=p.profile_of,
+                    specialisation=p.specialisation,
+                    reason=p.reason,
+                )
+            except SourceIdentityError as exc:
+                return _fail(f"demande de source refusée : {exc}")
+
+            if identity.descriptor is not None:
+                canonical = identity.canonical_id
+                descriptor = identity.descriptor
                 if not descriptor.enabled:
                     return _fail(
-                        f"la source {p.source_id} est déjà au catalogue mais "
-                        "désactivée globalement : seul l'opérateur peut l'activer "
-                        "(licence ou qualité). Ne la redemande pas."
+                        f"la source {p.source_id!r} est déjà au catalogue sous la "
+                        f"source canonique `{canonical}` mais désactivée globalement : "
+                        "seul l'opérateur peut l'activer (licence ou qualité). "
+                        "Ne la redemande pas."
                     )
                 return _fail(
-                    f"la source {p.source_id} est déjà au catalogue (activée). "
-                    f"Bascule-la dans ton périmètre avec "
-                    f"catalog_toggle(source_ids=['{p.source_id}']) si elle n'y est "
-                    "pas, puis interroge-la avec catalog_search ; "
+                    f"la source {p.source_id!r} est déjà couverte par la source "
+                    f"canonique `{canonical}` (déjà au catalogue). Bascule-la dans "
+                    f"ton périmètre avec catalog_toggle(source_ids=['{canonical}']) "
+                    "si elle n'y est pas, puis interroge-la avec catalog_search ; "
                     "si elle ne renvoie rien, c'est un trou de couverture interne, "
                     "pas une source manquante."
                 )
-            requested_id = p.source_id.strip().lower()
-            for descriptor in known.values():
-                existing_id = descriptor.id.lower()
-                # `gallica_bnf` is `gallica` + a qualifier: same provider, new name.
-                same_family = requested_id.startswith(f"{existing_id}_") or existing_id.startswith(
-                    f"{requested_id}_"
+
+            verification_query = p.verification_query.strip()
+            if len(verification_query) < 3:
+                return _fail(
+                    "verification_query manquante : donne une requête concrète qui "
+                    "doit ramener au moins un asset valide pour la phrase (une "
+                    "source sans requête-témoin n'est pas une demande vérifiable)."
                 )
-                same_alias = (
-                    source_alias(requested_id) == existing_id
-                    or requested_id == source_alias(existing_id)
-                )
-                if ((same_family or same_alias) and not p.specialisation) or (
-                    not p.specialisation
-                    and _same_source(
-                        wanted, _name_tokens(descriptor.id, descriptor.name)
-                    )
-                ):
-                    if not descriptor.enabled:
-                        return _fail(
-                            f"la source demandée ({p.source_name}) est déjà couverte "
-                            f"par `{descriptor.id}`, désactivée globalement : seul "
-                            "l'opérateur peut l'activer. Ne la redemande pas."
-                        )
-                    return _fail(
-                        f"la source demandée ({p.source_name}) est déjà couverte par "
-                        f"`{descriptor.id}` (activée). Bascule-la dans ton périmètre "
-                        f"avec catalog_toggle(source_ids=['{descriptor.id}']) si elle "
-                        "n'y est pas, puis interroge-la avec catalog_search ; un "
-                        "résultat vide n'autorise pas à recréer la même source. Si "
-                        "c'est une vraie spécialisation (périmètre différent), "
-                        "rappelle request_source avec specialisation=true et explique "
-                        "la différence dans `reason`."
-                    )
+
+            profile_of: str | None = None
+            if p.profile_of is not None:
+                parent = resolve_source_identity(descriptors, p.profile_of)
+                profile_of = parent.canonical_id or p.profile_of.strip().lower()
+            canonical_source_id = identity.canonical_id
             segment_id = self._segment_id()
-            # A source id has exactly one mission. Any earlier request for the
-            # same id -- open, done, failed or in review -- is terminal history;
-            # `specialisation` may propose a sibling id, never replay this one.
-            requested_alias = source_alias(p.source_id)
-            exact_history = [
+
+            same_source_requests: list[dict] = []
+            for request in self.db.all_resolver_requests():
+                raw_id = str(request.get("source_id") or "").strip().lower()
+                if not raw_id:
+                    continue
+                request_identity = resolve_source_identity(descriptors, raw_id)
+                request_canonical = request_identity.canonical_id or raw_id
+                if request_canonical == canonical_source_id:
+                    same_source_requests.append(request)
+
+            active_requests = [
                 request
-                for request in self.db.all_resolver_requests()
-                if source_alias(request.get("source_id")) == requested_alias
+                for request in same_source_requests
+                if str(request.get("status") or "") in ACTIVE_STATES
             ]
-            if exact_history:
-                latest = exact_history[-1]
+            if active_requests:
+                latest = active_requests[-1]
                 mission_id = int(latest.get("agent_task_id") or 0)
                 mission = self.db.get_task(mission_id) if mission_id else None
-                status = str((mission or {}).get("status") or "")
-                if mission is not None and status in ("pending", "running"):
-                    if int(latest.get("resolver_task_id") or 0) == self.task_id:
-                        return _fail(
-                            f"cette source est déjà demandée par toi (request "
-                            f"#{latest['id']}) : appelle wait_for_sources et arrête "
-                            "ton tour."
-                        )
-                    try:
-                        request_id = self.db.create_resolver_request(
-                            self.task_id,
-                            sentence_id=segment_id,
-                            source_id=p.source_id,
-                            source_name=p.source_name,
-                            agent_task_id=mission_id,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        return _fail(
-                            f"lien vers la mission existante non enregistré : {exc}"
-                        )
-                    return _ok(
-                        f"source déjà demandée par une autre résolution : liée à la "
-                        f"mission #{mission_id} (request #{request_id}). Arrête ton "
-                        "tour ; tu seras réveillé quand toutes les missions liées "
-                        "seront terminales."
+                mission_status = str((mission or {}).get("status") or "")
+                if mission is None or mission_status not in ("pending", "running"):
+                    return _fail(
+                        f"la source `{p.source_id}` a déjà une mission "
+                        f"#{mission_id or '?'} terminée ou introuvable (statut "
+                        f"{mission_status or 'introuvable'}). Ne recrée pas de "
+                        "mission : cherche une autre source ou demande à l'opérateur."
+                    )
+                own_request = next(
+                    (
+                        request
+                        for request in active_requests
+                        if int(request.get("resolver_task_id") or 0) == self.task_id
+                    ),
+                    None,
+                )
+                if own_request is not None:
+                    return _fail(
+                        f"cette source est déjà demandée par toi (request "
+                        f"#{own_request['id']}) : appelle wait_for_sources et arrête "
+                        "ton tour."
+                    )
+                try:
+                    request_id = link_existing_mission(
+                        self.db,
+                        resolver_task_id=self.task_id,
+                        sentence_id=segment_id,
+                        source_id=canonical_source_id,
+                        source_name=p.source_name,
+                        agent_task_id=mission_id,
+                    )
+                except Exception as exc:  # noqa: BLE001 - never break the session
+                    return _fail(
+                        f"lien vers la mission existante non enregistré : {exc}"
+                    )
+                return _ok(
+                    f"source déjà demandée par une autre résolution : liée à la "
+                    f"mission #{mission_id} (request #{request_id}). Arrête ton "
+                    "tour ; tu seras réveillé quand la demande active sera terminée."
+                )
+
+            terminal_requests = [
+                request
+                for request in same_source_requests
+                if str(request.get("status") or "") not in ACTIVE_STATES
+            ]
+            if terminal_requests:
+                latest = terminal_requests[-1]
+                status = str(latest.get("status") or "?")
+                mission_id = int(latest.get("agent_task_id") or 0)
+                mission = self.db.get_task(mission_id) if mission_id else None
+                mission_status = str((mission or {}).get("status") or "introuvable")
+                if status == "covered":
+                    return _fail(
+                        "cette demande est déjà couverte par la source canonique "
+                        f"`{latest.get('source_id') or canonical_source_id}` : "
+                        "utilise-la avec catalog_toggle puis catalog_search, ne "
+                        "recrée pas de mission."
                     )
                 note = " ".join(str((mission or {}).get("note") or "").split())
                 if len(note) > 220:
                     note = note[:217].rstrip() + "…"
-                if str(latest.get("status") or "") == "covered":
-                    family = source_family(p.source_id)
-                    return _fail(
-                        f"cette demande est déjà couverte par la source canonique "
-                        f"`{family or source_alias(p.source_id)}` : utilise-la "
-                        "avec catalog_toggle puis catalog_search, ne recrée pas "
-                        "de mission."
-                    )
-                if source_alias(p.source_id) in known:
-                    return _fail(
-                        f"la source `{p.source_id}` est déjà au catalogue : bascule-la "
-                        "dans ton périmètre avec catalog_toggle et interroge-la avec "
-                        "catalog_search. Ne recrée pas de mission."
-                    )
-                if status == "done":
-                    return _fail(
-                        f"la source `{p.source_id}` a déjà une mission #{mission_id} "
-                        "terminée, mais elle n'est pas encore au catalogue (PR en "
-                        "revue/merge en attente). Ne recrée pas de mission : attends "
-                        "le merge ou demande à l'opérateur."
-                    )
-                if mission is None:
-                    return _fail(
-                        f"la source `{p.source_id}` a déjà une demande (request "
-                        f"#{latest['id']}) mais sa mission est introuvable. Ne recrée "
-                        "pas de mission : demande à l'opérateur."
-                    )
                 suffix = f" — {note}" if note else ""
                 return _fail(
-                    f"la source `{p.source_id}` a déjà été demandée (mission "
-                    f"#{mission_id}, statut {status}){suffix}. Ne recrée pas de "
-                    "mission : cherche une autre source ou demande à l'opérateur."
+                    f"la source `{p.source_id}` a déjà une mission "
+                    f"#{mission_id or '?'} terminale (statut {status}, mission "
+                    f"{mission_status}){suffix}. Ne recrée pas de mission : cherche "
+                    "une autre source ou demande à l'opérateur."
                 )
 
-            family = source_family(p.source_id)
-            family_history = [
-                request
-                for request in self.db.all_resolver_requests()
-                if request.get("source_id")
-                and source_family(request.get("source_id")) == family
-                and str(request.get("source_id") or "").strip().lower()
-                != requested_id
-            ]
-            if family_history and not p.specialisation:
-                latest_family = family_history[-1]
-                return _fail(
-                    f"une mission de la même famille (`{family}`) existe déjà "
-                    f"(mission #{latest_family.get('agent_task_id')}, source "
-                    f"`{latest_family.get('source_id')}`). Si c'est un profil "
-                    "différent, rappelle request_source avec specialisation=true "
-                    "et explique la différence ; sinon ne recrée pas."
-                )
-
-            # A failed/abandoned request is history: do not loop on a source the
-            # Atelier already refused or could not add. A deliberate
-            # specialisation (new profile) may still be proposed.
-            for request in self.db.all_resolver_requests():
-                same = request.get("source_id") == p.source_id or _same_source(
-                    wanted,
-                    _name_tokens(request.get("source_id"), request.get("source_name")),
-                )
-                if same and request.get("status") == "failed" and not p.specialisation:
-                    return _fail(
-                        f"cette source a déjà été demandée puis refusée/abandonnée "
-                        f"(request #{request['id']}, tâche #{request.get('agent_task_id')}). "
-                        "Ne la redemande pas : cherche une autre source ou abstiens-toi."
-                    )
-            for request in self.db.open_resolver_requests():
-                if p.specialisation and request.get("source_id") != p.source_id:
-                    # A deliberate sibling profile is not the same mission.
-                    continue
-                same = request.get("source_id") == p.source_id or _same_source(
-                    wanted,
-                    _name_tokens(request.get("source_id"), request.get("source_name")),
-                )
-                if not same:
-                    continue
-                if int(request.get("resolver_task_id") or 0) == self.task_id:
-                    return _fail(
-                        f"cette source est déjà demandée par toi (request "
-                        f"#{request['id']}) : appelle wait_for_sources et arrête "
-                        "ton tour."
-                    )
-                agent_task_id = int(request.get("agent_task_id") or 0)
-                mission = self.db.get_task(agent_task_id) if agent_task_id else None
-                if mission is None or mission.get("status") not in ("pending", "running"):
-                    return _fail(
-                        "cette source a déjà été demandée mais sa mission n'est plus "
-                        "ouverte : ne crée pas de doublon ; attends son réveil ou "
-                        "cherche une autre source."
-                    )
-                try:
-                    request_id = self.db.create_resolver_request(
-                        self.task_id,
-                        sentence_id=segment_id,
-                        source_id=p.source_id,
-                        source_name=p.source_name,
-                        agent_task_id=agent_task_id,
-                    )
-                except Exception as exc:  # noqa: BLE001 - never break the session
-                    return _fail(f"lien vers la mission existante non enregistré : {exc}")
-                return _ok(
-                    f"source déjà demandée par une autre résolution : liée à la "
-                    f"mission #{agent_task_id} (request #{request_id}). Arrête ton "
-                    "tour ; tu seras réveillé quand toutes les missions liées seront "
-                    "terminales."
-                )
-            # Same host is allowed: a photo-only sibling of a text connector is
-            # a legitimate specialisation (see wikimedia_commons_photos). The
-            # duplicate *id* is the only hard error.
-            host = domain_of(p.api_url) if p.api_url else ""
-            same_host = [
-                descriptor
-                for descriptor in known.values()
-                if host and domain_of(descriptor.base_url) == host
-            ]
             objective = (
-                f"Intégrer la source {p.source_name} ({p.source_id}) au catalogue.\n"
+                f"Intégrer la source {p.source_name} ({canonical_source_id}) au catalogue.\n"
                 f"Couverture attendue : {p.reason}\n"
-                + (f"API/docs : {p.api_url}\n" if p.api_url else "")
-                + "Ajoute le descripteur, le connecteur, les tests et la doc, puis "
-                "ouvre la PR. Une fois la source terminale, les résolutions liées "
-                "seront réveillées et retesteront avec la meta API à jour."
+                + (f"Profil déclaré : profile_of={profile_of}\n" if profile_of else "")
+                + (f"API/docs : {api_url}\n" if api_url else "")
+                + f"Requête de vérification obligatoire : {verification_query}\n"
+                + "La mission doit se terminer par finish_source avec une issue "
+                "structurée (added, covered, refused, no_access, abandoned) et sa "
+                "preuve ; une PR n'est ouverte que pour added, avec pr_url et "
+                "vérification. Une fois la mission terminale, les résolutions liées "
+                "seront réveillées.\n"
             )
             try:
-                agent_task_id = self.db.enqueue_task(
-                    p.agent,
-                    objective,
-                    payload={
-                        "kind": "resolver_source",
-                        "resolver_task_id": self.task_id,
-                        "segment_id": segment_id,
-                        "source_id": p.source_id,
-                        "source_name": p.source_name,
-                        "reason": p.reason,
-                        "api_url": p.api_url,
-                    },
-                )
-                request_id = self.db.create_resolver_request(
-                    self.task_id,
+                agent_task_id, request_id = create_source_mission(
+                    self.db,
+                    resolver_task_id=self.task_id,
                     sentence_id=segment_id,
-                    source_id=p.source_id,
+                    source_id=canonical_source_id,
                     source_name=p.source_name,
-                    agent_task_id=agent_task_id,
+                    requested_source_id=p.source_id.strip(),
+                    profile_of=profile_of,
+                    api_url=api_url,
+                    verification_query=verification_query,
+                    reason=p.reason,
+                    agent=p.agent,
+                    objective=objective,
                 )
             except Exception as exc:  # noqa: BLE001 - never break the session
                 return _fail(f"demande de source non enregistrée : {exc}")
-            note = ""
-            if same_host:
-                note = (
-                    f" Note : l'hôte {host} est déjà couvert par {same_host[0].id} — "
-                    "précise dans la raison en quoi ce profil de recherche diffère."
-                )
-            if family_history:
-                latest_family = family_history[-1]
-                note += (
-                    f" Famille `{family}` déjà demandée (mission "
-                    f"#{latest_family.get('agent_task_id')}, source "
-                    f"`{latest_family.get('source_id')}`) : spécialisation acceptée."
-                )
+            profile_note = (
+                f" Profil déclaré : profile_of={profile_of}." if profile_of else ""
+            )
             return _ok(
                 f"tâche agent #{agent_task_id} créée (request #{request_id}) pour "
-                f"{p.source_name} ; la session resolver sera parquée tant que la source "
-                f"n'est pas terminale.{note}"
+                f"{p.source_name} ({canonical_source_id}) ; requête-témoin : "
+                f"{verification_query}.{profile_note} La session resolver sera "
+                "parquée tant que la demande n'est pas terminale."
             )
 
         async def record_illustration_exec(p: RecordIllustrationParams):
@@ -2540,11 +2474,16 @@ class ResolverToolProvider(ToolProvider):
             Tool(
                 name="catalog_inventory",
                 description=(
-                    "List every source with its global state (enabled/disabled), "
-                    "whether it is in the current search perimeter, and a short "
-                    "context (institution, country, licence, tags, notes). Check "
-                    "it before requesting a source: an absent source can be "
-                    "requested, an existing one must not be requested again."
+                    "List every source with its canonical identity (canonical_id, "
+                    "aliases, profile_of, root_id), global state (enabled/disabled), "
+                    "temporary flag, whether it is in the current search perimeter, "
+                    "health (state, last_error, failure_count) and a short context "
+                    "(institution, country, licence, tags, notes), plus source "
+                    "requests with structured status/evidence/pr_url/pr_state. "
+                    "Check it before requesting a source: an absent source can be "
+                    "requested, an existing or alias source must not be requested "
+                    "again, and a declared profile is shown independently of its "
+                    "parent's flag or health."
                 ),
                 parameters=EmptyParams,
                 executor=catalog_inventory_exec,
@@ -2639,10 +2578,15 @@ class ResolverToolProvider(ToolProvider):
                 name="request_source",
                 description=(
                     "Ask the agents to add one missing source; creates one mission "
-                    "and one resolver dependency. One mission per source_id: check "
-                    "catalog_inventory for existing/terminal requests first. A "
-                    "terminal mission is not a retry, and specialisation is only "
-                    "for a genuinely different profile."
+                    "and one resolver request in one transaction, or links to an "
+                    "already active mission for the same canonical source. "
+                    "`verification_query` is mandatory: a concrete query that must "
+                    "return at least one valid asset for the sentence. Declare "
+                    "`profile_of` (with specialisation=true and a reason) for a "
+                    "deliberate child profile of an existing source. An existing "
+                    "source or declared alias is refused with its canonical id and "
+                    "catalog_toggle command. Check catalog_inventory first; a "
+                    "terminal mission is not a retry."
                 ),
                 parameters=RequestSourceParams,
                 executor=request_source_exec,

@@ -511,7 +511,7 @@ class Engine:
                     continue
                 threshold = 1 if _is_permanent_failure(exc) else 2
                 self.db.record_source_failure(
-                    source_id, str(exc), threshold=threshold
+                    source_id, sanitize_search_error(exc), threshold=threshold
                 )
                 return False
             if ok:
@@ -520,7 +520,10 @@ class Engine:
             last_error = "health check returned False"
             if attempt == 0:
                 await asyncio.sleep(1.5)
-        self.db.record_source_failure(source_id, str(last_error or "health check failed"))
+        self.db.record_source_failure(
+            source_id,
+            sanitize_search_error(str(last_error or "health check failed")),
+        )
         return False
 
     async def _degrade(
@@ -528,7 +531,9 @@ class Engine:
     ) -> None:
         try:
             self.db.record_source_failure(
-                source_id, error, threshold=1 if permanent else 2
+                source_id,
+                sanitize_search_error(error),
+                threshold=1 if permanent else 2,
             )
         except Exception:  # noqa: BLE001
             pass
