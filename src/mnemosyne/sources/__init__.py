@@ -30,6 +30,7 @@ from mnemosyne.sources.la_contemporaine_argonnaute import (
 from mnemosyne.sources.loc_wwi_photos import LocWwiPhotosConnector
 from mnemosyne.sources.mai_saint_etienne import MAISaintEtienneConnector
 from mnemosyne.sources.met import MetConnector
+from mnemosyne.sources.musee_arts_metiers import MuseeArtsMetiersConnector
 from mnemosyne.sources.musee_petrole_pechelbronn import MuseePetrolePechelbronnConnector
 from mnemosyne.sources.nasa import NasaConnector
 from mnemosyne.sources.nb_no import NbNoConnector
@@ -80,6 +81,7 @@ CONNECTORS: dict[str, type[Connector]] = {
     "teva": ContentDmConnector,
     "mai_saint_etienne": MAISaintEtienneConnector,
     "met": MetConnector,
+    "musee_arts_metiers": MuseeArtsMetiersConnector,
     "musee_petrole_pechelbronn": MuseePetrolePechelbronnConnector,
     "nasa": NasaConnector,
     "nb_no": NbNoConnector,
