@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from mnemosyne.models import Job, JobState, SourceState
+from mnemosyne.source_family import source_alias, source_family
 from mnemosyne.util import ensure_dir, utcnow_iso
 
 #: Identifies THIS process incarnation in leases and job claims. Docker gives
@@ -29,7 +30,7 @@ LEASE_TTL_S = 300.0
 NOTE_MAX_CHARS = 1000
 
 #: task statuses that close a session
-TASK_TERMINAL = ("done", "failed", "review", "cancelled")
+TASK_TERMINAL = ("done", "failed", "review", "cancelled", "archived")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -37,6 +38,9 @@ CREATE TABLE IF NOT EXISTS sources (
     descriptor    TEXT NOT NULL,
     state         TEXT NOT NULL,
     last_error    TEXT,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    last_ok_at    TEXT,
+    last_checked_at TEXT,
     updated_at    TEXT NOT NULL
 );
 
@@ -106,12 +110,16 @@ CREATE TABLE IF NOT EXISTS operator_asks (
     agent         TEXT NOT NULL,
     question      TEXT NOT NULL,
     options       TEXT NOT NULL,
+    image_url     TEXT,
     status        TEXT NOT NULL DEFAULT 'pending',
     answer        TEXT,
     message_id    INTEGER,
     tg_chat_id    TEXT,
     tg_message_id INTEGER,
     tg_prompt_id  INTEGER,
+    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+    delivery_error TEXT,
+    delivery_next_at TEXT,
     created_at    TEXT NOT NULL,
     answered_at   TEXT
 );
@@ -231,6 +239,38 @@ CREATE TABLE IF NOT EXISTS resolver_results (
     updated_at       TEXT NOT NULL
 );
 
+-- Human verdict on a provisional illustration, kept apart from the final
+-- result so a `match` cannot be mistaken for an operator-validated match.
+CREATE TABLE IF NOT EXISTS resolver_reviews (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    resolver_task_id INTEGER NOT NULL,
+    ask_id           TEXT,
+    decision         TEXT NOT NULL,
+    asset_id         TEXT,
+    image_url        TEXT,
+    notes            TEXT,
+    reviewed_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resolver_reviews_task
+    ON resolver_reviews(resolver_task_id);
+
+-- Keyword-presence judge results, kept for calibration and audit.
+CREATE TABLE IF NOT EXISTS resolver_judgements (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    resolver_task_id INTEGER NOT NULL,
+    asset_id         TEXT NOT NULL,
+    model            TEXT,
+    total            REAL NOT NULL,
+    max_total        REAL NOT NULL,
+    keywords         TEXT NOT NULL,
+    date_label       TEXT,
+    date_probability REAL,
+    uncertain        INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resolver_judgements_task
+    ON resolver_judgements(resolver_task_id, created_at);
+
 -- The chosen illustration of one resolution. One image per resolution, and
 -- one resolution per image: this is what prevents every sentence of a video
 -- from being illustrated by the same photograph.
@@ -252,6 +292,7 @@ CREATE TABLE IF NOT EXISTS resolver_illustrations (
     width            INTEGER,
     height           INTEGER,
     image_bytes      INTEGER,
+    image_hash       TEXT,
     quality          TEXT,
     evidence         TEXT,
     created_at       TEXT NOT NULL,
@@ -423,15 +464,32 @@ class Database:
 
     def _migrate(self) -> None:
         """Add columns introduced after the first schema version (idempotent)."""
-        for table, names in (
-            ("messages", ("task_id", "handled_at", "note")),
-            ("jobs", ("locked_by",)),
-            ("tasks", ("last_activation_at",)),
-        ):
+        migrations: dict[str, dict[str, str]] = {
+            "messages": {
+                "task_id": "INTEGER",
+                "handled_at": "TEXT",
+                "note": "TEXT",
+            },
+            "jobs": {"locked_by": "TEXT"},
+            "tasks": {"last_activation_at": "TEXT"},
+            "operator_asks": {
+                "image_url": "TEXT",
+                "delivery_attempts": "INTEGER NOT NULL DEFAULT 0",
+                "delivery_error": "TEXT",
+                "delivery_next_at": "TEXT",
+            },
+            "resolver_reviews": {"asset_id": "TEXT", "image_url": "TEXT"},
+            "resolver_illustrations": {"image_hash": "TEXT"},
+            "sources": {
+                "failure_count": "INTEGER NOT NULL DEFAULT 0",
+                "last_ok_at": "TEXT",
+                "last_checked_at": "TEXT",
+            },
+        }
+        for table, columns in migrations.items():
             cols = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
-            for name in names:
+            for name, kind in columns.items():
                 if name not in cols:
-                    kind = "INTEGER" if name == "task_id" else "TEXT"
                     try:
                         self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
                     except sqlite3.OperationalError as exc:
@@ -474,6 +532,54 @@ class Database:
             )
             self._conn.commit()
 
+    def record_source_success(self, source_id: str) -> None:
+        """A real successful call: clear the failure streak and recover the state."""
+        now = utcnow_iso()
+        with self._lock:
+            self._conn.execute(
+                """UPDATE sources
+                   SET state = 'connected', last_error = NULL,
+                       failure_count = 0, last_ok_at = ?,
+                       last_checked_at = ?, updated_at = ?
+                   WHERE id = ?""",
+                (now, now, now, source_id),
+            )
+            self._conn.commit()
+
+    def record_source_failure(
+        self,
+        source_id: str,
+        error: str,
+        *,
+        threshold: int = 2,
+    ) -> bool:
+        """Register one failure, returning True only once the source is degraded.
+
+        A single 403/429/timeout must not flip a healthy source to degraded: the
+        state changes only after `threshold` consecutive failures. A successful
+        call resets the streak via :meth:`record_source_success`.
+        """
+        now = utcnow_iso()
+        with self._lock:
+            self._conn.execute(
+                """UPDATE sources
+                   SET failure_count = COALESCE(failure_count, 0) + 1,
+                       last_error = ?,
+                       last_checked_at = ?,
+                       updated_at = ?,
+                       state = CASE
+                           WHEN COALESCE(failure_count, 0) + 1 >= ?
+                           THEN 'degraded' ELSE state END
+                   WHERE id = ?""",
+                (error[:2000], now, now, max(1, int(threshold)), source_id),
+            )
+            row = self._conn.execute(
+                "SELECT state, failure_count FROM sources WHERE id = ?",
+                (source_id,),
+            ).fetchone()
+            self._conn.commit()
+        return bool(row and row["state"] == SourceState.DEGRADED.value)
+
     def get_source(self, source_id: str) -> dict | None:
         with self._lock:
             row = self._conn.execute(
@@ -486,6 +592,9 @@ class Database:
             "descriptor": json.loads(row["descriptor"]),
             "state": row["state"],
             "last_error": row["last_error"],
+            "failure_count": int(row["failure_count"] or 0),
+            "last_ok_at": row["last_ok_at"],
+            "last_checked_at": row["last_checked_at"],
             "updated_at": row["updated_at"],
         }
 
@@ -592,7 +701,7 @@ class Database:
         """Every request still waiting on the agents, all sentences mixed."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM resolver_requests WHERE status IN ('pending', 'running') "
+                "SELECT * FROM resolver_requests WHERE status IN ('pending', 'running', 'review') "
                 "ORDER BY id ASC"
             ).fetchall()
         return [dict(row) for row in rows]
@@ -609,10 +718,111 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM resolver_requests WHERE resolver_task_id = ? "
-                "AND status IN ('pending', 'running') ORDER BY id ASC",
+                "AND status IN ('pending', 'running', 'review') ORDER BY id ASC",
                 (resolver_task_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def annotate_resolver_requests_for_agent_task(
+        self,
+        agent_task_id: int,
+        *,
+        note: str | None = None,
+        status: str | None = None,
+    ) -> list[int]:
+        """Annotate (and optionally re-status) open requests for one agent task.
+
+        Used when a source mission is still in review: the request must stay
+        parked, not be reported as failed just because the PR is not merged yet.
+        """
+        if status is not None and status not in ("pending", "running", "review", "failed"):
+            raise ValueError("resolver request status must be pending, running, review or failed")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT resolver_task_id FROM resolver_requests "
+                "WHERE agent_task_id = ? AND status IN ('pending', 'running', 'review')",
+                (agent_task_id,),
+            ).fetchall()
+            resolver_ids = [int(row["resolver_task_id"]) for row in rows]
+            sets: list[str] = []
+            params: list[Any] = []
+            if status is not None:
+                sets.append("status = ?")
+                params.append(status)
+            if note is not None:
+                sets.append("note = ?")
+                params.append(note)
+            if sets and resolver_ids:
+                params.append(agent_task_id)
+                self._conn.execute(
+                    f"UPDATE resolver_requests SET {', '.join(sets)} "
+                    "WHERE agent_task_id = ? AND status IN ('pending', 'running', 'review')",
+                    params,
+                )
+                self._conn.commit()
+        return resolver_ids
+
+    def reconcile_resolver_requests(self, available_sources: set[str]) -> list[int]:
+        """Repair source requests against the current catalog.
+
+        Two terminal outcomes are deliberately distinct:
+
+        - ``done``: the exact source id (or a true alias) is in the catalog;
+        - ``covered``: the requested id is a profile variant of a canonical
+          source already in the catalog (``gallica_presse_fascicules`` →
+          ``gallica_presse``). It must not be shown as a new source.
+
+        The pass also upgrades a previously covered/failed request to ``done``
+        when its exact source or alias lands later.
+        """
+        available = {str(item or "").strip().lower() for item in available_sources}
+        available.discard("")
+        if not available:
+            return []
+        changed: set[int] = set()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, resolver_task_id, source_id, status FROM resolver_requests "
+                "WHERE status IN ('pending', 'running', 'review', 'failed', 'done')"
+            ).fetchall()
+            for row in rows:
+                source_id = str(row["source_id"] or "").strip().lower()
+                if not source_id:
+                    continue
+                if source_id.endswith(("_browser", "_fetch", "_proxy", "_mirror")):
+                    continue
+                alias = source_alias(source_id)
+                family = source_family(source_id)
+                if source_id in available:
+                    target = "done"
+                    canonical = source_id
+                elif alias != source_id and alias in available:
+                    target = "done"
+                    canonical = alias
+                elif family != alias and family in available:
+                    target = "covered"
+                    canonical = family
+                else:
+                    continue
+                if str(row["status"] or "") == target:
+                    continue
+                note = (
+                    f"source `{canonical}` disponible dans le catalogue"
+                    if target == "done"
+                    else (
+                        f"déjà couverte par `{canonical}` — utilise cette source, "
+                        "ne recrée pas de mission"
+                    )
+                )
+                self._conn.execute(
+                    "UPDATE resolver_requests SET status = ?, completed_at = ?, "
+                    "note = ? WHERE id = ?",
+                    (target, utcnow_iso(), note, int(row["id"])),
+                )
+                changed.add(int(row["resolver_task_id"]))
+            if changed:
+                self._conn.commit()
+        return sorted(changed)
 
     def task_waiting_on_sources(self, resolver_task_id: int) -> bool:
         return bool(self.pending_resolver_requests(resolver_task_id))
@@ -625,8 +835,8 @@ class Database:
         note: str | None = None,
     ) -> list[int]:
         """Mark the requests tied to one agent task; return affected resolver ids."""
-        if status not in ("done", "failed"):
-            raise ValueError("resolver request status must be done or failed")
+        if status not in ("done", "failed", "review"):
+            raise ValueError("resolver request status must be done, failed or review")
         with self._lock:
             rows = self._conn.execute(
                 "SELECT DISTINCT resolver_task_id FROM resolver_requests "
@@ -915,6 +1125,98 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
+    # ── operator review (provisional illustration -> human verdict) ───────
+    def record_resolver_review(
+        self,
+        resolver_task_id: int,
+        *,
+        ask_id: str | None,
+        decision: str,
+        asset_id: str | None = None,
+        image_url: str | None = None,
+        notes: str | None = None,
+    ) -> int:
+        if decision not in ("valide", "refuse", "ambigu"):
+            raise ValueError("invalid resolver review decision")
+        with self._lock:
+            cur = self._conn.execute(
+                """INSERT INTO resolver_reviews
+                   (resolver_task_id, ask_id, decision, asset_id, image_url,
+                    notes, reviewed_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    resolver_task_id,
+                    ask_id,
+                    decision,
+                    asset_id,
+                    image_url,
+                    notes,
+                    utcnow_iso(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_resolver_reviews(self, resolver_task_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM resolver_reviews WHERE resolver_task_id = ? "
+                "ORDER BY reviewed_at ASC, id ASC",
+                (resolver_task_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def latest_resolver_review(self, resolver_task_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM resolver_reviews WHERE resolver_task_id = ? "
+                "ORDER BY reviewed_at DESC, id DESC LIMIT 1",
+                (resolver_task_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    # ── keyword judge results (calibration / audit) ──────────────────────
+    def record_resolver_judgements(
+        self, resolver_task_id: int, judgements: list[dict]
+    ) -> int:
+        if not judgements:
+            return 0
+        now = utcnow_iso()
+        with self._lock:
+            self._conn.executemany(
+                """INSERT INTO resolver_judgements
+                   (resolver_task_id, asset_id, model, total, max_total,
+                    keywords, date_label, date_probability, uncertain, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        resolver_task_id,
+                        str(item.get("asset_id") or ""),
+                        item.get("model"),
+                        float(item.get("total") or 0),
+                        float(item.get("max_total") or 0),
+                        json.dumps(item.get("keywords") or [], ensure_ascii=False),
+                        item.get("date_label"),
+                        item.get("date_probability"),
+                        1 if item.get("uncertain") else 0,
+                        now,
+                    )
+                    for item in judgements
+                ],
+            )
+            self._conn.commit()
+        return len(judgements)
+
+    def list_resolver_judgements(self, resolver_task_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM resolver_judgements WHERE resolver_task_id = ? "
+                "ORDER BY created_at DESC, id DESC",
+                (resolver_task_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+
     # ── chosen illustration (one image per resolution, one use per image) ──
     def _illustration_row(self, row: Any) -> dict | None:
         if row is None:
@@ -967,6 +1269,83 @@ class Database:
             ).fetchall()
         return [self._illustration_row(row) for row in rows]  # type: ignore[misc]
 
+    def list_resolver_results_overview(self) -> list[dict]:
+        """Resolver verdicts + chosen image + latest operator review.
+
+        One row per resolver task, including no_match results without an image.
+        The observatory uses this for the read-only « Résultats » gallery.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT
+                       r.resolver_task_id,
+                       r.segment_id AS result_segment_id,
+                       r.status,
+                       r.asset_id AS result_asset_id,
+                       r.evidence AS result_evidence,
+                       r.updated_at AS result_updated_at,
+                       i.segment_id AS illustration_segment_id,
+                       i.sentence,
+                       i.context,
+                       i.image_url,
+                       i.image_context,
+                       i.page_url,
+                       i.source_id,
+                       i.content_type,
+                       i.image_format,
+                       i.width,
+                       i.height,
+                       i.image_bytes,
+                       i.image_hash,
+                       i.quality,
+                       i.evidence AS illustration_evidence,
+                       i.created_at AS illustration_created_at,
+                       i.updated_at AS illustration_updated_at,
+                       rv.decision AS review_decision,
+                       rv.notes AS review_notes,
+                       rv.reviewed_at AS review_at
+                   FROM resolver_results r
+                   LEFT JOIN resolver_illustrations i
+                     ON i.resolver_task_id = r.resolver_task_id
+                   LEFT JOIN resolver_reviews rv
+                     ON rv.id = (
+                       SELECT id FROM resolver_reviews x
+                       WHERE x.resolver_task_id = r.resolver_task_id
+                       ORDER BY x.reviewed_at DESC, x.id DESC LIMIT 1
+                     )
+                   ORDER BY COALESCE(i.updated_at, r.updated_at) DESC,
+                            r.resolver_task_id DESC"""
+            ).fetchall()
+        out: list[dict] = []
+        for row in rows:
+            data = dict(row)
+            try:
+                data["quality"] = json.loads(data.get("quality") or "[]")
+            except ValueError:
+                data["quality"] = []
+            out.append(data)
+        return out
+
+    def resolver_illustration_hashes(
+        self, exclude_task_id: int | None = None
+    ) -> list[dict]:
+        """Hashes of recorded images, for near-duplicate checks."""
+        with self._lock:
+            if exclude_task_id is None:
+                rows = self._conn.execute(
+                    "SELECT resolver_task_id, segment_id, sentence, image_url, "
+                    "source_key, image_hash FROM resolver_illustrations "
+                    "WHERE image_hash IS NOT NULL"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT resolver_task_id, segment_id, sentence, image_url, "
+                    "source_key, image_hash FROM resolver_illustrations "
+                    "WHERE image_hash IS NOT NULL AND resolver_task_id != ?",
+                    (exclude_task_id,),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
     def upsert_resolver_illustration(
         self,
         resolver_task_id: int,
@@ -986,6 +1365,7 @@ class Database:
         width: int | None = None,
         height: int | None = None,
         image_bytes: int | None = None,
+        image_hash: str | None = None,
         quality: list[dict] | None = None,
         evidence: str | None = None,
     ) -> int:
@@ -997,8 +1377,9 @@ class Database:
                        (resolver_task_id, segment_id, sentence, context, image_url,
                         image_context, source_key, source_kind, asset_id, page_url,
                         source_id, content_type, image_format, width, height,
-                        image_bytes, quality, evidence, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        image_bytes, image_hash, quality, evidence, created_at,
+                        updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(resolver_task_id) DO UPDATE SET
                            segment_id = excluded.segment_id,
                            sentence = excluded.sentence,
@@ -1015,6 +1396,7 @@ class Database:
                            width = excluded.width,
                            height = excluded.height,
                            image_bytes = excluded.image_bytes,
+                           image_hash = excluded.image_hash,
                            quality = excluded.quality,
                            evidence = excluded.evidence,
                            updated_at = excluded.updated_at""",
@@ -1035,6 +1417,7 @@ class Database:
                         width,
                         height,
                         image_bytes,
+                        image_hash,
                         json.dumps(quality or [], ensure_ascii=False),
                         evidence,
                         now,
@@ -1392,7 +1775,12 @@ class Database:
         )
         return session_id
 
-    def next_task(self, agents: tuple[str, ...] | None = None) -> dict | None:
+    def next_task(
+        self,
+        agents: tuple[str, ...] | None = None,
+        *,
+        warmup: bool | None = None,
+    ) -> dict | None:
         """The task to work on.
 
         Priority: the task worked on most recently continues (its session is
@@ -1403,19 +1791,20 @@ class Database:
         into the running set.
 
         ``agents`` restricts the selection to a family (e.g. the agency job
-        passes coder/browser, the resolver job passes resolver).
+        passes coder/browser, the resolver job passes resolver). ``warmup``
+        restricts to warmup tasks (True) or excludes them (False).
         """
         parked = (
             "(EXISTS (SELECT 1 FROM messages m WHERE m.task_id = t.id "
             "AND m.status = 'pending' AND m.recipient = 'operator') "
-            "OR EXISTS (SELECT 1 FROM email_waits w WHERE w.task_id = t.id "
+            "OR ((EXISTS (SELECT 1 FROM email_waits w WHERE w.task_id = t.id "
             "AND w.status = 'pending') "
             "OR EXISTS (SELECT 1 FROM resolver_requests r "
             "WHERE r.resolver_task_id = t.id "
-            "AND r.status IN ('pending', 'running'))) "
+            "AND r.status IN ('pending', 'running', 'review'))) "
             "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.task_id = t.id "
             "AND m.status = 'pending' "
-            "AND m.recipient IN ('coder', 'browser', 'resolver'))"
+            "AND m.recipient IN ('coder', 'browser', 'resolver'))))"
         )
         agent_clause = ""
         params: list[str] = []
@@ -1423,11 +1812,23 @@ class Database:
             placeholders = ",".join("?" for _ in agents)
             agent_clause = f"AND t.start_agent IN ({placeholders})"
             params = list(agents)
+        warmup_clause = ""
+        if warmup is True:
+            warmup_clause = (
+                "AND (t.payload LIKE '%\"kind\": \"warmup\"%' "
+                "OR t.payload LIKE '%\"kind\":\"warmup\"%')"
+            )
+        elif warmup is False:
+            warmup_clause = (
+                "AND COALESCE(t.payload, '') NOT LIKE '%\"kind\": \"warmup\"%' "
+                "AND COALESCE(t.payload, '') NOT LIKE '%\"kind\":\"warmup\"%'"
+            )
         with self._lock:
             row = self._conn.execute(
                 f"""SELECT * FROM tasks t WHERE t.status = 'running'
                     AND NOT ({parked})
                     {agent_clause}
+                    {warmup_clause}
                     ORDER BY COALESCE(t.last_activation_at, t.created_at) DESC,
                              t.id ASC
                     LIMIT 1""",
@@ -1437,6 +1838,7 @@ class Database:
                 row = self._conn.execute(
                     f"""SELECT * FROM tasks t WHERE t.status = 'pending'
                         {agent_clause}
+                        {warmup_clause}
                         ORDER BY t.id ASC LIMIT 1""",
                     params,
                 ).fetchone()
@@ -1455,6 +1857,78 @@ class Database:
                 (json.dumps(payload), task_id),
             )
             self._conn.commit()
+
+    # ── resolver progressive wake-up ─────────────────────────────────────
+    def reset_resolver_budgets(self, task_id: int) -> bool:
+        """Give a resolution a fresh per-attempt budget, keeping its assets.
+
+        Called when a new source is ready and when a crash/restart resumes a
+        resolver task with no incoming message. The provenance cache and the
+        source perimeter survive; only the counters reset.
+        """
+        task = self.get_task(task_id)
+        if task is None:
+            return False
+        try:
+            payload = json.loads(task.get("payload") or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        for key in (
+            "_search_calls",
+            "_source_search_calls",
+            "_source_probe_calls",
+            "_web_research_calls",
+            "_preview_calls",
+        ):
+            payload[key] = 0
+        payload["_previewed_assets"] = []
+        self.update_task_payload(task_id, payload)
+        return True
+
+    def set_resolver_ready(self, task_id: int) -> None:
+        """Mark a parked resolution as ready to be woken on the next tick."""
+        task = self.get_task(task_id)
+        if task is None:
+            return
+        try:
+            payload = json.loads(task.get("payload") or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if payload.get("_ready_to_wake"):
+            return
+        payload["_ready_to_wake"] = True
+        self.update_task_payload(task_id, payload)
+
+    def next_ready_resolver(self) -> dict | None:
+        """Oldest resolution ready to wake; one per resolver tick."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE start_agent = 'resolver' "
+                "AND status = 'running' ORDER BY id ASC"
+            ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if payload.get("_ready_to_wake"):
+                task = dict(row)
+                task["payload"] = payload
+                return task
+        return None
+
+    def clear_resolver_ready(self, task_id: int) -> None:
+        task = self.get_task(task_id)
+        if task is None:
+            return
+        try:
+            payload = json.loads(task.get("payload") or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if not payload.pop("_ready_to_wake", None):
+            return
+        self.update_task_payload(task_id, payload)
+
 
     def set_task_status(
         self,
@@ -1839,13 +2313,24 @@ class Database:
     def create_ask(
         self, ask_id: str, task_id: int, agent: str, question: str,
         options: list[dict], message_id: int | None = None,
+        image_url: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 """INSERT INTO operator_asks
-                   (id, task_id, agent, question, options, status, message_id, created_at)
-                   VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)""",
-                (ask_id, task_id, agent, question, json.dumps(options), message_id, utcnow_iso()),
+                   (id, task_id, agent, question, options, image_url, status,
+                    message_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                (
+                    ask_id,
+                    task_id,
+                    agent,
+                    question,
+                    json.dumps(options),
+                    image_url,
+                    message_id,
+                    utcnow_iso(),
+                ),
             )
             self._conn.commit()
 
@@ -1859,8 +2344,42 @@ class Database:
     def set_ask_telegram(self, ask_id: str, chat_id: str, message_id: int) -> None:
         with self._lock:
             self._conn.execute(
-                "UPDATE operator_asks SET tg_chat_id = ?, tg_message_id = ? WHERE id = ?",
+                """UPDATE operator_asks
+                   SET tg_chat_id = ?, tg_message_id = ?,
+                       delivery_attempts = 0, delivery_error = NULL,
+                       delivery_next_at = NULL
+                   WHERE id = ?""",
                 (chat_id, message_id, ask_id),
+            )
+            self._conn.commit()
+
+    def record_ask_delivery_failure(
+        self, ask_id: str, error: str, next_at: str
+    ) -> int:
+        """Record one failed Telegram delivery and return the attempt count."""
+        with self._lock:
+            self._conn.execute(
+                """UPDATE operator_asks
+                   SET delivery_attempts = COALESCE(delivery_attempts, 0) + 1,
+                       delivery_error = ?, delivery_next_at = ?
+                   WHERE id = ?""",
+                (error[:1000], next_at, ask_id),
+            )
+            row = self._conn.execute(
+                "SELECT delivery_attempts FROM operator_asks WHERE id = ?", (ask_id,)
+            ).fetchone()
+            self._conn.commit()
+        return int(row["delivery_attempts"]) if row else 0
+
+    def mark_ask_delivery_failed(self, ask_id: str, error: str) -> None:
+        """Stop retrying an undeliverable question and wake its waiter."""
+        with self._lock:
+            self._conn.execute(
+                """UPDATE operator_asks
+                   SET status = 'delivery_failed', delivery_error = ?,
+                       delivery_next_at = NULL
+                   WHERE id = ?""",
+                (error[:1000], ask_id),
             )
             self._conn.commit()
 
@@ -2195,7 +2714,7 @@ class Database:
     def renew_own(self) -> None:
         """One renewal pass for this incarnation (leases + job claims)."""
         self.renew_own_jobs()
-        for name in ("agency", "browser", "resolver"):
+        for name in ("agency", "browser", "coder", "warmup", "resolver"):
             self.renew_own_lease(name)
 
     def requeue_own_jobs(self) -> int:
