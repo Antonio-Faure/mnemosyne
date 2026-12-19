@@ -9,6 +9,7 @@ connector is wired but refuses every query, and no HTTP call is ever made.
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ SOURCE_PATH = (
     / "sources"
     / "musee_arts_metiers.yaml"
 )
+DOC_PATH = Path(__file__).resolve().parents[1] / "docs" / "SOURCES.md"
 
 
 def _raw() -> dict[str, Any]:
@@ -99,3 +101,10 @@ def test_health_fails_without_network() -> None:
     connector = MuseeArtsMetiersConnector(_descriptor(), _ForbiddenHttp())
     with pytest.raises(SourceAwaitingAuthorizationError):
         asyncio.run(connector.health())
+
+
+def test_listed_in_disabled_inventory() -> None:
+    text = DOC_PATH.read_text(encoding="utf-8")
+    after = text.split("## Sources désactivées", 1)[1]
+    disabled_block = re.split(r"\n## ", after, maxsplit=1)[0]
+    assert re.search(r"^\|\s*musee_arts_metiers\s*\|", disabled_block, re.MULTILINE)
