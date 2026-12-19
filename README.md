@@ -108,13 +108,20 @@ d'informations. Ouvrez une issue ou une pull request :
 ### API
 
 ```bash
-mnemosyne serve                 # API locale (127.0.0.1:8080)
+mnemosyne serve                 # API lancée à la main (127.0.0.1:8080)
 GET /search?q=puits+de+Lacq&limit=20
+GET /search/stream?q=puits+de+Lacq
 GET /sources
 GET /sources/status
 ```
 
-Page de recherche locale : <http://127.0.0.1:8080/explorer>.
+`/search/stream` renvoie un flux NDJSON : les premiers lots arrivent dès
+qu'une source répond, une source lente est coupée à 8 s et la recherche
+plafonne à 60 résultats.
+
+Page de recherche locale (mode local) : <http://127.0.0.1:8080/explorer>.
+En Docker, la recherche est servie par le service `observatory` :
+<http://127.0.0.1:8090/explorer> (`mnemosyne` ne sert pas l'API).
 
 Chaque résultat indique sa provenance (`source_id`, `page_url`, `image_url`,
 `thumbnail_url`, droits) et un identifiant stable. Les images ne sont jamais
@@ -256,13 +263,19 @@ request: <https://github.com/Antonio-Faure/mnemosyne>.
 #### API
 
 ```bash
-mnemosyne serve                 # local API (127.0.0.1:8080)
+mnemosyne serve                 # local API run by hand (127.0.0.1:8080)
 GET /search?q=puits+de+Lacq&limit=20
+GET /search/stream?q=puits+de+Lacq
 GET /sources
 GET /sources/status
 ```
 
-Local search page: <http://127.0.0.1:8080/explorer>.
+`/search/stream` streams NDJSON: first batches arrive as soon as a source
+responds, slow sources are cut off at 8 s and a search caps at 60 results.
+
+Local search page (local mode): <http://127.0.0.1:8080/explorer>.
+In Docker, search is served by the `observatory` service:
+<http://127.0.0.1:8090/explorer> (`mnemosyne` does not serve the API).
 
 Each result carries its provenance (`source_id`, `page_url`, `image_url`,
 `thumbnail_url`, rights) and a stable identifier. Images are never downloaded:
