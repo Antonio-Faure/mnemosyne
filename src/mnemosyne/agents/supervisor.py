@@ -548,6 +548,37 @@ def reconcile_resolver_requests(config: Config, db: Database) -> int:
     return len(resolver_ids)
 
 
+def _request_evidence_summary(request: dict) -> str:
+    raw = request.get("evidence")
+    try:
+        evidence = json.loads(raw or "{}") if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        evidence = None
+    if not isinstance(evidence, dict):
+        return ""
+    parts: list[str] = []
+    summary = " ".join(str(evidence.get("summary") or "").split())
+    proof = " ".join(str(evidence.get("evidence") or "").split())
+    if summary:
+        parts.append(summary)
+    if proof and proof != summary:
+        parts.append(f"preuve: {proof}")
+    canonical = evidence.get("canonical_source_id")
+    if canonical:
+        parts.append(f"source canonique: {canonical}")
+    verification = evidence.get("verification")
+    if verification is not None:
+        try:
+            rendered = json.dumps(verification, ensure_ascii=False)
+        except (TypeError, ValueError):
+            rendered = str(verification)
+        parts.append(f"vérification: {rendered[:200]}")
+    actor = evidence.get("actor")
+    if actor:
+        parts.append(f"acteur: {actor}")
+    return " ; ".join(parts)[:500]
+
+
 def wake_next_resolver(db: Database, mailbox: Mailbox) -> int | None:
     """Post `[SOURCES READY]` to the oldest ready resolution, one per tick."""
     task = db.next_ready_resolver()
@@ -561,10 +592,21 @@ def wake_next_resolver(db: Database, mailbox: Mailbox) -> int | None:
     ]
     for request in requests:
         label = request.get("source_name") or request.get("source_id") or "source"
-        lines.append(
-            f"- {label}: {request.get('status')}"
-            + (f" ({request.get('note')})" if request.get("note") else "")
-        )
+        line = f"- {label}: {request.get('status')}"
+        pr_url = request.get("pr_url")
+        if pr_url:
+            pr_state = request.get("pr_state")
+            line += (
+                f" [PR {pr_url}"
+                + (f", état {pr_state}" if pr_state else "")
+                + "]"
+            )
+        details = _request_evidence_summary(request)
+        if details:
+            line += f" — {details}"
+        elif request.get("note"):
+            line += f" ({request.get('note')})"
+        lines.append(line)
     lines.append("Relance le test de la phrase avec la meta API à jour.")
     mailbox.post("system", "resolver", "\n".join(lines), resolver_id)
     db.clear_resolver_ready(resolver_id)

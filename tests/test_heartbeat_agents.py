@@ -5,7 +5,12 @@ import pytest
 from mnemosyne.agents import supervisor
 from mnemosyne.agents.outcome import AgentOutcome
 from mnemosyne.engine import Engine
-from mnemosyne.heartbeat.jobs import JobContext, handle_agency, handle_warmup_worker
+from mnemosyne.heartbeat.jobs import (
+    JobContext,
+    handle_agency,
+    handle_source_requests,
+    handle_warmup_worker,
+)
 from mnemosyne.journal import Control, Journal
 from mnemosyne.models import Job
 from mnemosyne.notify import Notifier
@@ -154,6 +159,123 @@ async def test_warmup_worker_runs_only_warmup_tasks(config, monkeypatch):
         assert ctx.engine.db.get_task(1)["status"] == "done"
     finally:
         await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_source_requests_job_does_not_run_without_pr_open(config, monkeypatch):
+    calls: list[str] = []
+
+    async def fake_refresh(cfg, db, *, fetch=None):
+        calls.append("refresh")
+        return []
+
+    monkeypatch.setattr(
+        "mnemosyne.resolver.source_requests.refresh_pr_states", fake_refresh
+    )
+    ctx = _ctx(config)
+    try:
+        result = await handle_source_requests(
+            ctx, Job(kind="source_requests", payload={"interval_s": 60})
+        )
+        assert calls == []
+        assert not result or result.get("interval_s") is None
+    finally:
+        await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_source_requests_job_refreshes_and_reschedules_with_pr_open(
+    config, monkeypatch
+):
+    from mnemosyne.resolver.source_requests import (
+        create_source_mission,
+        record_mission_outcome,
+    )
+
+    calls: list[str] = []
+
+    async def fake_refresh(cfg, db, *, fetch=None):
+        calls.append("refresh")
+        return []
+
+    monkeypatch.setattr(
+        "mnemosyne.resolver.source_requests.refresh_pr_states", fake_refresh
+    )
+    ctx = _ctx(config)
+    try:
+        db = ctx.engine.db
+        resolver = db.enqueue_task("resolver", "illustrer une phrase")
+        db.set_task_status(resolver, "running", agent="resolver")
+        mission, _ = create_source_mission(
+            db,
+            resolver_task_id=resolver,
+            sentence_id="yt_1",
+            source_id="unknown_pr_source",
+            source_name="Unknown PR",
+            verification_query='"Citroën" 1933',
+            reason="photos",
+            objective="Intégrer Unknown PR",
+        )
+        record_mission_outcome(
+            db,
+            mission,
+            outcome="added",
+            summary="source ajoutée",
+            evidence="descripteur + connecteur",
+            pr_url="https://github.com/example/mnemosyne/pull/4",
+            verification={"query": '"Citroën" 1933', "assets": 1},
+        )
+        result = await handle_source_requests(
+            ctx, Job(kind="source_requests", payload={"interval_s": 60})
+        )
+        assert calls == ["refresh"]
+        assert result is not None and result.get("interval_s") == 60
+    finally:
+        await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_schedules_source_requests_only_with_pr_open(config):
+    from mnemosyne.heartbeat.scheduler import Heartbeat
+    from mnemosyne.resolver.source_requests import (
+        create_source_mission,
+        record_mission_outcome,
+    )
+
+    config.resolver.enabled = False
+    hb = Heartbeat(config)
+    try:
+        hb.bootstrap()
+        assert hb.engine.db.has_open_job("source_requests") is False
+        assert hb.engine.db.has_open_job("resolver") is False
+
+        db = hb.engine.db
+        resolver = db.enqueue_task("resolver", "illustrer une phrase")
+        db.set_task_status(resolver, "running", agent="resolver")
+        mission, _ = create_source_mission(
+            db,
+            resolver_task_id=resolver,
+            sentence_id="yt_1",
+            source_id="unknown_pr_source_2",
+            source_name="Unknown PR 2",
+            verification_query='"Citroën" 1933',
+            reason="photos",
+            objective="Intégrer Unknown PR 2",
+        )
+        record_mission_outcome(
+            db,
+            mission,
+            outcome="added",
+            summary="source ajoutée",
+            evidence="descripteur + connecteur",
+            pr_url="https://github.com/example/mnemosyne/pull/5",
+            verification={"query": '"Citroën" 1933', "assets": 1},
+        )
+        hb.bootstrap()
+        assert hb.engine.db.has_open_job("source_requests") is True
+        assert hb.engine.db.has_open_job("resolver") is False
+    finally:
+        await hb.aclose()
 
 
 @pytest.mark.asyncio

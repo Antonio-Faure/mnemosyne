@@ -25,6 +25,7 @@ WARMUP_INTERVAL_S = 3600
 JOURNAL_INTERVAL_S = 900
 WATCHDOG_INTERVAL_S = 300  # invariants check, inside the service (no side process)
 AGENCY_INTERVAL_S = 120  # check the agent mailbox every 2 minutes (idle = free)
+SOURCE_REQUESTS_INTERVAL_S = 60  # poll GitHub while source PRs are open
 
 #: Job runs whose real trace is the task session: keep them out of the sidebar
 #: by default (visible with "inclure les runs silencieux").
@@ -204,6 +205,7 @@ class Heartbeat:
                     priority=35,
                 )
             )
+        self._ensure_source_requests_job()
         if self.config.discovery.enabled and not self.engine.db.has_open_job("discover"):
             self.engine.db.enqueue(
                 Job(
@@ -321,6 +323,20 @@ class Heartbeat:
             log.info("operator message: %s", message)
             self.journal.append(f"message opérateur : {message}", source="operator")
 
+    def _ensure_source_requests_job(self) -> None:
+        """Schedule the GitHub PR poller only while ``pr_open`` requests exist."""
+        if not self.engine.db.has_pr_open_requests():
+            return
+        if self.engine.db.has_open_job("source_requests"):
+            return
+        self.engine.db.enqueue(
+            Job(
+                kind="source_requests",
+                payload={"interval_s": SOURCE_REQUESTS_INTERVAL_S},
+                priority=40,
+            )
+        )
+
     async def _tick(self) -> None:
         self._process_inbox()
         now = datetime.now(UTC)
@@ -331,6 +347,7 @@ class Heartbeat:
             self.journal.append(
                 f"{recovered} jobs bloqués récupérés", level="warn", source="recovery"
             )
+        self._ensure_source_requests_job()
 
         jobs = self.engine.db.claim_due_jobs(utcnow_iso(), self._free_slots())
         for job in jobs:

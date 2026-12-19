@@ -455,6 +455,35 @@ def _cmd_queue_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_resolve_cancel_request(args: argparse.Namespace) -> int:
+    """Cancel an active source request from the CLI with proof and actor."""
+    from mnemosyne.db import Database
+    from mnemosyne.resolver.source_requests import cancel_request
+
+    cfg = get_config()
+    db = Database(cfg.db_file())
+    try:
+        resolver_task_id = cancel_request(
+            db,
+            args.request_id,
+            actor="operator",
+            reason=args.reason,
+        )
+    finally:
+        db.close()
+    if resolver_task_id is None:
+        print(
+            f"demande #{args.request_id} introuvable ou déjà terminale "
+            "(seules les demandes open/pr_open peuvent être annulées)"
+        )
+        return 1
+    print(
+        f"demande #{args.request_id} annulée par l'opérateur "
+        f"(raison : {args.reason}) ; résolution #{resolver_task_id} réarmée"
+    )
+    return 0
+
+
 def _cmd_discoveries(args: argparse.Namespace) -> int:
     cfg = get_config()
     from mnemosyne.db import Database
@@ -964,6 +993,13 @@ def build_parser() -> argparse.ArgumentParser:
     rctx.add_argument("--force", action="store_true", help="regenerate an existing context")
     rctx.add_argument("--dry-run", action="store_true")
     rctx.set_defaults(func=_cmd_resolve_context)
+    rcancel = rsub.add_parser(
+        "cancel-request",
+        help="cancel an open/pr_open source request (proof and actor recorded)",
+    )
+    rcancel.add_argument("request_id", type=int, help="resolver_requests.id")
+    rcancel.add_argument("--reason", required=True, help="operator cancellation reason")
+    rcancel.set_defaults(func=_cmd_resolve_cancel_request)
 
     pdis = sub.add_parser("discover", help="P3: find new providers and store candidates")
     pdis.add_argument("--limit", type=int, default=100)

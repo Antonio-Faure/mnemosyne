@@ -9,6 +9,8 @@ import yaml
 from mnemosyne.db import Database
 from mnemosyne.logger import get_logger
 from mnemosyne.models import SourceDescriptor, SourceState
+from mnemosyne.resolver.source_requests import apply_catalog_sources
+from mnemosyne.source_flags import active_flags
 from mnemosyne.source_identity import filter_valid_descriptors
 
 log = get_logger("catalog")
@@ -47,6 +49,7 @@ class Catalog:
             existing = self.db.get_source(d.id)
             state = SourceState(existing["state"]) if existing else SourceState.DISCOVERED
             self.db.upsert_source(d.id, d.model_dump(mode="json"), state)
+        apply_catalog_sources(self.db, descriptors, flags=active_flags())
         return descriptors
 
     def get(self, source_id: str) -> SourceDescriptor | None:

@@ -268,7 +268,9 @@ def test_request_source_links_to_a_pr_open_mission_already_done(config):
         linked = db.resolver_requests(second_id)
         assert len(linked) == 1
         assert linked[0]["agent_task_id"] == mission_id
-        assert linked[0]["status"] == "open"
+        assert linked[0]["status"] == "pr_open"
+        assert linked[0]["pr_url"] == pr_url
+        assert linked[0]["pr_state"] == "open"
         assert linked[0]["verification_query"] == '"Belgique" 1914'
         assert linked[0]["profile_of"] is None
     finally:

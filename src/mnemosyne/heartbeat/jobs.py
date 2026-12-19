@@ -6,7 +6,6 @@ A handler returns an optional dict of payload updates used when the job recurs.
 from __future__ import annotations
 
 import random
-import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -21,8 +20,6 @@ from mnemosyne.notify import Notifier
 from mnemosyne.vault import Vault
 
 log = get_logger("heartbeat")
-
-_last_source_reconcile = 0.0
 
 
 def _vault_get(ctx: JobContext):
@@ -318,27 +315,13 @@ async def handle_resolver(ctx: JobContext, job: Job) -> dict | None:
     resolution per tick, not by every linked resolution at once.
     """
     from mnemosyne.agents.mailbox import Mailbox
-    from mnemosyne.agents.supervisor import (
-        reconcile_resolver_requests,
-        run_pending_once,
-        wake_next_resolver,
-    )
+    from mnemosyne.agents.supervisor import run_pending_once, wake_next_resolver
     from mnemosyne.db import Database
 
     if not ctx.config.resolver.enabled:
         return {"interval_s": 300}
     db = Database(ctx.config.db_file())
     try:
-        global _last_source_reconcile
-        now = time.monotonic()
-        if now - _last_source_reconcile >= 60:
-            _last_source_reconcile = now
-            try:
-                reconciled = reconcile_resolver_requests(ctx.config, db)
-                if reconciled:
-                    log.info("source requests reconciled: %s resolution(s)", reconciled)
-            except Exception as exc:  # noqa: BLE001 - repair must not stop the loop
-                log.warning("source request reconciliation failed: %s", exc)
         woke = wake_next_resolver(db, Mailbox(db))
     finally:
         db.close()
@@ -357,6 +340,30 @@ async def handle_resolver(ctx: JobContext, job: Job) -> dict | None:
     if not ctx.config.resolver.auto_feed:
         return None
     return _feed_resolver(ctx)
+
+
+@handler("source_requests")
+async def handle_source_requests(ctx: JobContext, job: Job) -> dict | None:
+    """Poll GitHub for ``pr_open`` source requests; stop when none remain."""
+    from mnemosyne.db import Database
+    from mnemosyne.resolver.source_requests import refresh_pr_states
+
+    db = Database(ctx.config.db_file())
+    try:
+        if not db.has_pr_open_requests():
+            return {"interval_s": None}
+        try:
+            woke = await refresh_pr_states(ctx.config, db)
+        except Exception as exc:  # noqa: BLE001 - network errors never kill the job
+            log.warning("source request PR refresh failed: %s", exc)
+            woke = []
+        if woke:
+            log.info("source request wake: %s resolution(s)", len(woke))
+        if not db.has_pr_open_requests():
+            return {"interval_s": None}
+        return {"interval_s": 60}
+    finally:
+        db.close()
 
 
 def _feed_resolver(ctx: JobContext) -> dict | None:
