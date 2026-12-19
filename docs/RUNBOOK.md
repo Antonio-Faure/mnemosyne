@@ -16,9 +16,11 @@ cp .env.example .env          # renseigne au moins MNEMOSYNE_CONTACT et Telegram
 docker compose up -d --build
 ```
 
-Conteneur unique :
-- `mnemosyne` — heartbeat + API (`http://localhost:8080`), Chrome headful
-  (Xvfb) + browser-harness + CDP 9222, tout en uid 1000.
+Conteneurs :
+- `mnemosyne` — heartbeat + Chrome headful (Xvfb) + browser-harness + CDP 9222,
+  tout en uid 1000. Il n'expose pas d'API.
+- `observatory` — API et page de recherche sur
+  <http://127.0.0.1:8090/explorer> (`/search`, `/search/stream`).
 
 Le conteneur `mnemosyne` lit aussi le token OpenCode caché (montage lecture seule
 de `~/.local/share/opencode` → `/opencode-auth`).
@@ -57,8 +59,14 @@ make install
 .venv/bin/pip install -e '.[browser]'   # Stirrup + browser-harness
 .venv/bin/mnemosyne vault init
 .venv/bin/mnemosyne run      # heartbeat
-.venv/bin/mnemosyne serve    # API (dans un autre terminal)
+.venv/bin/mnemosyne serve    # API lancée à la main (127.0.0.1:8080)
 ```
+
+Recherche : `/search` (JSON) et `/search/stream` (NDJSON, lots immédiats,
+délai de 8 s par source, plafond de 60 résultats). En mode local,
+`mnemosyne serve` sert la page sur <http://127.0.0.1:8080/explorer> ; en Docker,
+la recherche est servie par `observatory` sur
+<http://127.0.0.1:8090/explorer>.
 
 Les agents navigateur nécessitent un Chrome joignable en CDP :
 `docker compose up -d mnemosyne` (ou un Chrome local avec

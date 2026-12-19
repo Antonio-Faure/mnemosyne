@@ -43,7 +43,6 @@ services:
       # VNC has no password, so never expose these on the network.
       - "127.0.0.1:6080:6080"   # noVNC — human intervention
       - "127.0.0.1:9222:9222"   # Chrome DevTools Protocol
-      - "127.0.0.1:8080:8080"   # mnemosyne API (mnemosyne serve)
     restart: unless-stopped
     command: ["mnemosyne", "run"]
 

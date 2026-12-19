@@ -28,6 +28,9 @@ class AppConfig(BaseModel):
 class ApiConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = 8080
+    search_deadline_s: float = 8.0
+    search_max_results: int = 60
+    search_per_source_limit: int = 8
 
 
 class HeartbeatConfig(BaseModel):

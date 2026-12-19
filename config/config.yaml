@@ -11,6 +11,9 @@ app:
 api:
   host: 0.0.0.0
   port: 8080
+  search_deadline_s: 8.0
+  search_max_results: 60
+  search_per_source_limit: 8
 
 heartbeat:
   tick_seconds: 15
