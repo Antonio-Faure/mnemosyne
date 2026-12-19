@@ -1,6 +1,6 @@
 ---
 name: mnemosyne-resume
-description: Use when resuming work on the Mnemosyne project after context compaction or a new session, or when the user asks where the project/chantier stands. Points to the active design/plan, branch, ledger, decisions and working-tree constraints.
+description: Use when resuming work on the Mnemosyne project after context compaction or a new session, or when the user asks where the project/chantier stands. Points to the active design/plan, branches, decisions and working-tree constraints.
 ---
 
 # Mnemosyne — reprise après compaction
@@ -9,54 +9,109 @@ Lis d’abord `AGENTS.md` (règles du dépôt) et le design/plan du chantier act
 
 ## Ordre des chantiers validé
 
-1. **Recherche live d’images** — chantier en cours.
-2. **Dialogue Résolveur ↔ Atelier** — compréhension des demandes de source,
-   cycle de vie fiable, sans rustines.
-3. **Sessions navigateur/e-mail durables** — cookies/connexion qui survivent,
-   envoi d’e-mails et attente des réponses.
+1. **Recherche live d’images** — terminé, fusionné et poussé.
+2. **Dialogue Résolveur ↔ Atelier** — terminé, fusionné et poussé (`7ae9da6`).
+3. **Sessions navigateur/e-mail durables** — **prochain chantier** :
+   cookies/connexion qui survivent, envoi d’e-mails et attente des réponses.
 
-Ne pas commencer les chantiers 2 et 3 avant que le 1 soit terminé et validé.
+Optionnel / hors ordre : ranking des images par modèle de décision dans la
+recherche publique (aujourd’hui purement lexical + date ; le modèle de décision
+ne sert qu’au Résolveur sur les descriptions et au triage web).
 
-## Chantier 1 — Recherche live
+## État courant (19/12/2026)
 
-- Design approuvé :
-  `docs/superpowers/specs/2026-12-19-search-live-images-design.md`
-- Plan approuvé :
-  `docs/superpowers/plans/2026-12-19-search-live-images.md`
-- Exécution choisie par l’opérateur : **subagent-driven**.
-- Branche de travail : `search-live-images`.
-- Workspace/ledger :
-  `.superpowers/sdd/2026-12-19-search-live-images/progress.md`
-- Scripts subagent-driven :
-  `/home/odin/.cache/opencode/npm/git-superpowers-0958a5557860/1797508590046/node_modules/superpowers/skills/subagent-driven-development/scripts/`
-  (`task-brief`, `review-package`).
+- Branche de travail : `main`, alignée sur `origin/main` à `7ae9da6`.
+- Working tree propre. Aucun worktree/chantier actif.
+- Dernière suite complète : **1271 tests passés**, `ruff` OK, build web OK.
+- Le skill de reprise est la référence d’état ; ne pas rouvrir les décisions
+  ci-dessous sans demande explicite.
 
-### Décisions à ne pas rouvrir
+## Chantier 1 — Recherche live (terminé)
 
-- Approche A : flux progressif par source, classement, images cassées compactes.
-- Pas de pagination dans ce lot ; plafond global 60.
-- Délai par source 8 s ; limite par source 8 en multi-source ; 60 en source unique.
-- `search_ranking.py` et `resolver/ranking.py` partagent **exactement** les
-  mêmes fonctions (`fold`, `tokens`, `query_years`, `lexical_score`,
-  `rank_scored`). Le Résolveur ajoute seulement le bonus `document_type`.
-- API : `/search` JSON compatible + `/search/stream` NDJSON. Le flux envoie
-  des lots par source ; la page garde un top 60 glissant ; le `done` remplace
-  par la liste finale classée et dédupliquée (meilleur score, priorité source,
-  ID source).
-- Aucune copie/proxy/miroir d’image. Les URLs restent celles des institutions.
-- `Engine.search` reste inchangé pour le Résolveur.
-- La recherche Docker est servie par `observatory` sur
-  `http://127.0.0.1:8090/explorer` ; le port 8080 mort de `mnemosyne` est
-  retiré du compose.
+- Design : `docs/superpowers/specs/2026-12-19-search-live-images-design.md`
+- Plan : `docs/superpowers/plans/2026-12-19-search-live-images.md`
 
-### État du working tree
+Décisions verrouillées :
+- Flux progressif par source (`/search/stream` NDJSON), classement, images
+  cassées compactes ; pas de pagination dans ce lot ; plafond global 60 ;
+  délai par source 8 s ; limite par source 8 en multi-source.
+- `search_ranking.py` et `resolver/ranking.py` partagent exactement les mêmes
+  fonctions lexicales/date ; le Résolveur ajoute seulement le bonus
+  `document_type`.
+- Aucune copie/proxy/miroir d’image ; URLs officielles des institutions.
+- Page Docker servie par `observatory` sur `http://127.0.0.1:8090/explorer`.
+- `/search` et `/search/stream` gardent leur contrat public.
 
-Le dépôt contient beaucoup de changements non commités antérieurs (autres
-chantiers). **Ne jamais faire `git reset --hard`, `git clean` ni `git stash`
-sans validation.** Ne pas toucher aux fichiers hors tâche. Les commits des
-sous-agents ne doivent contenir que les fichiers de leur tâche.
+## Chantier 2 — Résolveur ↔ Atelier par l’état (terminé)
 
-### Commandes utiles
+- Design : `docs/superpowers/specs/2026-12-19-resolver-atelier-design.md`
+- Plan : `docs/superpowers/plans/2026-12-19-resolver-atelier.md`
+- Exécution : subagent-driven ; revue finale et fix wave propres ; fusionné
+  dans `main` (`7ae9da6`), poussé sur GitHub.
+
+Ce qui est en place :
+- Identité canonique dans les descripteurs (`aliases`, `profile_of`) résolue
+  par `src/mnemosyne/source_identity.py` ; plus de table d’alias/suffixes ni
+  de Jaccard ; `source_family.py` supprimé.
+- Cycle de vie structuré des demandes de source
+  (`src/mnemosyne/resolver/source_requests.py`) : `open`, `pr_open`, `added`,
+  `covered`, `refused`, `no_access`, `abandoned`, `failed`, `cancelled` ;
+  colonnes `tasks.outcome`, `tasks.pr_url`, `tasks.ready_at` ; migration
+  `kv/source_requests_v2` qui ferme les anciennes demandes/missions legacy et
+  réarme les résolutions.
+- `catalog_search` rapporte un statut par source (`ok/empty/error/blocked/
+  skipped/timeout`) avec erreurs nettoyées/tronquées ; une source en erreur
+  n’est pas un trou de couverture.
+- `request_source` exige `verification_query` et accepte `profile_of` avec
+  `specialisation=true` + raison ; création mission+demande atomique.
+- `finish_source` est l’outil de fin obligatoire des missions de source
+  (agent codeur/navigateur) : issue structurée (`added` avec `pr_url` +
+  `verification`, `covered` avec source canonique, `refused`, `no_access`,
+  `abandoned`), PR uniquement pour `added` (dépôt GitHub configuré), aucun PR
+  d’abandon.
+- Transitions catalogue (`Catalog.sync()`) et GitHub (`refresh_pr_states` +
+  job heartbeat `source_requests`), indépendantes de `resolver.enabled` ;
+  CLI `mnemosyne resolve cancel-request <id> --reason TEXT`.
+- `ask_operator` est un finish tool non bloquant pour les 3 agents : la tâche
+  est garée (worker libre), les questions sont envoyées une par agent, la
+  réponse réveille la tâche ; échec définitif de livraison réveille aussi.
+- Board Observatoire structuré (issues, `pr_open` avec lien PR), prompts/docs
+  alignés, anciens classifieurs texte supprimés.
+- Migration : les demandes legacy `pending`/`running`/`review` sont
+  `cancelled` avec preuve, `done` → `added`/`abandoned`, missions liées
+  annulées.
+
+## Chantier 3 — Sessions navigateur/e-mail durables (à commencer)
+
+Rien n’est encore conçu pour ce chantier : commencer par un **audit** puis un
+**brainstorming** (ne pas coder avant design validé).
+
+Symptômes / périmètre à explorer :
+- sessions Chrome/CDP, cookies et logins (Gmail, comptes institutionnels) qui
+  ne survivent pas aux redémarrages/expirations ;
+- envoi d’e-mails par l’agent navigateur, suivi des réponses et boîte Gmail ;
+- `wait_for_email` / attente d’e-mail durable, reprise après crash ;
+- interaction avec `src/mnemosyne/browser/cookies.py`,
+  `src/mnemosyne/agents/browser_agent.py`, `src/mnemosyne/operator/telegram.py`,
+  `src/mnemosyne/operator/models.py`, `src/mnemosyne/heartbeat/jobs.py`,
+  `src/mnemosyne/db.py`, `src/mnemosyne/browser/`.
+- Docs utiles : `docs/EMAIL-WAIT.md`, `docs/OPERATEUR-TELEGRAM.md`,
+  `docs/CREDENTIALS.md`, `docs/VISION-ARCHIVIST.md`, `AGENTS.md`.
+
+## Règles de méthode
+
+- Utiliser `brainstorming` avant tout nouveau chantier ou changement de design.
+- Utiliser `writing-plans` avant d’implémenter.
+- Utiliser `subagent-driven-development` : implémenteur frais par tâche, revue
+  de tâche fraîche, revue finale de branche.
+- Utiliser `detect-rustines` pour les audits : distinguer rustine, workaround
+  assumé, résilience légitime, dette et faux positif.
+- Tests et `ruff` avant chaque commit. Ne pas déclarer terminé sans preuve.
+- Ne jamais mettre de secrets dans un message ou un commit : vault ou `.env`.
+- Ne pas faire `git reset --hard`, `git clean` ni `git stash` sans validation
+  de l’opérateur.
+
+## Commandes utiles
 
 ```bash
 PYTHONPATH=src .venv/bin/pytest -q
@@ -64,18 +119,6 @@ PYTHONPATH=src .venv/bin/pytest -q
 # recherche locale :
 curl -sS --noproxy '*' 'http://127.0.0.1:8090/search?q=Citro%C3%ABn&limit=3'
 ```
-
-## Règles de méthode
-
-- Utiliser `brainstorming` avant tout nouveau chantier ou changement de design.
-- Utiliser `writing-plans` avant d’implémenter.
-- Utiliser `subagent-driven-development` pour ce plan : un implémenteur frais
-  par tâche, une revue de tâche fraîche, puis une revue finale de branche.
-- Utiliser `detect-rustines` pour les audits : une rustine bloque/force/devine
-  ou répare après coup ; un signal contextuel n’est pas une rustine.
-- Le résolveur doit comprendre son travail (documents d’époque, trous de
-  couverture, demande de source) — ne pas ajouter de garde-fous artificiels.
-- Tests et `ruff` avant chaque commit. Ne pas déclarer terminé sans preuve.
 
 ## Modèles des sous-agents (décision opérateur 19/12)
 
