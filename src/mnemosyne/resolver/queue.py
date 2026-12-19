@@ -12,32 +12,6 @@ from typing import Any
 from mnemosyne.db import Database
 
 
-def catalog_inventory(config) -> list[dict[str, Any]]:
-    """Every declared source, so the resolver never asks for one it has.
-
-    Without this the resolver re-requested `gallica_bnf`, `wikimedia_commons`,
-    `ina_fr`… because a thin search looked like missing coverage.
-    """
-    from mnemosyne.catalog import Catalog
-    from mnemosyne.source_flags import active_flags, flag_summary
-
-    catalog = Catalog(config.sources_path, None)
-    flags = active_flags()
-    return [
-        {
-            "id": descriptor.id,
-            "name": descriptor.name,
-            "enabled": descriptor.enabled,
-            "temporary_flag": (
-                flag_summary(descriptor.id, flags[descriptor.id])
-                if descriptor.id in flags
-                else None
-            ),
-        }
-        for descriptor in catalog.load_descriptors()
-    ]
-
-
 def build_objective(
     segment_id: str,
     entry: dict[str, Any],

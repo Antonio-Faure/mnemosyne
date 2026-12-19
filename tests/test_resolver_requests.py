@@ -191,10 +191,11 @@ def test_cancel_cleanup_removes_resolver_requests(config):
     db = _db(config)
     try:
         resolver = db.enqueue_task("resolver", "illustrate a sentence")
-        db.create_resolver_request(resolver, source_id="a")
+        mission, _request_id = _source_mission(db, resolver, source_id="a")
         assert db.resolver_requests(resolver)
         db.delete_task_resolver_requests(resolver)
         assert db.resolver_requests(resolver) == []
+        assert db.get_task(mission) is not None
     finally:
         db.close()
 
@@ -279,124 +280,5 @@ def test_finalizer_leaves_non_source_tasks_untouched(config):
         assert status == "review"
         assert db.get_task(task_id)["outcome"] is None
         assert db.all_resolver_requests() == []
-    finally:
-        db.close()
-
-
-def test_reconcile_marks_late_source_done_and_wakes(config):
-    """A source that lands after the mission closed is reconciled and wakes."""
-    from mnemosyne.agents.supervisor import reconcile_resolver_requests
-
-    db = _db(config)
-    try:
-        resolver = db.enqueue_task("resolver", "illustrate a sentence")
-        db.set_task_status(resolver, "running", agent="resolver")
-        coder = db.enqueue_task("coder", "add source gallica")
-        db.create_resolver_request(
-            resolver,
-            source_id="gallica",
-            source_name="Gallica",
-            agent_task_id=coder,
-        )
-        db.complete_resolver_requests_for_agent_task(
-            coder, status="failed", note="PR non mergée"
-        )
-
-        assert reconcile_resolver_requests(config, db) == 1
-        request = db.resolver_requests(resolver)[0]
-        assert request["status"] == "done"
-        assert db.task_waiting_on_sources(resolver) is False
-        assert db.get_task(resolver)["ready_at"] is not None
-    finally:
-        db.close()
-
-
-def test_reconcile_ignores_bypass_ids(config):
-    """A browser/fetch workaround is never reconciled as an archive source."""
-    from mnemosyne.agents.supervisor import reconcile_resolver_requests
-
-    db = _db(config)
-    try:
-        resolver = db.enqueue_task("resolver", "illustrate a sentence")
-        coder = db.enqueue_task("coder", "browser workaround")
-        db.create_resolver_request(
-            resolver,
-            source_id="gallica_browser",
-            source_name="Gallica browser",
-            agent_task_id=coder,
-        )
-        db.complete_resolver_requests_for_agent_task(coder, status="failed")
-
-        assert reconcile_resolver_requests(config, db) == 0
-        assert db.resolver_requests(resolver)[0]["status"] == "failed"
-    finally:
-        db.close()
-
-
-def test_reconcile_marks_available_source_done_and_arms_the_resolver(config):
-    from mnemosyne.agents.supervisor import reconcile_resolver_requests
-
-    db = _db(config)
-    try:
-        resolver = db.enqueue_task("resolver", "illustrate a sentence")
-        db.set_task_status(resolver, "running", agent="resolver")
-        mission = db.enqueue_task("coder", "add source A")
-        db.create_resolver_request(
-            resolver, source_id="gallica", source_name="Gallica", agent_task_id=mission
-        )
-        db.complete_resolver_requests_for_agent_task(mission, status="failed")
-        assert db.resolver_requests(resolver)[0]["status"] == "failed"
-        assert reconcile_resolver_requests(config, db) == 1
-        request = db.resolver_requests(resolver)[0]
-        assert request["status"] == "done"
-        assert db.task_waiting_on_sources(resolver) is False
-        assert db.get_task(resolver)["ready_at"] is not None
-    finally:
-        db.close()
-
-
-def test_reconcile_matches_family_and_alias_but_not_bypass_ids(config):
-    db = _db(config)
-    try:
-        resolver = db.enqueue_task("resolver", "illustrate a sentence")
-        db.set_task_status(resolver, "running", agent="resolver")
-        db.create_resolver_request(
-            resolver, source_id="gallica_presse_fascicules", agent_task_id=None
-        )
-        db.create_resolver_request(
-            resolver, source_id="la_contemporaine", agent_task_id=None
-        )
-        db.create_resolver_request(
-            resolver, source_id="gallica_browser", agent_task_id=None
-        )
-        db.reconcile_resolver_requests({"gallica_presse", "la_contemporaine_argonnaute"})
-        statuses = {
-            row["source_id"]: row["status"] for row in db.resolver_requests(resolver)
-        }
-        assert statuses["gallica_presse_fascicules"] == "covered"
-        assert statuses["la_contemporaine"] == "done"
-        assert statuses["gallica_browser"] == "failed" or statuses["gallica_browser"] == "pending"
-    finally:
-        db.close()
-
-
-def test_reconcile_reclassifies_a_done_variant_as_covered(config):
-    db = _db(config)
-    try:
-        resolver = db.enqueue_task("resolver", "illustrate a sentence")
-        mission = db.enqueue_task("coder", "add a press profile")
-        db.create_resolver_request(
-            resolver,
-            source_id="gallica_presse_fascicules",
-            source_name="Gallica press profiles",
-            agent_task_id=mission,
-        )
-        db.complete_resolver_requests_for_agent_task(mission, status="done")
-        assert db.resolver_requests(resolver)[0]["status"] == "done"
-
-        db.reconcile_resolver_requests({"gallica_presse"})
-        request = db.resolver_requests(resolver)[0]
-        assert request["status"] == "covered"
-        assert "gallica_presse" in (request["note"] or "")
     finally:
         db.close()

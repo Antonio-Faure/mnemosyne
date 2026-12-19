@@ -1,21 +1,31 @@
 export type BoardId = "resolver" | "atelier";
 export type ColumnId = "queued" | "running" | "waiting" | "done" | "failed";
-export type WaitingType = "operator" | "sources" | "email" | "access";
+export type WaitingType = "operator" | "sources" | "email" | "message";
 
 export interface BoardWaiting {
   type: WaitingType;
   label: string;
   detail?: string;
+  pr_open?: boolean;
+  pr_url?: string | null;
+  pr_state?: string | null;
+  badge?: string | null;
 }
 
 export interface BoardMission {
   task_id: number | null;
+  request_id?: number | null;
   source_id?: string | null;
   status: string | null;
+  request_status?: string | null;
   column?: ColumnId | null;
   waiting_on?: WaitingType | null;
   outcome?: string | null;
   outcome_label?: string | null;
+  pr_url?: string | null;
+  pr_state?: string | null;
+  evidence?: Record<string, unknown> | null;
+  evidence_summary?: string | null;
   agent?: string | null;
 }
 
@@ -44,8 +54,10 @@ export interface BoardCard {
   waiting: BoardWaiting[];
   outcome: string | null;
   outcome_label: string | null;
-  triage?: "first" | "duplicate" | "slop" | null;
-  triage_reason?: string | null;
+  pr_url?: string | null;
+  pr_state?: string | null;
+  evidence?: Record<string, unknown> | null;
+  evidence_summary?: string | null;
   created_at: string;
   updated_at: string;
   request_count: number | null;
@@ -112,9 +124,9 @@ export const COLUMN_HINTS: Record<BoardId, Record<ColumnId, string>> = {
   atelier: {
     queued: "missions codeur/navigateur créées",
     running: "session codeur ou navigateur active",
-    waiting: "opérateur, e-mail ou accès",
+    waiting: "opérateur, e-mail ou sources",
     done: "missions traitées",
-    failed: "accès, technique, abandon",
+    failed: "échec ou annulation",
   },
 };
 
@@ -122,14 +134,14 @@ export const WAITING_LABELS: Record<WaitingType, string> = {
   operator: "Opérateur",
   sources: "Sources",
   email: "E-mail",
-  access: "Accès",
+  message: "Reprise",
 };
 
 export const WAITING_CLASSES: Record<WaitingType, string> = {
   operator: "border-amber-500/30 bg-amber-500/10 text-amber-300",
   sources: "border-pink-500/30 bg-pink-500/10 text-pink-300",
   email: "border-sky-500/30 bg-sky-500/10 text-sky-300",
-  access: "border-violet-500/30 bg-violet-500/10 text-violet-300",
+  message: "border-violet-500/30 bg-violet-500/10 text-violet-300",
 };
 
 export const OUTCOME_CLASSES: Record<string, string> = {
@@ -137,14 +149,14 @@ export const OUTCOME_CLASSES: Record<string, string> = {
   partial: "border-teal-500/30 bg-teal-500/10 text-teal-300",
   no_match: "border-slate-600 bg-slate-600/10 text-slate-400",
   ambiguous: "border-orange-500/30 bg-orange-500/10 text-orange-300",
-  source_added: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
-  already_covered: "border-teal-500/30 bg-teal-500/10 text-teal-300",
+  added: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+  covered: "border-teal-500/30 bg-teal-500/10 text-teal-300",
   refused: "border-slate-600 bg-slate-600/10 text-slate-400",
-  no_source: "border-slate-600 bg-slate-600/10 text-slate-400",
+  no_access: "border-rose-500/30 bg-rose-500/10 text-rose-300",
+  abandoned: "border-orange-500/30 bg-orange-500/10 text-orange-300",
+  failed: "border-rose-500/30 bg-rose-500/10 text-rose-300",
   technique: "border-rose-500/30 bg-rose-500/10 text-rose-300",
-  access_denied: "border-rose-500/30 bg-rose-500/10 text-rose-300",
   budget: "border-red-800/50 bg-red-900/20 text-red-300",
-  abandon: "border-orange-500/30 bg-orange-500/10 text-orange-300",
   cancelled: "border-slate-600 bg-slate-600/10 text-slate-400",
 };
 

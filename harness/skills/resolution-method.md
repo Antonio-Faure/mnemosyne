@@ -61,21 +61,19 @@ dans les mots-clés ni dans le score du juge**.
 
 ## 2. Sources — périmètre vide au départ
 
-Le périmètre commence **vide**. `catalog_inventory` liste les sources, mais
-aucune n'est interrogée tant que tu ne l'as pas choisie.
+Le périmètre commence **vide**. `catalog_inventory` expose le catalogue
+**canonique** : identifiant, alias et `profile_of` déclarés dans les
+descripteurs, état global (activée/désactivée), flag temporaire, santé
+(`state`, erreur), périmètre courant et types de documents. Aucune source
+n'est interrogée tant que tu ne l'as pas choisie avec `catalog_toggle`.
 
-Choisis 2 à 4 sources selon le type de document :
-
-- photos de presse : `gallica_agences_photos`, `europeana`,
-  `wikimedia_commons_photos` ;
-- pages de journal / coupures : `gallica` (presse), `europeana` ;
-- estampes, affiches, caricatures : `gallica_estampes_affiches`,
-  `paris_musees`, `met` ;
-- archives d'entreprises : `anmt` (seeds seulement), `la_contemporaine_argonnaute`.
-
-`catalog_toggle(source_ids=[...])` active ou désactive les sources pour cette
-session. Une source désactivée globalement ou temporairement flaggée ne peut
-pas être activée : ne la demande pas, choisis-en une autre.
+Choisis 2 à 4 sources selon le type de document attendu et les métadonnées du
+catalogue (sujet, période, lieu, type de document) — pas une liste figée
+d'identifiants. `catalog_toggle(source_ids=[...])` active ou désactive les
+sources pour cette session. Une source désactivée globalement ou
+temporairement flaggée ne peut pas être activée : ne la demande pas, choisis-en
+une autre. Un profil déclaré (`profile_of`) n'hérite ni de l'activation, ni du
+flag, ni de la santé de son parent : vérifie sa propre ligne.
 
 Une source est pertinente si elle détient plausiblement des images de **ce
 sujet, à cette date, dans ce lieu**, pas si elle contient des images en général.
@@ -84,10 +82,10 @@ sujet, à cette date, dans ce lieu**, pas si elle contient des images en génér
 
 Avant de juger, écris une liste de **3 à 12 mots-clés concrets** :
 
-- entités résolues : `André Citroën`, `Pierre Michelin`, `Lazard` ;
-- événement/action : `grève`, `démission`, `liquidation`, `conseil d'administration` ;
-- lieu : `Javel`, `Montlhéry`, `tribunal de commerce` ;
-- acteur collectif : `ouvriers`, `banquiers`.
+- entités résolues : personnes, entreprises, institutions nommées ;
+- événement/action : action, décision, crise ou fonction observée ;
+- lieu : ville, quartier, usine, tribunal ou adresse ;
+- acteur collectif : groupe social ou professionnel concerné.
 
 Pas de date dans les mots-clés : la date est une question séparée. Pas de type
 de document. Pas de mot-clé obligatoire : tout est additif.
@@ -123,6 +121,13 @@ modèle : dans la fenêtre → présente, hors fenêtre → absente, inconnue �
 n'élimine personne : les candidats suivants sont seulement sous le cutoff. Sans
 `keywords`, `catalog_search` rend des lignes brutes pour une exploration rapide ;
 le classement de référence est le mode juge.
+
+`catalog_search` rend aussi un **rapport par source** (`ok`, `empty`, `error`,
+`blocked`, `skipped`, `timeout`, nombre d'assets ou erreur). Une source en
+`error`, `timeout`, `blocked` ou `skipped` n'a **pas** répondu : ce n'est jamais
+« aucun résultat » ni une preuve de trou de couverture. Vérifie son état dans
+`catalog_inventory` ou réessaie. À l'inverse, une recherche dont les filtres de
+date ou de type vident les assets n'est pas une erreur de source.
 
 ## 4. Lire le classement
 
@@ -174,6 +179,11 @@ l'aperçu dans Telegram. Cite la description, la date, la source, les droits et
 l'URL exacte. Explique pourquoi c'est défendable, et ce que l'image ne montre
 pas.
 
+`ask_operator` **enregistre la question et arrête ton tour** : la tâche est
+garée sans occuper de worker (une seule question affichée à la fois par agent,
+sans timeout). La réponse de l'opérateur te réveille au tour suivant ; la
+validation liée à l'image est alors enregistrée.
+
 - **Valide** : appelle `record_result(match)` ou `record_result(partial)` pour
   figer le verdict, puis `finish`.
 - **Refuse** : choisis le candidat suivant de la shortlist, rappelle
@@ -183,7 +193,7 @@ pas.
   décide. Si l'ambiguïté est dans la phrase, termine en `ambiguous`.
 
 Pas d'auto-validation : `record_result(match|partial)` est refusé tant que la
-dernière review opérateur n'est pas `valide` **sur le même asset et la même
+dernière validation opérateur n'est pas `valide` **sur le même asset et la même
 URL**. Une question encore ouverte bloque aussi le verdict.
 
 Avant d'enregistrer un portrait, une usine générique, un logo ou une image
@@ -204,7 +214,9 @@ Si aucune image n'est défendable, reprends dans l'ordre :
    photo.
 3. **Couverture** : les meilleures sources du catalogue couvrent-elles
    réellement ce sujet, cette date, ce lieu ? Deux recherches de noms qui ne
-   renvoient que des livres/périodiques/portraits = trou de couverture.
+   renvoient que des livres/périodiques/portraits = trou de couverture. Mais
+   une source en `error`/`timeout`/`blocked`/`skipped` n'a pas conclu : ce
+   n'est pas un trou de couverture tant que son état n'a pas été vérifié.
 
 Ne demande pas une source avant d'avoir fait ce diagnostic. Ne demande jamais
 une source déjà au catalogue, déjà demandée, ou déjà refusée : utilise
@@ -216,7 +228,7 @@ passe avant tout enregistrement de repli :
 
 1. `source_search` pour nommer l'institution ou le fonds qui détient le document ;
 2. `probe_source` pour prouver un endpoint API/IIIF/recherche réel ;
-3. `request_source` une fois par source ;
+3. `request_source` une fois par source, avec `verification_query` ;
 4. `wait_for_sources` et arrêt du tour.
 
 Un portrait, une usine générique, un logo ou une image postérieure ne comble
@@ -268,18 +280,37 @@ ainsi à `record_illustration`.
 ## 9. Demander à l'Atelier, puis s'éteindre
 
 Pour chaque source réelle trouvée, appelle `request_source` **une fois** avec
-un `source_id` stable, un nom, une raison de couverture et une URL http(s)
-d'API, de documentation ou de portail (jamais une URL d'image). Si le
-diagnostic est un trou de couverture, cette étape fait partie du travail, même
-si un portrait ou une image générique est disponible.
+un `source_id` stable canonique, un nom, une raison de couverture, une URL
+http(s) d'API, de documentation ou de portail (jamais une URL d'image) et une
+`verification_query` **obligatoire** : une requête concrète qui doit ramener au
+moins un asset valide pour la phrase. Une source sans requête-témoin n'est pas
+une demande vérifiable.
 
-- Si la source est déjà au catalogue : `catalog_toggle` + `catalog_search`,
-  pas de demande.
+Pour une spécialisation réelle d'une source existante (profil de recherche
+distinct, ex. photo vs texte, estampe vs presse), déclare `profile_of=<parent>`
+avec `specialisation=true` et une justification de différence de profil dans
+`reason` ; sinon un identifiant proche d'une source existante est refusé.
+`catalog_inventory` te donne les identifiants canoniques et `profile_of` du
+catalogue. Si le diagnostic est un trou de couverture, cette étape fait partie
+du travail, même si un portrait ou une image générique est disponible.
+
+- Si la source est déjà au catalogue ou via un alias déclaré :
+  `catalog_toggle` sur son identifiant canonique + `catalog_search`, pas de
+  demande.
 - Si une autre résolution l'a déjà demandée : le tool te **lie** à la mission
   existante. N'en crée pas une deuxième ; appelle `wait_for_sources` et arrête
   ton tour.
-- Si la source a déjà été refusée/abandonnée : ne la redemande pas. Cherche une
-  autre source ou abstiens-toi.
+- Si la source a déjà une mission terminale : lis son statut structuré
+  (`added`, `covered`, `refused`, `no_access`, `abandoned`, `failed`,
+  `cancelled`) ; ne la redemande pas. `added` est au catalogue, `covered` est
+  couverte par une source canonique, les autres sont des impasses ou des
+  annulations. En cas de doute, cherche une autre source ou abstiens-toi.
+
+La mission de source se termine côté Atelier par `finish_source` avec une
+issue structurée (`added`, `covered`, `refused`, `no_access`, `abandoned`) et
+sa preuve ; une PR n'est ouverte que pour `added`, avec `pr_url` et
+vérification. Aucune PR n'est créée pour un refus, une absence d'accès, une
+couverture ou un abandon.
 
 Après les demandes, `wait_for_sources` et **arrête ton tour**. La résolution
 est parquée, sans coût. Le système la réveillera quand toutes les missions
@@ -287,14 +318,16 @@ liées seront terminales.
 
 ## 10. Réveil et reprise
 
-Au message `[SOURCES READY]`, lis les statuts :
+Au message `[SOURCES READY]`, lis les statuts structurés :
 
-- source ajoutée : reteste avec la meta API à jour ; le budget de recherche a
-  été remis à zéro ; reprends à l'étape 2 ou 3 selon ce qui a changé ;
-- source refusée ou échouée : ne la redemande pas ; cherche une alternative ou
-  abstiens-toi ;
-- source en review : la mission est terminale mais la source n'est pas encore
-  active ; ne force pas un match avec ce qui n'existe pas.
+- `added` : source ajoutée au catalogue ; reteste avec la meta API à jour ; le
+  budget de recherche a été remis à zéro ; reprends à l'étape 2 ou 3 selon ce
+  qui a changé ;
+- `pr_open` : la PR est en attente de merge puis de sync du catalogue ; la
+  résolution reste parquée, ne force pas un match avec ce qui n'existe pas ;
+- `covered` : une source canonique existante couvre la demande ; utilise-la ;
+- `refused`, `no_access`, `abandoned`, `failed`, `cancelled` : ne la redemande
+  pas ; cherche une alternative ou abstiens-toi.
 
 Le réveil est progressif : une résolution liée par tick. Ne présume pas que
 toutes les autres ont déjà été réveillées.
@@ -305,10 +338,11 @@ toutes les autres ont déjà été réveillées.
   Réserve 2 recherches pour le diagnostic ;
 - 4 `source_search`, 6 `probe_source`, 4 `web_research` ;
 - 5 aperçus read-only ;
-- 1 seule question opérateur ouverte à la fois.
+- 1 seule question opérateur ouverte à la fois (la tâche est garée, sans
+  bloquer le worker ; une seule question est affichée par agent).
 
-Les compteurs sont persistés et remis à zéro sur `[SOURCES READY]`. Ne brûle
-pas le budget sur des variantes du même nom.
+Les compteurs sont persistés et remis à zéro quand toutes les demandes liées
+sont terminales. Ne brûle pas le budget sur des variantes du même nom.
 
 ## Sortie finale
 

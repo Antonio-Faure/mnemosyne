@@ -73,7 +73,7 @@ const NEUTRAL_PALETTE = {
 function headerPalette(card: BoardCardModel) {
   if (
     card.status === "failed" ||
-    ["technique", "access_denied", "cancelled", "refused"].includes(
+    ["technique", "no_access", "failed", "cancelled", "refused"].includes(
       card.outcome ?? "",
     )
   ) {
@@ -112,21 +112,24 @@ function headerPalette(card: BoardCardModel) {
       icon: "border-violet-500/25 bg-violet-500/10 text-violet-300 ring-violet-500/20",
     };
   }
-  if (["match", "source_added"].includes(card.outcome ?? "")) {
+  if (["match", "added"].includes(card.outcome ?? "")) {
     return {
       line: "from-emerald-500/70 via-emerald-500/20 to-transparent",
       wash: "from-emerald-500/[0.08] via-transparent to-transparent",
       icon: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300 ring-emerald-500/20",
     };
   }
-  if (["partial", "already_covered"].includes(card.outcome ?? "")) {
+  if (["partial", "covered"].includes(card.outcome ?? "")) {
     return {
       line: "from-teal-500/70 via-teal-500/20 to-transparent",
       wash: "from-teal-500/[0.08] via-transparent to-transparent",
       icon: "border-teal-500/25 bg-teal-500/10 text-teal-300 ring-teal-500/20",
     };
   }
-  if (card.outcome === "ambiguous" || card.status === "waiting") {
+  if (
+    ["ambiguous", "abandoned"].includes(card.outcome ?? "") ||
+    card.status === "waiting"
+  ) {
     return {
       line: "from-amber-500/70 via-amber-500/20 to-transparent",
       wash: "from-amber-500/[0.08] via-transparent to-transparent",

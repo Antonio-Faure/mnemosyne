@@ -1,10 +1,11 @@
 import { memo } from "react";
 import {
   Boxes,
-  KeyRound,
+  GitPullRequest,
   Layers,
   Mail,
   PanelRight,
+  RotateCcw,
   ScanSearch,
   UserRound,
 } from "lucide-react";
@@ -23,30 +24,30 @@ function WaitingIcon({ type }: { type: WaitingType }) {
   if (type === "operator") return <UserRound size={12} />;
   if (type === "sources") return <Layers size={12} />;
   if (type === "email") return <Mail size={12} />;
-  return <KeyRound size={12} />;
+  return <RotateCcw size={12} />;
 }
 
 function outcomeText(outcome: string | null | undefined): string {
   switch (outcome) {
     case "match":
-    case "source_added":
+    case "added":
       return "text-emerald-300";
     case "partial":
-    case "already_covered":
+    case "covered":
       return "text-teal-300";
     case "ambiguous":
-    case "abandon":
+    case "abandoned":
       return "text-orange-300";
     case "technique":
-    case "access_denied":
+    case "no_access":
       return "text-rose-300";
+    case "failed":
     case "budget":
       return "text-red-300";
     case "cancelled":
       return "text-slate-300";
     case "no_match":
     case "refused":
-    case "no_source":
       return "text-slate-200";
     default:
       return "text-slate-400";
@@ -75,10 +76,10 @@ function MissionRow({ mission }: { mission: BoardMission }) {
     (mission.waiting_on
       ? mission.waiting_on === "email"
         ? "E-mail"
-        : mission.waiting_on === "access"
-          ? "Accès"
-          : mission.waiting_on === "operator"
-            ? "Opérateur"
+        : mission.waiting_on === "operator"
+          ? "Opérateur"
+          : mission.waiting_on === "message"
+            ? "Reprise"
             : "Sources"
       : STATUS_LABELS[mission.status ?? ""] ?? mission.status ?? "—");
   const tone = mission.outcome
@@ -206,6 +207,19 @@ export const BoardCard = memo(function BoardCard({
               >
                 <WaitingIcon type={item.type} />
                 {item.label}
+                {item.pr_open && item.pr_url ? (
+                  <a
+                    href={item.pr_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={(event) => event.stopPropagation()}
+                    onKeyDown={(event) => event.stopPropagation()}
+                    className="inline-flex items-center gap-0.5 underline decoration-dotted underline-offset-2 hover:text-pink-200"
+                  >
+                    <GitPullRequest size={11} />
+                    {item.badge ?? "PR en revue"}
+                  </a>
+                ) : null}
               </span>
             ))}
             {card.kind === "resolution" && (card.source_count ?? 0) > 0 ? (

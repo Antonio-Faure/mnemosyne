@@ -441,11 +441,10 @@ def _cmd_queue_cancel(args: argparse.Namespace) -> int:
         return 1
     db.set_task_status(args.task_id, "cancelled", note="annulée par l'opérateur")
     drop_session_cache(cfg, task)
-    from mnemosyne.agents.mailbox import Mailbox
-    from mnemosyne.agents.supervisor import _complete_resolver_dependencies
+    from mnemosyne.agents.supervisor import _finalize_source_mission
 
-    _complete_resolver_dependencies(
-        cfg, db, Mailbox(db), args.task_id, "failed", "annulée par l'opérateur"
+    _finalize_source_mission(
+        cfg, db, args.task_id, close_status="failed", note="annulée par l'opérateur"
     )
     db.delete_task_messages(args.task_id)
     db.delete_task_email_waits(args.task_id)

@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from mnemosyne.models import Job, JobState, SourceState
-from mnemosyne.source_family import source_alias, source_family
 from mnemosyne.util import ensure_dir, utcnow_iso
 
 #: Identifies THIS process incarnation in leases and job claims. Docker gives
@@ -840,48 +839,12 @@ class Database:
         return [json.loads(row["payload"]) for row in rows]
 
     # ── resolver source requests (resolver -> agent dependencies) ───────
-    def create_resolver_request(
-        self,
-        resolver_task_id: int,
-        *,
-        sentence_id: str | None = None,
-        source_id: str | None = None,
-        source_name: str | None = None,
-        agent_task_id: int | None = None,
-    ) -> int:
-        with self._lock:
-            cur = self._conn.execute(
-                """INSERT INTO resolver_requests
-                   (resolver_task_id, sentence_id, source_id, source_name,
-                    agent_task_id, status, created_at)
-                   VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
-                (
-                    resolver_task_id,
-                    sentence_id,
-                    source_id,
-                    source_name,
-                    agent_task_id,
-                    utcnow_iso(),
-                ),
-            )
-            self._conn.commit()
-            return int(cur.lastrowid)
-
     def resolver_requests(self, resolver_task_id: int) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM resolver_requests WHERE resolver_task_id = ? "
                 "ORDER BY id ASC",
                 (resolver_task_id,),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def open_resolver_requests(self) -> list[dict]:
-        """Every request still waiting on the agents, all sentences mixed."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM resolver_requests WHERE status IN "
-                "('pending', 'running', 'review', 'open', 'pr_open') ORDER BY id ASC"
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -914,141 +877,14 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM resolver_requests WHERE resolver_task_id = ? "
-                "AND status IN ('pending', 'running', 'review', 'open', 'pr_open') "
+                "AND status IN ('open', 'pr_open') "
                 "ORDER BY id ASC",
                 (resolver_task_id,),
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def annotate_resolver_requests_for_agent_task(
-        self,
-        agent_task_id: int,
-        *,
-        note: str | None = None,
-        status: str | None = None,
-    ) -> list[int]:
-        """Annotate (and optionally re-status) open requests for one agent task.
-
-        Used when a source mission is still in review: the request must stay
-        parked, not be reported as failed just because the PR is not merged yet.
-        """
-        if status is not None and status not in ("pending", "running", "review", "failed"):
-            raise ValueError("resolver request status must be pending, running, review or failed")
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT DISTINCT resolver_task_id FROM resolver_requests "
-                "WHERE agent_task_id = ? AND status IN ('pending', 'running', 'review')",
-                (agent_task_id,),
-            ).fetchall()
-            resolver_ids = [int(row["resolver_task_id"]) for row in rows]
-            sets: list[str] = []
-            params: list[Any] = []
-            if status is not None:
-                sets.append("status = ?")
-                params.append(status)
-            if note is not None:
-                sets.append("note = ?")
-                params.append(note)
-            if sets and resolver_ids:
-                params.append(agent_task_id)
-                self._conn.execute(
-                    f"UPDATE resolver_requests SET {', '.join(sets)} "
-                    "WHERE agent_task_id = ? AND status IN ('pending', 'running', 'review')",
-                    params,
-                )
-                self._conn.commit()
-        return resolver_ids
-
-    def reconcile_resolver_requests(self, available_sources: set[str]) -> list[int]:
-        """Repair source requests against the current catalog.
-
-        Two terminal outcomes are deliberately distinct:
-
-        - ``done``: the exact source id (or a true alias) is in the catalog;
-        - ``covered``: the requested id is a profile variant of a canonical
-          source already in the catalog (``gallica_presse_fascicules`` →
-          ``gallica_presse``). It must not be shown as a new source.
-
-        The pass also upgrades a previously covered/failed request to ``done``
-        when its exact source or alias lands later.
-        """
-        available = {str(item or "").strip().lower() for item in available_sources}
-        available.discard("")
-        if not available:
-            return []
-        changed: set[int] = set()
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, resolver_task_id, source_id, status FROM resolver_requests "
-                "WHERE status IN ('pending', 'running', 'review', 'failed', 'done')"
-            ).fetchall()
-            for row in rows:
-                source_id = str(row["source_id"] or "").strip().lower()
-                if not source_id:
-                    continue
-                if source_id.endswith(("_browser", "_fetch", "_proxy", "_mirror")):
-                    continue
-                alias = source_alias(source_id)
-                family = source_family(source_id)
-                if source_id in available:
-                    target = "done"
-                    canonical = source_id
-                elif alias != source_id and alias in available:
-                    target = "done"
-                    canonical = alias
-                elif family != alias and family in available:
-                    target = "covered"
-                    canonical = family
-                else:
-                    continue
-                if str(row["status"] or "") == target:
-                    continue
-                note = (
-                    f"source `{canonical}` disponible dans le catalogue"
-                    if target == "done"
-                    else (
-                        f"déjà couverte par `{canonical}` — utilise cette source, "
-                        "ne recrée pas de mission"
-                    )
-                )
-                self._conn.execute(
-                    "UPDATE resolver_requests SET status = ?, completed_at = ?, "
-                    "note = ? WHERE id = ?",
-                    (target, utcnow_iso(), note, int(row["id"])),
-                )
-                changed.add(int(row["resolver_task_id"]))
-            if changed:
-                self._conn.commit()
-        return sorted(changed)
-
     def task_waiting_on_sources(self, resolver_task_id: int) -> bool:
         return bool(self.pending_resolver_requests(resolver_task_id))
-
-    def complete_resolver_requests_for_agent_task(
-        self,
-        agent_task_id: int,
-        *,
-        status: str = "done",
-        note: str | None = None,
-    ) -> list[int]:
-        """Mark the requests tied to one agent task; return affected resolver ids."""
-        if status not in ("done", "failed", "review"):
-            raise ValueError("resolver request status must be done, failed or review")
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT DISTINCT resolver_task_id FROM resolver_requests "
-                "WHERE agent_task_id = ? AND status IN ('pending', 'running')",
-                (agent_task_id,),
-            ).fetchall()
-            resolver_ids = [int(row["resolver_task_id"]) for row in rows]
-            self._conn.execute(
-                """UPDATE resolver_requests
-                   SET status = ?, completed_at = ?, note = ?
-                   WHERE agent_task_id = ? AND status IN ('pending', 'running')""",
-                (status, utcnow_iso(), note, agent_task_id),
-            )
-            self._conn.commit()
-        return resolver_ids
 
     def delete_task_resolver_requests(self, task_id: int) -> int:
         with self._lock:

@@ -68,7 +68,7 @@ prompt ou une chaîne UI ; un concept = un terme.
   `src/mnemosyne/sources/__init__.py` + un test mocké dans `tests/`.
 - Normalise à la frontière du connecteur vers un résultat (`Asset`) ; ne fais
   jamais fuiter la forme brute d'une source.
-- Prends les connecteurs existants comme modèles (`gallica.py`, `wikidata.py`).
+- Prends les connecteurs existants comme modèles.
 - Lis `AGENTS.md`, `docs/ARCHITECTURE.md`, `docs/VISION-ARCHIVIST.md`.
 
 ## ACCÈS AUX IMAGES (pas de scraping)
@@ -97,6 +97,26 @@ prompt ou une chaîne UI ; un concept = un terme.
 `start_branch(<slug>)` → lire le code → écrire descripteur + connecteur + test →
 `run_lint` → `run_tests` → `commit` → `push` → `open_pr` →
 `finish(reason="bilan factuel", paths=[fichiers touchés])`.
+
+## MISSIONS DE SOURCE (`finish_source`)
+
+Si la mission est une demande de source (`kind=resolver_source`), la mission
+se termine **obligatoirement** par `finish_source` (outil de fin dédié). Le
+`finish` natif seul ne suffit pas : une mission de source fermée sans
+`finish_source` est marquée `failed` par le superviseur.
+
+- `outcome="added"` **uniquement** si tu livres une source utilisable
+  (descripteur `config/sources/<id>.yaml` + connecteur + test) : ouvre la PR et
+  fournis `pr_url` + `verification` (requête-témoin, nombre d'assets, un
+  exemple). Une PR n'est ouverte **que** pour `added`.
+- `outcome="covered"` : une source canonique existante couvre déjà la demande ;
+  fournis `canonical_source_id`.
+- `outcome="refused"` : refus de l'institution, de licence ou d'accès ;
+  `outcome="no_access"` : aucun endpoint/image utilisable ; `outcome="abandoned"` :
+  impasse technique documentée. **Aucune PR, aucune branche** pour ces issues
+  (pas de PR « abandon documenté »).
+- `summary` et `evidence` sont obligatoires pour toutes les issues ; la
+  `verification_query` reçue dans la mission est le critère de réussite.
 
 ## AUTRE AGENT & BOÎTE AUX LETTRES
 
@@ -131,9 +151,11 @@ irréversible ET sort du cadre écrit.
 payer, abandonne et dis-le dans ton `finish`.
 
 Pose une question courte avec 2 à 6 options (label court, description d'une
-ligne) ; l'opérateur peut aussi répondre librement. Une seule question à la
-fois. Le tool **attend la réponse** et te la renvoie dans le même tour : continue
-avec elle. Jamais de secret dans la question.
+ligne) ; l'opérateur peut aussi répondre librement. Une seule question affichée
+à la fois par agent. `ask_operator` enregistre la question et **met la tâche en
+pause** : la séance s'arrête, le worker est immédiatement libre, et la réponse
+de l'opérateur te réveille au tour suivant (sans timeout). Jamais de secret
+dans la question.
 
 ## BUDGET (le coût est quadratique : chaque étape renvoie tout le transcript)
 

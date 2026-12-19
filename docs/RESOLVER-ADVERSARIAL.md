@@ -77,12 +77,22 @@ pour maintenir le flux ; l'opérateur n'intervient que sur les verdicts.
 
 ### Réveil par une source
 
-Quand une mission de source liée à une `resolver_requests` se ferme, le
-superviseur vérifie que la source existe, est activée et n'est pas flaggée,
-marque la demande `done`/`failed`, puis **planifie** le réveil. Le réveil n'est
-pas posté à toutes les résolutions d'un coup : le job resolver en réveille
-**une par tick**, plus ancienne d'abord. Le résolveur reprend alors la phrase
-avec la meta API à jour et des budgets remis à zéro.
+Quand une mission de source se termine par `finish_source`, elle écrit son
+issue structurée dans `tasks.outcome` et fait passer chaque demande liée de
+`open` à `pr_open` (pour `added` avec `pr_url`) ou à son état terminal
+(`covered`, `refused`, `no_access`, `abandoned`). Un réveil (`tasks.ready_at`)
+est armé dès qu'une résolution n'a plus aucune demande `open`/`pr_open`. Le job
+resolver en réveille **une par tick**, plus ancienne d'abord, et poste le
+message `[SOURCES READY]` avec l'état structuré et la preuve de chaque demande.
+Le résolveur reprend alors la phrase avec la meta API à jour et des budgets
+remis à zéro.
+
+Une PR ouverte (`pr_open`) n'est **pas** un échec : `Catalog.sync()` la fait
+passer à `added` quand la source est réellement disponible dans le catalogue
+(activée, non flaggée). Le job `source_requests` interroge l'API GitHub pour
+détecter une PR fermée ou un merge sans descripteur/connecteur (→ `failed`),
+sans jamais faire de merge ni de `git pull` automatique. L'opérateur peut
+annuler une demande active avec la commande CLI dédiée (→ `cancelled`).
 
 ## Agent resolver
 
@@ -91,18 +101,18 @@ propres :
 
 | Outil | Rôle |
 |---|---|
-| `catalog_inventory()` | liste toutes les sources avec état global, **état de santé**, présence dans le périmètre, accès, tags, **types de documents** et contexte (institution, pays, licence, notes) |
+| `catalog_inventory()` | liste toutes les sources avec leur **identité canonique** (id, alias déclarés, `profile_of`), état global, flag temporaire, santé, périmètre, tags, types de documents et contexte ; plus les demandes de source avec `status`, `pr_url`, `pr_state` et `evidence` |
 | `catalog_toggle(source_ids)` | bascule l'état des sources **pour cette session** (active ↔ inactive), plusieurs d'un coup ; le périmètre démarre **vide**, une source désactivée globalement ne peut pas être activée |
 | `source_search(query, limit)` | cherche sur le web une **source** (archive, musée, API/IIIF) qui couvre un trou de couverture ; **jamais une image**, **4 recherches max**. TinySearch (repli Bing) → déduplication par domaine → classement par type d'institution → **triage par le modèle de décision** (seules les négatives franches sont écartées ; incertain = conservé/marqué, minimum 3 pistes). À vérifier avec `probe_source` |
 | `probe_source(url)` | inspecte un endpoint candidat (HTTP, content-type, clés JSON, signal IIIF, formulaire de recherche) avec la session Chrome sur 403 ; **6 max**, ne télécharge jamais une image |
 | `web_research(query, limit)` | cherche le **contexte historique** (personne, date, lieu, technologie, histoire de l'usine) en texte ; **jamais une image ni une source**, **4 recherches max**. TinySearch/TinyFetch (repli Bing/fetch simple) → triage par le modèle de décision ; extraits de pages bornés |
-| `catalog_search(query, brief, keywords, date_from, date_to, document_type, limit)` | interroge la meta API **dans le périmètre courant**. La fenêtre de dates est poussée aux connecteurs qui la supportent (Gallica `dc.date`) puis re-filtrée. Sans `keywords` : lignes brutes. Avec `keywords` + `brief` : fait noter **chaque description** par le juge (Perplexity Decider) sur 3-12 mots-clés, puis rend le **top 30** classé `x/X`. Le juge ne voit pas les images, n'élimine personne ; sans clé OpenRouter, retour brut avec avertissement. **6 recherches max par session**. |
+| `catalog_search(query, brief, keywords, date_from, date_to, document_type, limit)` | interroge la meta API **dans le périmètre courant** et rapporte un **état par source** (`ok`, `empty`, `error`, `blocked`, `skipped`, `timeout`) : une source en erreur n'est pas un trou de couverture. La fenêtre de dates est poussée aux connecteurs qui la supportent puis re-filtrée. Sans `keywords` : lignes brutes. Avec `keywords` + `brief` : fait noter **chaque description** par le juge (Perplexity Decider) sur 3-12 mots-clés, puis rend le **top 30** classé `x/X`. Le juge ne voit pas les images, n'élimine personne ; sans clé OpenRouter, retour brut avec avertissement. **6 recherches max par session**. |
 | `preview_candidate(asset_id)` | affiche l'image réelle, dimensions/poids, **source, année, licence, droits**, **sans écrire** ; budget `resolver.max_previews` |
 | `record_illustration(...)` | enregistre une **illustration provisoire** après inspection (lien, dimensions, unicité **+ doublon perceptuel dHash**) et renvoie l'aperçu ; le verdict final reste à `record_result` |
 | `record_result(status, asset_id, evidence)` | enregistre le verdict final : `no_match`/`ambiguous` directement ; `match`/`partial` **seulement après une review opérateur `valide` sur le même asset/URL** |
-| `request_source(source, reason, api_url)` | enqueue une mission de source, ou **lie** la résolution à la mission déjà ouverte pour la même source ; une **URL d'API/docs/portail http(s) est obligatoire** |
-| `wait_for_sources()` | parke la session resolver jusqu'à complétion |
-| `ask_operator` | demande la validation humaine (Telegram/CLI) ; `image_url` envoie l'aperçu du candidat |
+| `request_source(source_id, source_name, reason, api_url, verification_query, profile_of?, specialisation?)` | enqueue une mission de source et sa demande dans **une transaction**, ou **lie** la résolution à la mission active pour la même identité canonique ; une **URL d'API/docs/portail http(s)** et une **`verification_query`** (requête-témoin) sont obligatoires ; `profile_of` (+ `specialisation=true` + justification) pour un profil distinct |
+| `wait_for_sources()` | outil de fin : parque la session resolver jusqu'à ce qu'aucune demande liée ne soit `open`/`pr_open` |
+| `ask_operator` | question de validation humaine (Telegram/CLI) ; outil de fin qui **gare la tâche** sans occuper le worker, une seule question affichée par agent ; `image_url` envoie l'aperçu du candidat |
 | `video_context(before, after)` | résumé global, plan et fenêtre plus large autour de la phrase |
 | `search_transcript(query)` | retrouve un terme, un lieu ou une personne dans la transcription |
 | `read_transcript(start_s, end_s)` | lit la transcription entre deux timecodes |
@@ -235,26 +245,32 @@ dans la transcription. La transcription est un **contexte**, jamais une preuve
 de provenance pour l'image.
 
 Comme les autres agents, il peut poser une question à l'opérateur (`ask_operator`) :
-questionnaire à boutons + réponse libre, attaché à sa session resolver. La
-réponse le réveille au tick suivant. Il n'a **pas** `wait_for_email` : l'email
-est le domaine du navigateur.
+questionnaire à boutons + réponse libre, attaché à sa session resolver. L'outil
+enregistre la question et met la tâche en pause ; la réponse de l'opérateur
+réveille la tâche au tick suivant (une seule question affichée à la fois par
+agent, sans timeout). Il n'a **pas** `wait_for_email` : l'email est le domaine
+du navigateur.
 
 
 ## Demandes de sources et réveil
 
 ```text
 resolver task (sentence)
-  └─ request_source("kbr.be")
-       ├─ aucune demande ouverte : agent task (coder/browser) : ajouter la source
-       └─ demande déjà ouverte : lien vers la même mission (agent_task_id)
-            └─ à la fermeture : resolver_requests.status = done/failed
-                 └─ si toutes les demandes sont terminales :
-                      _ready_to_wake = true
-                      job resolver : un réveil par tick, plus ancien d'abord
-                      next_task() réveille la session resolver
+  └─ request_source(source_id, verification_query=...)
+       ├─ aucune demande active : agent task (coder/browser) + demande `open` (transaction)
+       └─ demande active déjà ouverte : lien vers la même mission (agent_task_id)
+            └─ finish_source(outcome=..., evidence=..., pr_url?, verification?)
+                 ├─ added + PR : demande `pr_open` (pr_url, pr_state=open)
+                 ├─ covered/refused/no_access/abandoned : demande terminale
+                 └─ sans finish_source : mission et demande `failed` (preuve)
+                      └─ si toutes les demandes de la résolution sont terminales :
+                           tasks.ready_at posé, budgets réinitialisés
+                           job resolver : un [SOURCES READY] par tick, plus ancien d'abord
+                           Catalog.sync() : pr_open → added quand la source est disponible
+                           job source_requests : PR fermée/merge sans descripteur → failed
 ```
 
-Table `resolver_requests` :
+Table `resolver_requests` (migration additive, états finis) :
 
 ```sql
 resolver_requests (
@@ -264,34 +280,52 @@ resolver_requests (
   source_id TEXT,
   source_name TEXT,
   agent_task_id INTEGER,
-  status TEXT,              -- pending|running|done|failed
+  status TEXT,              -- open|pr_open|added|covered|refused|no_access|abandoned|failed|cancelled
   created_at TEXT,
   completed_at TEXT,
-  note TEXT
+  note TEXT,
+  requested_source_id TEXT,
+  profile_of TEXT,
+  api_url TEXT,
+  verification_query TEXT,
+  pr_url TEXT,
+  pr_state TEXT,            -- open|merged|closed|null
+  evidence TEXT,            -- JSON court : summary, evidence, verification, canonical_source_id, pr_url
+  closed_by TEXT
 )
 ```
 
-- `request_source` crée la mission de source et la ligne `resolver_requests`.
-  Il exige une **URL d'API/docs/portail http(s)**, jamais une URL d'image ni
-  un réseau social ; `probe_source` sert à l'inspecter (statut, content-type,
-  IIIF/API, exemple) avant la demande. Pas de limite au nombre de demandes ;
-  une source refusée/abandonnée n'est pas redemandée.
-  Si une autre résolution a déjà une demande ouverte pour la même source, il
-  crée seulement une ligne liée au même `agent_task_id` : une mission sert N
-  résolutions.
-- Une source déjà refusée/abandonnée (`failed`) n'est pas redemandée.
-- Le supervisor, à la fermeture d'une tâche agent, vérifie la source
-  (existence, `enabled`, flag temporaire), marque la demande `done`/`failed`.
-- Quand toutes les demandes d'une session resolver sont terminales, il pose
-  `_ready_to_wake` ; le job resolver poste `[SOURCES READY]` à une résolution
-  par tick, plus ancienne d'abord.
-- Pendant l'attente, `next_task()` parke la session resolver (zéro token,
-  file non bloquée). Contrairement à `ask_operator`, qui attend la réponse
-  dans le même tour, une demande de source parque la session.
-- Une question `ask_operator` ouverte est prioritaire : même si un
-  `[SOURCES READY]` arrive entre-temps, la tâche reste parkée jusqu'à la
-  réponse, puis reprend avec les deux messages. Le redémarrage du conteneur ne
-  perd ni la question ni le message Telegram.
+- `request_source` crée la mission de source et la ligne `resolver_requests`
+  dans **une seule transaction** (ou lie la résolution à la mission active
+  existante) : une mission sert N résolutions, une seule mission active par
+  identité canonique. Il exige une **URL d'API/docs/portail http(s)**, jamais
+  une URL d'image ni un réseau social, et une **`verification_query`** concrète.
+  `probe_source` sert à inspecter l'endpoint avant la demande.
+- La mission de source est une tâche `resolver_source` avec un payload
+  structuré : `source_id` canonique, `profile_of`, `api_url`, `reason`,
+  `verification_query`, `sentence_id`. Elle se termine obligatoirement par
+  `finish_source` (`added`, `covered`, `refused`, `no_access`, `abandoned`).
+  `added` exige `pr_url` + `verification` ; `covered` exige
+  `canonical_source_id` ; aucune PR n'est ouverte pour les autres issues.
+- Seuls `open` et `pr_open` sont actifs : `next_task()` parke la résolution
+  résolveur pendant l'attente (zéro token, file non bloquée). Une demande
+  terminale ne se rouvre jamais ; une source déjà refusée/abandonnée n'est pas
+  redemandée et une mission terminale n'est pas un retry.
+- La transition `pr_open → added` est événementielle : `Catalog.sync()` appelle
+  `apply_catalog_sources` (source activée et non flaggée). Une PR mergée reste
+  `pr_open` avec `pr_state=merged` jusqu'à ce que le checkout local soit mis à
+  jour et synchronisé ; aucun `git pull` automatique.
+- Le job `source_requests` vérifie les PR `pr_open` via l'API GitHub : PR
+  fermée sans merge ou merge sans descripteur `config/sources/<id>.yaml` ni
+  connecteur enregistré → `failed` avec preuve ; erreur réseau → état inchangé.
+- La commande `mnemosyne resolve cancel-request <id> --reason ...` annule une
+  demande `open`/`pr_open` (`cancelled`, acteur et preuve enregistrés) et
+  réveille la résolution si elle n'a plus de demande active.
+- Une question `ask_operator` ouverte est prioritaire pour le stationnement :
+  même si un `[SOURCES READY]` arrive entre-temps, la tâche reste garée jusqu'à
+  la réponse puis reprend avec les deux messages. Le redémarrage du conteneur
+  ne perd ni la question ni le message Telegram. Il n'y a plus de boucle de
+  réconciliation périodique ni de drapeau de réveil dans le payload JSON.
 
 ## Vérification humaine / anti-triche
 

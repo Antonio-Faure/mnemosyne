@@ -1,101 +1,111 @@
-# Triage des demandes de source (Atelier)
+# Demandes de source — cycle de vie structuré (Atelier)
 
-> **30/11/2026 — filtre retiré du board.** Le bandeau `Triage`, les badges de
-> carte et les compteurs ne sont plus affichés. Les **57 slops** et **18
-> doublons** ont été archivés (`status = archived`, historique conservé en
-> base) : le board L'Atelier ne garde que les **26 premières demandes**. Le
-> classement reste calculé côté API pour d'éventuels scripts de nettoyage, mais
-> n'est plus exposé dans l'interface.
-
-> Décision : **une source = une seule mission**. Une mission terminée n'est pas
-> un retry ; une PR en revue n'est pas une source absente.
+> Remplace l'ancien triage textuel par mots-clés : il n'y a plus de `triage`
+> sur les cartes, ni de table d'alias statique, ni de passe de réconciliation
+> dans le handler du Résolveur. L'état d'une demande est une donnée en base
+> (`resolver_requests.status`, `tasks.outcome`), affichée telle quelle par le
+> board.
 
 ## Deux niveaux à ne pas confondre
 
 - **Résolution** : tâche du Résolveur (`task:<id>`, agent `resolver`). Elle peut
-  demander une source.
+  demander une ou plusieurs sources.
 - **Mission de source** : tâche de L'Atelier (`task:<id>`, agent `coder` ou
   `browser`). C'est l'exécution de la demande : descripteur, connecteur, tests,
-  PR.
+  PR ou constat d'impasse.
 
 Une résolution peut lister plusieurs missions demandées ; une mission peut
 couvrir plusieurs résolutions. Une même mission n'est jamais dupliquée pour le
-même `source_id`.
+même identifiant canonique : `request_source` crée mission + demande dans une
+seule transaction, ou lie la résolution à la mission active existante.
 
-## Catégories du triage
+## Identité canonique
 
-Le board **L'Atelier** expose un filtre `Triage` et un marqueur sur chaque
-carte :
+L'identité d'une source vient des descripteurs du catalogue, résolue par
+`source_identity` : identifiant canonique, `aliases` déclarés et
+`profile_of` éventuel. Aucune table d'alias codée en dur, aucune similarité de
+noms et aucune lecture de note ne servent de vérité.
 
-| Catégorie | Définition |
+- Un identifiant de contournement (`_browser`, `_fetch`, `_proxy`, `_mirror`)
+  est refusé.
+- Une source déjà au catalogue ou un alias déclaré est refusé par
+  `request_source` avec l'identifiant canonique et la commande `catalog_toggle`.
+- Un profil (`profile_of`) exige `specialisation=true` et une justification de
+  différence de profil dans `reason` ; il n'hérite ni de l'activation, ni d'un
+  flag, ni de la santé de son parent.
+
+## États finis
+
+`resolver_requests.status` et `tasks.outcome` partagent ce vocabulaire :
+
+| Statut | Signification |
 |---|---|
-| **1re demande** | première mission connue pour ce `source_id` (alias connus résolus) |
-| **Doublon** | mission créée alors qu'une mission existait déjà pour le même `source_id` |
-| **Slop** | tâche qui n'est pas une demande de source (`connect`, technique, warmup exclu), `source_id` absent, ou identifiant de contournement (`_browser`, `_fetch`, `_proxy`, `_mirror`) |
+| `open` | mission active, demande en attente de l'Atelier |
+| `pr_open` | mission `added` a ouvert une PR, en attente de merge puis de `Catalog.sync()` |
+| `added` | source présente, activée et non flaggée dans le catalogue |
+| `covered` | une source canonique existante couvre déjà la demande |
+| `refused` | refus de l'institution, de licence ou d'accès |
+| `no_access` | aucun endpoint/image utilisable ou accès bloqué |
+| `abandoned` | impasse technique documentée, sans source livrée |
+| `failed` | échec technique de la mission ou PR fermée/inutile |
+| `cancelled` | annulation explicite (opérateur ou résolution) |
 
-Instantané du 29/11/2026 : **101 cartes**, `26` premières demandes, `18`
-doublons, `57` slop. Les warmups navigateur ne sont pas des missions de
-L'Atelier et sont exclus du board. **Après le nettoyage du 30/11 : 26 cartes**,
-toutes des premières demandes ; les 75 autres sont archivées.
+Seuls `open` et `pr_open` sont actifs : `task_waiting_on_sources` ne considère
+que ces deux états. Tous les autres sont terminaux et ne se rouvrent jamais
+automatiquement.
 
-Exemples de doublons récents :
+## Transitions
 
-- `gallica_presse_articles` : #565 (première), #572 et #574 (doublons) ;
-- `gallica_presse_fascicules` : #566 (première), #570, #571 et #573 (doublons) ;
-  ces ébauches ont été remplacées par l'unique `gallica_presse` (#199), page-level.
-- `citroen_heritage` / `conservatoire_citroen` : alias du même fonds Terre
-  Blanche, donc doublons ;
-- `la_contemporaine` : alias de `la_contemporaine_argonnaute`.
+- `open` → `pr_open` sur `finish_source(outcome="added")` avec `pr_url` ;
+- `open` → `added|covered|refused|no_access|abandoned` sur `finish_source` ;
+- `open` → `failed` sur échec technique de mission, ou fermeture d'une mission
+  de source sans `finish_source` (le superviseur écrit une preuve) ;
+- `open` → `cancelled` sur annulation explicite (`mnemosyne resolve cancel-request`) ;
+- `pr_open` → `added` quand `Catalog.sync()` voit la source disponible
+  (activée et non flaggée) — jamais de `git pull` automatique ;
+- `pr_open` → `failed` si la PR est fermée sans merge ou si l'API GitHub montre
+  qu'une PR mergée ne touche aucun descripteur `config/sources/<id>.yaml` ni
+  aucun connecteur enregistré ;
+- une PR mergée qui contient bien le descripteur reste `pr_open` avec
+  `pr_state=merged` jusqu'au sync du catalogue local.
 
-## Règles appliquées au Résolveur
+Chaque demande porte `pr_url`, `pr_state` (`open`, `merged`, `closed` ou
+`null`), `evidence` (JSON court : résumé, preuve, vérification, source
+canonique, PR), `closed_by` et `completed_at`. La mission porte aussi
+`tasks.outcome` et `tasks.pr_url`.
 
-- `catalog_inventory` liste le catalogue **et** les demandes récentes de
-  L'Atelier (source, mission, statut, doublons).
-- Source déjà au catalogue : `catalog_toggle` puis `catalog_search` ; jamais
-  `request_source`.
-- `request_source` refuse un `source_id` qui a déjà une mission, **même avec
-  `specialisation=true`**.
-- Mission ouverte : le résolveur est lié à la mission existante et attend
-  `wait_for_sources`.
-- Mission terminale : le message donne le statut et la note. `done` sans source
-  au catalogue = PR en revue/merge en attente ; `failed`/`cancelled` = abandon.
-- `specialisation=true` reste réservé à un **profil réellement différent**
-  (photo vs texte, estampe vs presse) sous un autre `source_id`, avec une
-  justification dans `reason`.
-- Les variantes `_browser`, `_fetch`, `_proxy`, `_mirror` sont refusées.
+## Board Observatoire
 
-## Fichiers
+Le board lit uniquement les données structurées (`tasks.outcome`,
+`tasks.pr_url`, `resolver_requests.status/pr_url/pr_state/evidence`) :
 
-- `src/mnemosyne/source_family.py` : alias et familles de sources.
-- `src/mnemosyne/observatory/board.py` : calcul du triage.
-- `src/mnemosyne/resolver/agent.py` : garde `request_source` et section
-  « Demandes de source (Atelier) » dans `catalog_inventory`.
-- `agents/resolver.md` : consignes Atelier.
-- `web/src/components/BoardView.tsx` et `BoardCard.tsx` : filtre et libellés.
-- `tests/test_source_family.py`, `tests/test_observatory_board.py`,
-  `tests/test_resolver_agent.py`.
+- `open` et `pr_open` s'affichent comme attente **Sources** ; `pr_open` porte
+  un badge distinct « PR en revue » avec le lien de la PR ;
+- les issues terminales sont libellées : Source ajoutée, Déjà couverte,
+  Refusée, Sans accès, Abandonnée, Échec, Annulé ;
+- les warmups navigateur et les tâches archivées sont exclus ;
+- aucune note libre n'est relue pour deviner une issue.
 
-## PR en revue et merge tardif
+## Prompts et outillage
 
-Une mission de source qui se termine en `review` (PR ouverte, pas encore
-mergée) ne doit **pas** transformer la demande en `failed` : le résolveur
-resterait bloqué sur un échec définitif alors que la source arrive plus tard.
+- `agents/resolver.md`, `harness/skills/resolution-method.md`,
+  `harness/skills/source-discovery.md` : `catalog_inventory` expose
+  l'identité/état des sources ; `request_source` exige `verification_query` et
+  `profile_of` pour une spécialisation ; `catalog_search` distingue `ok`,
+  `empty`, `error`, `blocked`, `skipped` et `timeout` par source — une erreur
+  n'est pas un trou de couverture.
+- `agents/coder.md`, `agents/browser.md` : toute mission de source se termine
+  obligatoirement par `finish_source` ; une PR n'est ouverte que pour `added`
+  (avec `pr_url` et `verification`), jamais pour `covered`, `refused`,
+  `no_access` ou `abandoned`.
+- `ask_operator` enregistre la question et gare la tâche : le worker est
+  immédiatement libre, une seule question est affichée par agent, et la réponse
+  réveille la tâche sans timeout.
 
-- `review` → demande `review` : le résolveur reste parqué ;
-- `done` avec une note de PR non mergée → demande `review` aussi ;
-- `done` sans source et sans PR → `failed` ;
-- une passe de réconciliation tourne dans la boucle resolver (au plus une fois
-  par minute) :
-  - source exacte ou **vrai alias** (`la_contemporaine`,
-    `paris_en_images`) → `done` ;
-  - **variante de profil** (`gallica_presse_articles`, `_fascicules`,
-    `_images_items`, `_photos`…) → `covered` : la famille canonique
-    (`gallica_presse`) est utilisable, mais la variante n'est pas une nouvelle
-    source ;
-  - la résolution liée est réarmée quand toutes ses demandes sont terminales ;
-- les identifiants de contournement (`_browser`, `_fetch`, `_proxy`,
-  `_mirror`) ne sont jamais réconciliés comme source.
+## Migration des données legacy
 
-Le board affiche donc `Source ajoutée` pour une source exacte ou un vrai alias,
-`Déjà couverte` pour une variante de famille, `À revoir` pour une PR en attente,
-et `Sans source` seulement pour une absence réelle.
+Au démarrage, la migration `source_requests_v2` (marqueur `kv`) convertit les
+anciens états une seule fois : `pending`/`running`/`review` → `cancelled`,
+`done` → `added` si la source est disponible dans le catalogue, sinon
+`abandoned` ; `covered` et `failed` restent inchangés. Les résolutions liées
+sont réarmées via `tasks.ready_at`.

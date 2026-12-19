@@ -248,7 +248,7 @@ def link_existing_mission(
     return request_id
 
 
-def _apply_mission_outcome(
+def _apply_outcome(
     db: Database,
     agent_task_id: int,
     *,
@@ -322,7 +322,7 @@ def record_mission_outcome(
     outcome (and ``added`` without a PR) is terminal. Returns the resolver ids
     armed for wake-up because they have no active request left.
     """
-    return _apply_mission_outcome(
+    return _apply_outcome(
         db,
         agent_task_id,
         outcome=outcome,
@@ -338,7 +338,7 @@ def mark_mission_failed(
     db: Database, agent_task_id: int, reason: str
 ) -> list[int]:
     """Mark a mission and its active requests failed; return armed resolvers."""
-    return _apply_mission_outcome(
+    return _apply_outcome(
         db,
         agent_task_id,
         outcome="failed",

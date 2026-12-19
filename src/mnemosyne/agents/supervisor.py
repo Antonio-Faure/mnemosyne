@@ -501,53 +501,6 @@ def _finalize_source_mission(
     return "failed"
 
 
-def _complete_resolver_dependencies(
-    config: Config,
-    db: Database,
-    mailbox: Mailbox,
-    task_id: int,
-    status: str,
-    note: str | None,
-) -> str:
-    """Legacy entry point used by the CLI cancel path until Task 6/8 cleanup."""
-    del mailbox  # kept in the signature for existing callers
-    return _finalize_source_mission(
-        config, db, task_id, close_status=status, note=note
-    )
-
-
-def reconcile_resolver_requests(config: Config, db: Database) -> int:
-    """Repair source requests whose source has since appeared in the catalog.
-
-    This is the late-merge safety net: a PR can land after the mission closed
-    or while a review request was parked. We flip those requests to ``done``
-    and make the linked resolution ready for the next resolver tick.
-    """
-    from mnemosyne.catalog import Catalog
-    from mnemosyne.source_flags import active_flags
-
-    catalog = Catalog(config.sources_path, db)
-    descriptors = {descriptor.id: descriptor for descriptor in catalog.load_descriptors()}
-    flagged = active_flags()
-    available = {
-        source_id
-        for source_id, descriptor in descriptors.items()
-        if descriptor.enabled and source_id not in flagged
-    }
-    if not available:
-        return 0
-    resolver_ids = db.reconcile_resolver_requests(available)
-    for resolver_id in resolver_ids:
-        if db.task_waiting_on_sources(resolver_id):
-            continue
-        resolver = db.get_task(resolver_id)
-        if resolver is None or resolver.get("status") != "running":
-            continue
-        db.reset_resolver_budgets(resolver_id)
-        db.set_resolver_ready(resolver_id)
-    return len(resolver_ids)
-
-
 def _request_evidence_summary(request: dict) -> str:
     raw = request.get("evidence")
     try:

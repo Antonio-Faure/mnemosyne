@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from mnemosyne.db import Database
 from mnemosyne.observatory.board import build_board
+from mnemosyne.resolver.source_requests import (
+    create_source_mission,
+    record_mission_outcome,
+)
 
 
 def _db(config) -> Database:
@@ -39,6 +46,26 @@ def _mission(db: Database, source: str) -> int:
     )
 
 
+def _source_mission(
+    db: Database,
+    resolver: int,
+    source_id: str,
+    *,
+    agent: str = "coder",
+) -> tuple[int, int]:
+    return create_source_mission(
+        db,
+        resolver_task_id=resolver,
+        sentence_id="yt_v_1",
+        source_id=source_id,
+        source_name=source_id.replace("_", " ").title(),
+        verification_query='"Citroën" 1933',
+        reason="photos d'usine en 1933",
+        agent=agent,
+        objective=f"Intégrer {source_id}",
+    )
+
+
 def test_resolver_board_columns_outcomes_and_dependencies(config):
     db = _db(config)
     try:
@@ -53,30 +80,13 @@ def test_resolver_board_columns_outcomes_and_dependencies(config):
         )
         waiting_sources = _resolver_task(db, "Une phrase sans source.", "yt_v_4")
         db.set_task_status(waiting_sources, "running", agent="resolver")
-
-        mission_wait = _mission(db, "musee_x")
+        mission_wait, _ = _source_mission(
+            db, waiting_sources, "musee_x", agent="browser"
+        )
         db.set_task_status(mission_wait, "running", agent="browser")
         db.create_email_wait(
             mission_wait, "browser", subject_contains="accès", reason="attente accès"
         )
-        mission_done = _mission(db, "archive_y")
-        db.set_task_status(mission_done, "done", agent="coder", note="Source ajoutée.")
-
-        db.create_resolver_request(
-            waiting_sources,
-            sentence_id="yt_v_4",
-            source_id="musee_x",
-            source_name="Musée X",
-            agent_task_id=mission_wait,
-        )
-        db.create_resolver_request(
-            waiting_sources,
-            sentence_id="yt_v_4",
-            source_id="archive_y",
-            source_name="Archive Y",
-            agent_task_id=mission_done,
-        )
-        db.complete_resolver_requests_for_agent_task(mission_done, status="done")
 
         done = _resolver_task(db, "Une phrase trouvée.", "yt_v_5")
         db.set_task_status(done, "done", agent="resolver")
@@ -101,12 +111,13 @@ def test_resolver_board_columns_outcomes_and_dependencies(config):
         assert cards[queued]["column"] == "queued"
         assert cards[waiting_operator]["waiting_on"] == "operator"
         assert cards[waiting_sources]["waiting_on"] == "sources"
-        assert cards[waiting_sources]["source_count"] == 2
+        assert cards[waiting_sources]["source_count"] == 1
         assert "mission #" in cards[waiting_sources]["waiting"][0]["detail"]
         assert "e-mail" in cards[waiting_sources]["waiting"][0]["detail"]
         assert cards[done]["outcome"] == "match"
         assert cards[done]["outcome_label"] == "Match"
-        assert cards[failed]["outcome"] == "budget"
+        # No text keyword classification: a failed resolution is `technique`.
+        assert cards[failed]["outcome"] == "technique"
         assert cards[cancelled]["outcome"] == "cancelled"
 
         assert columns["done"]["summary"][0]["label"] == "Match"
@@ -115,63 +126,92 @@ def test_resolver_board_columns_outcomes_and_dependencies(config):
         db.close()
 
 
-def test_atelier_board_groups_missions_and_resolutions(config):
+def test_pr_open_request_is_sources_wait_with_pr_link(config):
     db = _db(config)
     try:
-        resolution = _resolver_task(db, "Une phrase.", "yt_v_1")
-        db.set_task_status(resolution, "running", agent="resolver")
-        mission = _mission(db, "musee_x")
-        db.set_task_status(mission, "running", agent="browser")
-        db.create_resolver_request(
-            resolution,
-            sentence_id="yt_v_1",
-            source_id="musee_x",
-            source_name="Musée X",
-            agent_task_id=mission,
+        resolver = _resolver_task(db, "Une phrase.", "yt_v_1")
+        db.set_task_status(resolver, "running", agent="resolver")
+        mission, request_id = _source_mission(db, resolver, "source_x")
+        pr_url = "https://github.com/example/mnemosyne/pull/3"
+        record_mission_outcome(
+            db,
+            mission,
+            outcome="added",
+            summary="source ajoutée",
+            evidence="descripteur + connecteur + test",
+            pr_url=pr_url,
+            verification={"query": '"Citroën" 1933', "assets": 1},
         )
+        db.set_task_status(mission, "done", agent="coder")
 
-        board = build_board(db, "atelier")
-        assert board["board"] == "atelier"
-        assert len(board["cards"]) == 1
-        card = board["cards"][0]
-        assert card["task_id"] == mission
-        assert card["title"] == "Source : Musee X"
-        assert card["request_count"] == 1
-        assert card["resolutions"][0]["task_id"] == resolution
-        assert card["links"]["resolver_requests"]
-        assert card["links"]["resolutions"] == [resolution]
-        assert card["column"] == "running"
-
-        # An email wait moves the mission to En attente / E-mail.
-        db.create_email_wait(mission, "browser", reason="attente accès")
-        board = build_board(db, "atelier")
-        card = board["cards"][0]
+        board = build_board(db, "resolver")
+        card = next(card for card in board["cards"] if card["task_id"] == resolver)
         assert card["column"] == "waiting"
-        assert card["waiting_on"] == "email"
+        assert card["waiting_on"] == "sources"
+        item = card["waiting"][0]
+        assert item["type"] == "sources"
+        assert item["pr_open"] is True
+        assert item["pr_url"] == pr_url
+        assert item["pr_state"] == "open"
+        assert "PR en revue" in item["detail"]
+        assert pr_url in item["detail"]
+        assert card["pr_url"] == pr_url
+
+        atelier = build_board(db, "atelier")
+        mission_card = next(
+            card for card in atelier["cards"] if card["task_id"] == mission
+        )
+        assert mission_card["outcome"] == "added"
+        assert mission_card["outcome_label"] == "Source ajoutée"
+        assert mission_card["pr_url"] == pr_url
+        assert mission_card["pr_state"] == "open"
+        assert mission_card["evidence"]["evidence"] == (
+            "descripteur + connecteur + test"
+        )
+        assert mission_card["requests"][0]["id"] == request_id
+        assert mission_card["column"] == "done"
     finally:
         db.close()
 
 
-def test_done_mission_with_failed_request_is_not_source_added(config):
+def test_terminal_source_outcomes_are_shown_from_data_not_note(config):
     db = _db(config)
     try:
-        resolver = _resolver_task(db, "Une phrase.", "yt_v_1")
-        mission = _mission(db, "source_absente")
-        db.set_task_status(mission, "done", agent="coder", note="Mission terminée.")
-        db.create_resolver_request(
-            resolver,
-            sentence_id="yt_v_1",
-            source_id="source_absente",
-            source_name="Source absente",
-            agent_task_id=mission,
-        )
-        db.complete_resolver_requests_for_agent_task(
-            mission, status="failed", note="source absente du catalogue"
-        )
+        for outcome in ("cancelled", "refused", "no_access", "abandoned"):
+            resolver = _resolver_task(
+                db, f"Une phrase {outcome}.", f"yt_{outcome}"
+            )
+            mission, request_id = _source_mission(
+                db, resolver, f"source_{outcome}"
+            )
+            record_mission_outcome(
+                db,
+                mission,
+                outcome=outcome,
+                summary=f"issue {outcome}",
+                evidence=f"preuve {outcome}",
+            )
+            # The free-text note claims the opposite; the board must ignore it.
+            db.set_task_status(
+                mission, "done", agent="coder", note="Source ajoutée, PR mergée"
+            )
+
         board = build_board(db, "atelier")
-        card = next(card for card in board["cards"] if card["task_id"] == mission)
-        assert card["outcome"] != "source_added"
-        assert card["outcome"] == "no_source"
+        by_source = {card["source_id"]: card for card in board["cards"]}
+        expected = {
+            "source_cancelled": ("cancelled", "Annulé"),
+            "source_refused": ("refused", "Refusée"),
+            "source_no_access": ("no_access", "Sans accès"),
+            "source_abandoned": ("abandoned", "Abandonnée"),
+        }
+        for source_id, (outcome, label) in expected.items():
+            card = by_source[source_id]
+            assert card["outcome"] == outcome
+            assert card["outcome_label"] == label
+            assert card["pr_url"] is None
+            assert card["requests"][0]["status"] == outcome
+            assert card["column"] == "done"
+        assert all("triage" not in card for card in board["cards"])
     finally:
         db.close()
 
@@ -188,19 +228,6 @@ def test_archived_missions_are_hidden_from_the_atelier_board(config):
         after = build_board(db, "atelier")
         assert all(card["task_id"] != mission for card in after["cards"])
         assert next(c for c in after["columns"] if c["id"] == "failed")["count"] == 0
-    finally:
-        db.close()
-
-
-def test_review_is_terminal_and_atelier_shows_missions_without_request(config):
-    db = _db(config)
-    try:
-        task_id = db.enqueue_task("coder", "Mission technique sans source")
-        db.set_task_status(task_id, "review", agent="coder")
-        board = build_board(db, "atelier")
-        card = next(card for card in board["cards"] if card["task_id"] == task_id)
-        assert card["column"] == "done"
-        assert card["outcome"] == "review"
     finally:
         db.close()
 
@@ -251,25 +278,57 @@ def test_pending_mailbox_message_is_waiting_not_running(config):
         db.close()
 
 
-def test_atelier_triage_first_duplicate_and_slop(config):
-    db = _db(config)
-    try:
-        first = _mission(db, "source_x")
-        duplicate = _mission(db, "source_x")
-        technical = db.enqueue_task("coder", "Mission technique sans source")
-        invalid = _mission(db, "gallica_browser")
-        alias_first = _mission(db, "la_contemporaine")
-        alias_duplicate = _mission(db, "la_contemporaine_argonnaute")
+def test_legacy_text_heuristics_are_removed_from_source():
+    repo = Path(__file__).resolve().parents[1]
+    forbidden = (
+        "source_family",
+        "reconcile_resolver_requests",
+        "_mission_outcome",
+        "_looks_like_open_pr",
+        "_triage_missions",
+        "_ready_to_wake",
+    )
+    hits: list[str] = []
+    for path in (repo / "src").rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for name in forbidden:
+            if re.search(rf"\b{re.escape(name)}\b", text):
+                hits.append(f"{path.relative_to(repo)}: {name}")
+    assert hits == []
+    assert not (repo / "src" / "mnemosyne" / "source_family.py").exists()
+    assert not (repo / "tests" / "test_source_family.py").exists()
 
-        board = build_board(db, "atelier")
-        cards = {card["task_id"]: card for card in board["cards"]}
 
-        assert cards[first]["triage"] == "first"
-        assert cards[duplicate]["triage"] == "duplicate"
-        assert "déjà demandée" in cards[duplicate]["triage_reason"]
-        assert cards[technical]["triage"] == "slop"
-        assert cards[invalid]["triage"] == "slop"
-        assert cards[alias_first]["triage"] == "first"
-        assert cards[alias_duplicate]["triage"] == "duplicate"
-    finally:
-        db.close()
+def test_prompts_state_the_structured_source_contract():
+    repo = Path(__file__).resolve().parents[1]
+    resolver = (repo / "agents" / "resolver.md").read_text(encoding="utf-8")
+    method = (repo / "harness" / "skills" / "resolution-method.md").read_text(
+        encoding="utf-8"
+    )
+    discovery = (repo / "harness" / "skills" / "source-discovery.md").read_text(
+        encoding="utf-8"
+    )
+    coder = (repo / "agents" / "coder.md").read_text(encoding="utf-8")
+    browser = (repo / "agents" / "browser.md").read_text(encoding="utf-8")
+
+    for text in (resolver, method):
+        assert "verification_query" in text
+        assert "profile_of" in text
+        assert "finish_source" in text
+        assert "catalog_inventory" in text
+        assert "catalog_search" in text
+        assert "erreur" in text.lower() or "error" in text.lower()
+
+    for text in (coder, browser):
+        assert "finish_source" in text
+        assert "added" in text
+        assert "abandoned" in text
+        assert "PR" in text
+        # No PR for a non-added outcome (abandon/refusal/coverage).
+        assert "aucune pr" in text.lower() or "pas de pr" in text.lower()
+
+    assert "source_family" not in resolver
+    assert "source_family" not in method
+    assert "source_family" not in discovery
+    assert "`review`" not in method
+    assert " en review " not in method

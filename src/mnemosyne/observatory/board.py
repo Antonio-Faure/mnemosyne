@@ -4,6 +4,10 @@ This is a read-only projection of the task/request tables. It does not drive
 anything: the agents keep their mailbox/supervisor semantics. The board exists
 to answer *where is the work?* without opening a session timeline.
 
+Everything shown here comes from structured columns (`tasks.outcome`,
+`tasks.pr_url`, `resolver_requests.status/pr_url/pr_state/evidence`). Free-text
+notes are never parsed to decide an outcome.
+
 Vocabulary (docs/NOMENCLATURE.md):
 - une résolution = a resolver task (one sentence);
 - une demande de source = one `resolver_requests` row;
@@ -17,7 +21,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 from mnemosyne.db import Database
-from mnemosyne.source_family import source_alias
 from mnemosyne.source_flags import active_flags, flag_summary
 
 BOARDS = ("resolver", "atelier")
@@ -40,31 +43,32 @@ RESOLVER_OUTCOMES = {
     "cancelled": "Annulé",
 }
 
+#: Terminal mission/request outcomes (shared vocabulary from the spec).
 MISSION_OUTCOMES = {
-    "source_added": "Source ajoutée",
-    "already_covered": "Déjà couverte",
+    "added": "Source ajoutée",
+    "covered": "Déjà couverte",
     "refused": "Refusée",
-    "no_source": "Sans source",
-    "access_denied": "Accès refusé",
-    "technique": "Technique",
-    "abandon": "Abandon",
+    "no_access": "Sans accès",
+    "abandoned": "Abandonnée",
+    "failed": "Échec",
     "cancelled": "Annulé",
-    "review": "À revoir",
 }
 
 WAITING_LABELS = {
     "operator": "Opérateur",
     "sources": "Sources",
     "email": "E-mail",
-    "access": "Accès",
     "message": "Reprise",
 }
 
-WAITING_ORDER = ("operator", "sources", "email", "access", "message")
+WAITING_ORDER = ("operator", "sources", "email", "message")
 RESOLVER_DONE_ORDER = ("match", "partial", "no_match", "ambiguous")
 RESOLVER_FAILED_ORDER = ("technique", "budget", "cancelled")
-MISSION_DONE_ORDER = ("source_added", "already_covered", "refused", "no_source")
-MISSION_FAILED_ORDER = ("access_denied", "technique", "abandon", "cancelled")
+MISSION_DONE_ORDER = ("added", "covered", "refused", "no_access", "abandoned")
+MISSION_FAILED_ORDER = ("failed", "cancelled")
+
+#: Requests still waiting on the agents or on a PR merge.
+ACTIVE_REQUEST_STATES = ("open", "pr_open")
 
 
 def _json(value: Any, default: Any) -> Any:
@@ -80,6 +84,44 @@ def _json(value: Any, default: Any) -> Any:
 
 def _payload(task: dict) -> dict:
     return _json(task.get("payload"), {})
+
+
+def _evidence(raw: Any) -> dict:
+    """Parse the structured short evidence JSON of a request, never a note."""
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        parsed = raw
+    if isinstance(parsed, dict):
+        return parsed
+    return {"summary": str(parsed)}
+
+
+def _evidence_text(evidence: dict) -> str:
+    if not evidence:
+        return ""
+    parts: list[str] = []
+    summary = " ".join(str(evidence.get("summary") or "").split())
+    proof = " ".join(str(evidence.get("evidence") or "").split())
+    if summary:
+        parts.append(summary)
+    if proof and proof != summary:
+        parts.append(proof)
+    canonical = evidence.get("canonical_source_id")
+    if canonical:
+        parts.append(f"source canonique: {canonical}")
+    verification = evidence.get("verification")
+    if verification is not None:
+        try:
+            rendered = json.dumps(verification, ensure_ascii=False)
+        except (TypeError, ValueError):
+            rendered = str(verification)
+        parts.append(f"vérification: {rendered}")
+    return _short(" ; ".join(parts), 500)
 
 
 def _fmt_time(seconds: Any) -> str:
@@ -117,96 +159,42 @@ def _resolver_segment(task: dict) -> str:
     return _resolver_text(task)[1]
 
 
-def _is_budget(text: str) -> bool:
-    lowered = text.casefold()
-    return any(
-        token in lowered
-        for token in ("budget", "quota", "rate limit", "429", "insufficient_quota")
-    )
-
-
-def _is_access_refusal(text: str) -> bool:
-    lowered = text.casefold()
-    return any(
-        token in lowered
-        for token in ("accès refusé", "access denied", "403", "401", "refus d'accès")
-    )
-
-
-def _is_access_wait(text: str) -> bool:
-    lowered = text.casefold()
-    return any(
-        token in lowered
-        for token in (
-            "attente d'accès",
-            "attente de l'accès",
-            "waiting for access",
-            "demande d'accès",
-            "en attente d'accès",
-        )
-    )
-
-
-def _task_text(task: dict) -> str:
-    return " ".join(
-        str(task.get(name) or "") for name in ("note", "objective", "payload")
-    )
-
-
-def _mission_outcome(task: dict, requests: list[dict]) -> str | None:
+def _task_outcome(task: dict) -> str | None:
+    """Structured mission outcome; never inferred from a note or keywords."""
+    outcome = str(task.get("outcome") or "").strip()
+    if outcome in MISSION_OUTCOMES:
+        return outcome
     status = str(task.get("status") or "")
     if status == "cancelled":
         return "cancelled"
-    if status == "review":
-        return "review"
-    text = _task_text(task) + " " + " ".join(
-        str(request.get("note") or "") for request in requests
-    )
     if status == "failed":
-        if _is_access_refusal(text):
-            return "access_denied"
-        if "abandon" in text.casefold():
-            return "abandon"
-        return "technique"
-    if status == "done":
-        if requests:
-            statuses = {str(request.get("status") or "") for request in requests}
-            if "review" in statuses:
-                return "review"
-            if "covered" in statuses:
-                return "already_covered"
-            if "failed" in statuses:
-                # A done Atelier task is not a source: the supervisor only
-                # marks a request done when the descriptor exists.
-                return "no_source" if "absente" in text.casefold() else "refused"
-            if statuses & {"pending", "running"}:
-                return None
-            if "done" in statuses:
-                return "source_added"
-        lowered = text.casefold()
-        if any(
-            token in lowered
-            for token in ("déjà couverte", "déjà couvert", "already covered", "déjà présent")
-        ):
-            return "already_covered"
-        if any(
-            token in lowered
-            for token in ("sans source", "aucune source", "no source", "introuvable")
-        ):
-            return "no_source"
-        if any(
-            token in lowered
-            for token in ("refus", "droits réservés", "all rights reserved")
-        ):
-            return "refused"
-        # No request and no explicit result: a tech/warmup mission, not a source.
-        return None
+        return "failed"
     return None
 
 
-def _mission_waiting(
-    db: Database, task: dict, requests: list[dict]
-) -> tuple[list[dict], str | None]:
+def _request_outcome(request: dict) -> str | None:
+    status = str(request.get("status") or "").strip()
+    return status if status in MISSION_OUTCOMES else None
+
+
+def _request_summary(request: dict) -> dict:
+    evidence = _evidence(request.get("evidence"))
+    return {
+        "id": request.get("id"),
+        "resolver_task_id": request.get("resolver_task_id"),
+        "source_id": request.get("source_id"),
+        "source_name": request.get("source_name"),
+        "status": request.get("status"),
+        "pr_url": request.get("pr_url"),
+        "pr_state": request.get("pr_state"),
+        "closed_by": request.get("closed_by"),
+        "completed_at": request.get("completed_at"),
+        "evidence": evidence,
+        "evidence_summary": _evidence_text(evidence),
+    }
+
+
+def _mission_waiting(db: Database, task: dict) -> tuple[list[dict], str | None]:
     waiting: list[dict] = []
     asks = db.pending_asks_for(int(task["id"]))
     if asks:
@@ -227,17 +215,6 @@ def _mission_waiting(
                     email_wait.get("reason") or email_wait.get("subject_contains") or "",
                     140,
                 ),
-            }
-        )
-    text = _task_text(task) + " " + " ".join(
-        str(request.get("note") or "") for request in requests
-    )
-    if _is_access_wait(text):
-        waiting.append(
-            {
-                "type": "access",
-                "label": WAITING_LABELS["access"],
-                "detail": "accès à obtenir",
             }
         )
     if db.task_message_count(int(task["id"])):
@@ -341,14 +318,34 @@ def _mission_card(
     *,
     include_resolutions: bool = True,
 ) -> dict:
-    waiting, waiting_on = _mission_waiting(db, task, requests)
-    outcome = _mission_outcome(task, requests)
+    waiting, waiting_on = _mission_waiting(db, task)
+    outcome = _task_outcome(task)
     column = _column_for(str(task.get("status") or ""), waiting, outcome)
     agents = _mission_agents(db, task)
     resolutions = _mission_resolutions(db, requests) if include_resolutions else []
+    request_views = [_request_summary(request) for request in requests]
+    request_views = [_request_summary(request) for request in requests]
+    if outcome is None and request_views:
+        # Structured request status is the fallback when the task row predates
+        # `tasks.outcome`; free-text notes are still never read.
+        request_status = str(request_views[-1].get("status") or "")
+        if request_status in MISSION_OUTCOMES:
+            outcome = request_status
     source_id = next(
         (str(request.get("source_id")) for request in requests if request.get("source_id")),
-        "",
+        str(_payload(task).get("source_id") or ""),
+    )
+    latest_request = request_views[-1] if request_views else None
+    pr_url = task.get("pr_url") or (
+        latest_request.get("pr_url") if latest_request else None
+    )
+    pr_state = next(
+        (view.get("pr_state") for view in reversed(request_views) if view.get("pr_state")),
+        None,
+    )
+    evidence = latest_request.get("evidence") if latest_request else {}
+    evidence_summary = (
+        latest_request.get("evidence_summary") if latest_request else ""
     )
     resolution_count = len({r.get("resolver_task_id") for r in requests})
     return {
@@ -372,11 +369,16 @@ def _mission_card(
         "waiting": waiting,
         "outcome": outcome,
         "outcome_label": MISSION_OUTCOMES.get(outcome or ""),
+        "pr_url": pr_url,
+        "pr_state": pr_state,
+        "evidence": evidence,
+        "evidence_summary": evidence_summary,
+        "requests": request_views,
         "created_at": task.get("created_at"),
         "updated_at": task.get("last_activation_at")
         or task.get("finished_at")
         or task.get("created_at"),
-        "request_count": len({r.get("resolver_task_id") for r in requests}),
+        "request_count": resolution_count,
         "resolutions": resolutions,
         "missions": [],
         "source_count": None,
@@ -396,8 +398,10 @@ def _resolver_card(
 ) -> dict:
     text, segment_id, start_s = _resolver_text(task)
     requests = db.resolver_requests(int(task["id"]))
-    pending_requests = [
-        request for request in requests if request.get("status") in ("pending", "running")
+    active_requests = [
+        request
+        for request in requests
+        if str(request.get("status") or "") in ACTIVE_REQUEST_STATES
     ]
     waiting: list[dict] = []
     asks = db.pending_asks_for(int(task["id"]))
@@ -409,28 +413,46 @@ def _resolver_card(
                 "detail": _short(asks[-1].get("question") or "", 140),
             }
         )
-    if pending_requests:
+    if active_requests:
         detail_parts: list[str] = []
-        for request in pending_requests:
+        pr_urls: list[str] = []
+        pr_states: list[str] = []
+        pr_open = False
+        for request in active_requests:
             mission = mission_cards.get(int(request.get("agent_task_id") or 0))
+            mission_label = f"mission #{request.get('agent_task_id')}"
             if mission is None:
-                detail_parts.append(f"mission #{request.get('agent_task_id')}")
-                continue
-            suffix = ""
-            if mission["waiting_on"] == "email":
-                suffix = " — e-mail"
-            elif mission["waiting_on"] == "access":
-                suffix = " — accès"
-            elif mission["waiting_on"] == "operator":
-                suffix = " — opérateur"
-            detail_parts.append(f"mission #{mission['task_id']}{suffix}")
-        waiting.append(
-            {
-                "type": "sources",
-                "label": WAITING_LABELS["sources"],
-                "detail": " ; ".join(detail_parts),
-            }
-        )
+                detail_parts.append(mission_label)
+            else:
+                suffix = ""
+                if mission["waiting_on"] == "email":
+                    suffix = " — e-mail"
+                elif mission["waiting_on"] == "operator":
+                    suffix = " — opérateur"
+                detail_parts.append(f"{mission_label}{suffix}")
+            if str(request.get("status") or "") == "pr_open":
+                pr_open = True
+                pr_url = str(request.get("pr_url") or "").strip()
+                if pr_url:
+                    pr_urls.append(pr_url)
+                pr_state = str(request.get("pr_state") or "").strip()
+                if pr_state:
+                    pr_states.append(pr_state)
+                bit = f"{mission_label} — PR en revue"
+                if pr_url:
+                    bit += f" ({pr_url})"
+                detail_parts[-1] = bit
+        item: dict[str, Any] = {
+            "type": "sources",
+            "label": WAITING_LABELS["sources"],
+            "detail": " ; ".join(detail_parts),
+        }
+        if pr_open:
+            item["pr_open"] = True
+            item["pr_url"] = pr_urls[0] if pr_urls else None
+            item["pr_state"] = pr_states[0] if pr_states else None
+            item["badge"] = "PR en revue"
+        waiting.append(item)
     if db.task_message_count(int(task["id"])):
         waiting.append(
             {
@@ -444,7 +466,7 @@ def _resolver_card(
     result = db.get_resolver_result(int(task["id"]))
     outcome = _resolver_outcome(result) if status == "done" else None
     if status == "failed":
-        outcome = "budget" if _is_budget(_task_text(task)) else "technique"
+        outcome = "technique"
     elif status == "cancelled":
         outcome = "cancelled"
     column = _column_for(status, waiting, outcome)
@@ -452,32 +474,35 @@ def _resolver_card(
     missions = []
     for request in requests:
         mission = mission_cards.get(int(request.get("agent_task_id") or 0))
-        if mission is not None:
-            missions.append(
-                {
-                    "task_id": mission["task_id"],
-                    "source_id": mission.get("source_id"),
-                    "status": mission["status"],
-                    "column": mission["column"],
-                    "waiting_on": mission["waiting_on"],
-                    "outcome": mission["outcome"],
-                    "outcome_label": mission["outcome_label"],
-                    "agent": mission["current_agent"],
-                }
-            )
-        else:
-            missions.append(
-                {
-                    "task_id": request.get("agent_task_id"),
-                    "source_id": request.get("source_id"),
-                    "status": request.get("status"),
-                    "column": None,
-                    "waiting_on": None,
-                    "outcome": None,
-                    "outcome_label": None,
-                    "agent": None,
-                }
-            )
+        request_outcome = _request_outcome(request)
+        outcome_key = (
+            mission["outcome"] if mission is not None else request_outcome
+        )
+        evidence = _evidence(request.get("evidence"))
+        missions.append(
+            {
+                "task_id": request.get("agent_task_id"),
+                "request_id": request.get("id"),
+                "source_id": request.get("source_id"),
+                "status": mission["status"] if mission else request.get("status"),
+                "request_status": request.get("status"),
+                "column": mission["column"] if mission else None,
+                "waiting_on": mission["waiting_on"] if mission else None,
+                "outcome": outcome_key,
+                "outcome_label": MISSION_OUTCOMES.get(outcome_key or ""),
+                "pr_url": request.get("pr_url")
+                or (mission.get("pr_url") if mission else None),
+                "pr_state": request.get("pr_state")
+                or (mission.get("pr_state") if mission else None),
+                "evidence": evidence,
+                "evidence_summary": _evidence_text(evidence),
+                "agent": mission["current_agent"] if mission else None,
+            }
+        )
+
+    pr_request = next(
+        (request for request in reversed(requests) if request.get("pr_url")), None
+    )
 
     subtitle = segment_id
     if start_s is not None:
@@ -499,6 +524,8 @@ def _resolver_card(
         "waiting": waiting,
         "outcome": outcome,
         "outcome_label": RESOLVER_OUTCOMES.get(outcome or ""),
+        "pr_url": pr_request.get("pr_url") if pr_request else None,
+        "pr_state": pr_request.get("pr_state") if pr_request else None,
         "created_at": task.get("created_at"),
         "updated_at": task.get("last_activation_at")
         or task.get("finished_at")
@@ -569,37 +596,28 @@ def _summarise(column: dict, cards: list[dict]) -> dict:
     return column
 
 
-_INVALID_SOURCE_SUFFIXES = ("_browser", "_fetch", "_proxy", "_mirror")
-
-
-def _triage_missions(tasks: list[dict]) -> dict[int, tuple[str, str | None]]:
-    """Classify Atelier tasks: first source request, duplicate, or slop."""
-    seen: dict[str, int] = {}
-    out: dict[int, tuple[str, str | None]] = {}
-    for task in sorted(tasks, key=lambda item: int(item["id"])):
-        task_id = int(task["id"])
-        payload = _payload(task)
-        kind = str(payload.get("kind") or "")
-        source_id = str(payload.get("source_id") or "").strip()
-        if kind != "resolver_source":
-            out[task_id] = ("slop", "hors demande de source")
-            continue
-        if not source_id:
-            out[task_id] = ("slop", "source_id absent")
-            continue
-        lowered = source_id.lower()
-        if lowered.endswith(_INVALID_SOURCE_SUFFIXES):
-            out[task_id] = ("slop", "identifiant de contournement")
-            continue
-        alias = source_alias(source_id)
-        if alias in seen:
-            out[task_id] = (
-                "duplicate",
-                f"déjà demandée par mission #{seen[alias]}",
-            )
-        else:
-            out[task_id] = ("first", None)
-            seen[alias] = task_id
+def _source_states(db: Database, flags: dict[str, Any]) -> list[dict]:
+    """Structured catalog state (identity/health/flags) from the DB."""
+    out: list[dict] = []
+    for record in sorted(db.list_sources(), key=lambda row: str(row.get("id") or "")):
+        source_id = str(record.get("id") or "")
+        descriptor = record.get("descriptor") or {}
+        flag = flags.get(source_id)
+        out.append(
+            {
+                "id": source_id,
+                "name": descriptor.get("name"),
+                "enabled": bool(descriptor.get("enabled")),
+                "aliases": list(descriptor.get("aliases") or []),
+                "profile_of": descriptor.get("profile_of"),
+                "state": record.get("state"),
+                "failure_count": int(record.get("failure_count") or 0),
+                "last_error": record.get("last_error"),
+                "temporary_flag": (
+                    flag_summary(source_id, flag) if flag is not None else None
+                ),
+            }
+        )
     return out
 
 
@@ -645,12 +663,6 @@ def build_board(db: Database, board: str) -> dict:
             for task in tasks
         ]
 
-    triage = _triage_missions(tasks) if board == "atelier" else {}
-    for card in cards:
-        info = triage.get(int(card["task_id"]))
-        if info:
-            card["triage"], card["triage_reason"] = info
-
     columns = _columns(board)
     by_column = {column["id"]: [] for column in columns}
     for card in cards:
@@ -661,20 +673,19 @@ def build_board(db: Database, board: str) -> dict:
             key=lambda card: str(card.get("updated_at") or ""), reverse=True
         )
 
-    names = {
-        str(record["id"]): (record["descriptor"] or {}).get("name")
-        for record in db.list_sources()
-    }
+    flags = active_flags()
+    records = {str(record["id"]): record for record in db.list_sources()}
     return {
         "board": board,
         "generated_at": datetime.now(UTC).isoformat(),
         "temporary_flags": [
             {
                 **flag_summary(source_id, flag),
-                "name": names.get(source_id),
+                "name": (records.get(source_id, {}).get("descriptor") or {}).get("name"),
             }
-            for source_id, flag in sorted(active_flags().items())
+            for source_id, flag in sorted(flags.items())
         ],
+        "sources": _source_states(db, flags),
         "columns": [
             _summarise(column, by_column.get(column["id"], [])) for column in columns
         ],

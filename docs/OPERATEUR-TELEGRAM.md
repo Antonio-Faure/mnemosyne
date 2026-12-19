@@ -1,8 +1,9 @@
 # Canal opérateur — questions des agents via Telegram
 
-> Validé le 2026-10-04 ; `ask_operator` est devenu **synchrone** : l'agent
-> attend ta réponse et la reçoit dans le même tour. Le canal vit dans la
-> **boîte de la tâche**, jamais dans la file.
+> Validé le 2026-10-04 ; refonte 2026-12-19 : `ask_operator` **enregistre la
+> question et gare la tâche** sans tenir le worker. La réponse de l'opérateur
+> réveille la tâche au tick suivant. Le canal vit dans la **boîte de la
+> tâche**, jamais dans la file.
 
 ## Quand déranger l'opérateur (politique)
 
@@ -34,45 +35,50 @@ ET sort du cadre écrit**.
 - **Un troisième correspondant** dans la boîte : `operator`. Les agents
   écrivent `agent → operator` (une question), l'opérateur répond
   `operator → agent`. La question vit et meurt avec la tâche.
-- **`ask_operator` est synchrone** : l'agent appelle le tool, **attend la
-  réponse dans le même tour**, et reçoit le libellé choisi. La tâche reste
-  `running` ; l'activation est bloquée sur le tool, mais la file et le canal
-  Telegram ne le sont pas — les autres workers continuent.
-- **La réponse est rendue au tool** : le listener Telegram (long poll permanent)
-  écrit la réponse dans `operator_asks` et la boîte ; le tool la consomme et
-  marque le message comme traité, pour que le superviseur ne la réinjecte pas
-  au tick suivant.
-- **Aucune expiration** : le tool attend jusqu'à la réponse. Une question sans
-  réponse garde un worker et la place dans la file « une question à la fois
-  par agent » ; il faut répondre (Telegram ou `mnemosyne answer`) ou annuler
-  la tâche.
+- **`ask_operator` est un outil de fin non bloquant** : l'agent enregistre la
+  question (`operator_asks`) et **arrête son tour**. La tâche est garée (elle
+  reste `running`, mais `next_task()` la saute), le worker est immédiatement
+  libre pour une autre tâche, et la file comme le canal Telegram continuent
+  d'avancer. Aucune boucle `sleep` ni attente bloquante dans l'outil.
+- **La réponse réveille la tâche** : le listener Telegram (long poll
+  permanent) écrit la réponse dans `operator_asks` et poste un message
+  `operator → agent` dans la boîte de la tâche ; la session reprend au tick
+  suivant avec la réponse. Le message de question `agent → operator` est
+  marqué traité pour que le superviseur ne le réinjecte pas.
+- **Aucune expiration** : pas de timeout automatique. Une question sans
+  réponse laisse sa tâche garée sans bloquer les autres ni le worker ; il faut
+  répondre (Telegram ou `mnemosyne answer`) ou annuler la tâche.
+- **Une seule question affichée par agent** : une deuxième question du même
+  agent est enregistrée en file (`queued`) et n'est expédiée qu'après la
+  réponse à la précédente. Les autres agents (bots séparés) gardent leur propre
+  question affichée en parallèle.
 
 ## Ordonnancement
 
 1. La tâche travaillée le plus récemment continue (sa session est chaude).
 2. Sinon, les tâches qui ont une **réponse/agent-message en attente**
-   (reprise après crash, ancien mode asynchrone) reprennent, la plus ancienne
-   d'abord.
+   (reprise après crash, réponse opérateur, `[SOURCES READY]`) reprennent, la
+   plus ancienne d'abord.
 3. Sinon, la plus ancienne tâche **nouvelle** (FIFO).
-4. Une activation bloquée sur `ask_operator` occupe un worker mais pas le
-   canal : les autres tâches avancent. Les éventuelles tâches garées par
-   l'ancien mode asynchrone restent sautées.
-5. **Une question opérateur ouverte prime sur un message système** : même si un
-   `[SOURCES READY]` est en attente, la tâche reste parkée jusqu'à la réponse.
-   Elle reprend ensuite avec la réponse **et** le message de sources. Un
-   redémarrage ne supprime ni la question en base ni le message Telegram : le
-   listener reprend `getUpdates` au même offset et la réponse reste valable.
+4. Les tâches **garées** — question opérateur ouverte, attente d'e-mail,
+   demande de source `open`/`pr_open` — sont sautées par `next_task()` : elles
+   ne consomment ni worker ni token, et la file avance.
+5. **Une question opérateur ouverte prime sur un message système** : même si
+   un `[SOURCES READY]` est en attente, la tâche reste garée jusqu'à la
+   réponse, puis reprend avec les deux messages. Un redémarrage ne supprime ni
+   la question en base ni le message Telegram : le listener reprend
+   `getUpdates` au même offset et la réponse reste valable.
 
 ## Telegram : trois bots, une question à la fois par agent
 
 - **Un bot par agent** (`coder`, `browser`, `resolver`) : tu sais toujours qui
   parle, et chaque agent a son propre fil.
-- **Une seule question ouverte par type d'agent** : tant que la question d'un
+- **Une seule question affichée par type d'agent** : tant que la question d'un
   agent n'a pas de réponse, aucune autre question de **ce même agent** n'est
-  enregistrée ni expédiée. Un second tâche du même agent attend son tour.
-  Les autres agents (bots séparés) peuvent avoir chacun une question en
-  parallèle : une question `browser` ne bloque plus une question `resolver`.
-  Dès que tu réponds, la question suivante de ce agent part.
+  affichée ni expédiée ; elle est enregistrée en file (`queued`) et part dès
+  que tu réponds. Les autres agents (bots séparés) peuvent avoir chacun une
+  question en parallèle : une question `browser` ne bloque plus une question
+  `resolver`.
 - La question part avec des **boutons inline** (2 à 6 options) + un bouton
   **✏️ Autre réponse** (tu réponds au message, texte libre, max 500 caractères).
 - **Question longue** : au-delà de 4096 caractères, Telegram refuse le
@@ -168,19 +174,23 @@ Le chien de garde alerte si une question attend depuis plus de 2 h.
 
 ## Où c'est dans le code
 
-- `src/mnemosyne/operator/telegram.py` — rendu des questions, **listener long
-  poll** (`listen_forever`, un `getUpdates` par bot), routage des réponses
-  (`handle_update` est testable sans réseau).
-- `src/mnemosyne/operator/models.py` — schéma de l'outil (`question`,
+- `src/mnemosyne/operator/models.py` — schéma partagé de l'outil (`question`,
   2-6 `options` label+description).
+- `src/mnemosyne/operator/telegram.py` — rendu des questions, **listener long
+  poll** (`listen_forever`, un `getUpdates` par bot), `register_ask`
+  (enregistrement sans attente, questions suivantes en file par agent), envoi
+  et routage des réponses (`handle_update` est testable sans réseau).
 - `src/mnemosyne/db.py` — table `operator_asks` + `next_task()` (tâches
-  garées sautées, reprise prioritaire).
+  garées sautées, reprise prioritaire) + budget fini de tentatives de
+  livraison (`delivery_failed` réveille la tâche).
 - `src/mnemosyne/agents/mailbox.py` — `operator` comme correspondant.
 - `src/mnemosyne/agents/supervisor.py` — injection de la réponse
   (`--- réponse de l'opérateur ---`), destinataires filtrés aux agents.
-- `dev/tools.py` + `agents/browser_agent.py` — l'outil `ask_operator`.
+- `src/mnemosyne/dev/tools.py` + `src/mnemosyne/agents/browser_agent.py` +
+  `src/mnemosyne/resolver/agent.py` — l'outil `ask_operator` (outil de fin
+  non bloquant) pour les trois agents.
 - `agents/coder.md` / `agents/browser.md` / `agents/resolver.md` — les règles
-  de questionnement.
+  de questionnement et le stationnement de la tâche.
 - `src/mnemosyne/heartbeat/scheduler.py` — démarrage du listener et réveil
   immédiat de la tâche répondue.
 - `src/mnemosyne/heartbeat/jobs.py` — ancien job `telegram`, désormais no-op
