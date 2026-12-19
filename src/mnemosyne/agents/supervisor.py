@@ -413,6 +413,9 @@ async def _activate_session(
         db.delete_task_messages(task_id)
         db.delete_task_email_waits(task_id)
         _settle_discovery(config, db, task, getattr(outcome, "branch", None))
+        close_status = _finalize_source_mission(
+            config, db, task_id, close_status="failed", note=error
+        )
         if journal:
             journal.append(
                 f"tâche #{task_id} échouée : {error[:160]}", level="error", source="agency"
@@ -421,7 +424,7 @@ async def _activate_session(
                 "branch": getattr(outcome, "branch", None), "error": error,
                 # emitted by _run_task AFTER activation.end: the agent stops,
                 # then the orchestrator closes the task (logical order)
-                "close_status": "failed", "close_note": error[:NOTE_MAX_CHARS]}
+                "close_status": close_status, "close_note": error[:NOTE_MAX_CHARS]}
 
     if (
         mailbox.pending_count(task_id) == 0
@@ -435,6 +438,9 @@ async def _activate_session(
         db.delete_task_messages(task_id)
         db.delete_task_email_waits(task_id)
         _settle_discovery(config, db, task, getattr(outcome, "branch", None))
+        status = _finalize_source_mission(
+            config, db, task_id, close_status=status, note=finish
+        )
         if journal:
             journal.append(
                 f"tâche #{task_id} — {status} (agent {agent})"
@@ -448,24 +454,51 @@ async def _activate_session(
             "branch": getattr(outcome, "branch", None), "error": None}
 
 
-def _looks_like_open_pr(note: str | None) -> bool:
-    """True when the mission note suggests a PR is open but not merged yet."""
-    text = (note or "").casefold()
-    return any(
-        token in text
-        for token in (
-            "pull request",
-            "pr #",
-            "pr ouverte",
-            "pr opened",
-            "pr en revue",
-            "en revue",
-            "merge en attente",
-            "non mergée",
-            "non mergee",
-            "not merged",
-        )
+def _finalize_source_mission(
+    config: Config,
+    db: Database,
+    task_id: int,
+    *,
+    close_status: str,
+    note: str | None = None,
+) -> str:
+    """Close a source mission from its structured outcome, never from text.
+
+    A mission whose `payload.kind` is `resolver_source` must record its issue
+    through the `finish_source` finish tool (which writes ``tasks.outcome`` and
+    transitions the linked requests). If it closes without one, mark it failed
+    with proof instead of guessing `review`/`done` from a note. When an outcome
+    is already written, nothing is reclassified. Returns the close status to
+    apply to the task row.
+    """
+    task = db.get_task(task_id)
+    if task is None:
+        return close_status
+    try:
+        payload = json.loads(task.get("payload") or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict) or payload.get("kind") != "resolver_source":
+        return close_status
+    if task.get("outcome"):
+        return close_status
+
+    detail = " ".join(str(note or "").split())[:300]
+    proof = (
+        f"mission source #{task_id} terminée sans finish_source "
+        f"(statut de fermeture {close_status}, tasks.outcome vide)"
     )
+    if detail:
+        proof += f" : {detail}"
+    from mnemosyne.resolver.source_requests import mark_mission_failed
+
+    mark_mission_failed(db, task_id, proof)
+    log.warning(
+        "mission source #%s fermée sans finish_source → failed (%s)",
+        task_id,
+        close_status,
+    )
+    return "failed"
 
 
 def _complete_resolver_dependencies(
@@ -475,107 +508,12 @@ def _complete_resolver_dependencies(
     task_id: int,
     status: str,
     note: str | None,
-) -> None:
-    """Mark resolver source requests terminal and schedule the linked wakes.
-
-    A finished Atelier task is not enough: the source must actually exist in the
-    catalog, be enabled, and not be temporarily flagged.  An open PR (or a
-    helper-only mission) is not a usable source.  The wake itself is deliberately
-    NOT posted here: one resolution is woken per resolver tick, oldest first, so
-    a new source is not hit by every linked resolution at once.
-    """
-    if status == "review":
-        # A PR is still open: keep the request parked (not failed). The
-        # reconciliation pass will mark it done when the source appears.
-        db.annotate_resolver_requests_for_agent_task(
-            task_id,
-            status="review",
-            note=note or "source en revue (PR non mergée) : en attente de merge",
-        )
-        return
-
-    if status == "done":
-        from mnemosyne.catalog import Catalog
-        from mnemosyne.source_flags import active_flags
-
-        catalog = Catalog(config.sources_path, db)
-        descriptors = {descriptor.id: descriptor for descriptor in catalog.load_descriptors()}
-        known = set(descriptors)
-        flags = active_flags()
-        requests = [
-            request
-            for request in db.all_resolver_requests()
-            if int(request.get("agent_task_id") or 0) == task_id
-            and request.get("status") in ("pending", "running", "review")
-        ]
-        missing = sorted(
-            {
-                str(request.get("source_id"))
-                for request in requests
-                if request.get("source_id")
-                and str(request.get("source_id")) not in known
-            }
-        )
-        disabled = sorted(
-            {
-                str(request.get("source_id"))
-                for request in requests
-                if request.get("source_id")
-                and str(request.get("source_id")) in descriptors
-                and not descriptors[str(request.get("source_id"))].enabled
-            }
-        )
-        flagged = sorted(
-            {
-                str(request.get("source_id"))
-                for request in requests
-                if request.get("source_id")
-                and str(request.get("source_id")) in flags
-            }
-        )
-        problems = []
-        if missing:
-            problems.append("source absente du catalogue : " + ", ".join(missing))
-        if disabled:
-            problems.append("source désactivée globalement : " + ", ".join(disabled))
-        if flagged:
-            problems.append("source temporairement flaggée : " + ", ".join(flagged))
-        if problems:
-            if _looks_like_open_pr(note):
-                # The mission finished (finish tool) but its PR is still
-                # pending: do not turn a late merge into a definitive failure.
-                db.annotate_resolver_requests_for_agent_task(
-                    task_id,
-                    status="review",
-                    note=(
-                        note
-                        or "source en revue (PR non mergée) : en attente de merge"
-                    ),
-                )
-                return
-            status = "failed"
-            suffix = (
-                "PR non mergée, mission de reconnaissance seule, ou source "
-                "inutilisable — " + " ; ".join(problems)
-            )
-            note = f"{note} — {suffix}" if note else suffix
-        elif requests:
-            # The descriptor exists on disk but may not be in the synced
-            # registry yet: make it visible to Engine.search immediately.
-            catalog.sync()
-    resolver_ids = db.complete_resolver_requests_for_agent_task(
-        task_id, status=status, note=note
+) -> str:
+    """Legacy entry point used by the CLI cancel path until Task 6/8 cleanup."""
+    del mailbox  # kept in the signature for existing callers
+    return _finalize_source_mission(
+        config, db, task_id, close_status=status, note=note
     )
-    for resolver_id in resolver_ids:
-        if db.task_waiting_on_sources(resolver_id):
-            continue
-        resolver = db.get_task(resolver_id)
-        if resolver is None or resolver["status"] != "running":
-            continue
-        # A new source means a fresh retest: reset the search budgets, but keep
-        # the assets already seen for provenance of earlier candidates.
-        db.reset_resolver_budgets(resolver_id)
-        db.set_resolver_ready(resolver_id)
 
 
 def reconcile_resolver_requests(config: Config, db: Database) -> int:
@@ -762,18 +700,6 @@ async def run_pending_once(
                     note=result.get("close_note"),
                     agent=agent,
                 )
-                if task["start_agent"] in ("coder", "browser"):
-                    # an agent task may be the source another resolver session
-                    # is parked on: mark the request and wake it (the missing
-                    # half of the resolver cycle — only `queue cancel` did this).
-                    _complete_resolver_dependencies(
-                        config,
-                        db,
-                        mailbox,
-                        task["id"],
-                        str(close_status),
-                        result.get("close_note"),
-                    )
             task_now = db.get_task(task["id"])
             events.record(
                 "activation.returned",

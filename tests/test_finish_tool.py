@@ -1,14 +1,15 @@
-"""Session end must be Stirrup's native `finish`, not a homemade tool.
+"""Session end uses Stirrup's native `finish` (plus `finish_source` on source missions).
 
 Our first `task_done` was an ordinary tool, so Stirrup never saw a finish signal
 and sessions kept running (the model called it ten times in a row on the Gallica
 treasure hunt). The native `finish` tool is injected by Stirrup itself; nothing
-of ours may shadow it, and the instructions must name it.
+of ours may shadow it, and the instructions must name it. Source missions get
+`finish_source` as a second finish tool only when their payload asks for it.
 """
 
 from __future__ import annotations
 
-import inspect
+import asyncio
 
 import pytest
 
@@ -17,6 +18,10 @@ pytest.importorskip("openai")
 
 from mnemosyne.agents.browser_agent import BrowserAgentToolProvider  # noqa: E402
 from mnemosyne.agents.mailbox import Mailbox  # noqa: E402
+from mnemosyne.agents.source_mission import (  # noqa: E402
+    FinishSourceParams,
+    mission_finish_tools,
+)
 from mnemosyne.db import Database  # noqa: E402
 from mnemosyne.dev.tools import DevToolProvider  # noqa: E402
 
@@ -25,6 +30,7 @@ def test_coder_has_no_homemade_finish_tool(config, tmp_path):
     provider = DevToolProvider(tmp_path, config.dev, None)
     assert "task_done" not in {t.name for t in provider._tools()}
     assert not hasattr(provider, "finish_tool")
+    assert "finish_source" not in {t.name for t in provider._tools()}
 
 
 def test_browser_has_no_homemade_finish_tool(config):
@@ -33,21 +39,9 @@ def test_browser_has_no_homemade_finish_tool(config):
         provider = BrowserAgentToolProvider(config, Mailbox(db))
         assert "task_done" not in {t.name for t in provider._tools()}
         assert not hasattr(provider, "finish_tool")
+        assert "finish_source" not in {t.name for t in provider._tools()}
     finally:
         db.close()
-
-
-def test_agents_do_not_override_the_finish_tool():
-    """No custom finish_tool= is passed: Stirrup's own `finish` must be used."""
-    from mnemosyne.agents import browser_agent
-    from mnemosyne.dev import agent as dev_agent
-
-    for module, func in (
-        (browser_agent, browser_agent.run_browser_agent),
-        (dev_agent, dev_agent.run_dev_agent),
-    ):
-        source = inspect.getsource(func)
-        assert "finish_tool" not in source, f"{module.__name__} overrides finish"
 
 
 def test_prompts_name_the_native_finish_tool():
@@ -98,3 +92,137 @@ def test_runtime_prompts_require_french():
         assert "TU ANNONCES CE QUE TU FAIS" in text, f"{name} lacks the status directive"
         assert "**Maintenant**" in text
         assert "**Ensuite**" in text
+
+
+def test_mission_finish_tools_only_for_source_missions(config):
+    from stirrup.tools.finish import SIMPLE_FINISH_TOOL
+
+    db = Database(config.db_file())
+    try:
+        ordinary = db.enqueue_task("coder", "mission ordinaire")
+        source = db.enqueue_task(
+            "coder",
+            "mission de source",
+            payload={"kind": "resolver_source", "source_id": "source_x"},
+        )
+        assert mission_finish_tools(config, db, ordinary) is None
+        assert mission_finish_tools(config, db, None) is None
+        tools = mission_finish_tools(config, db, source)
+        assert tools is not None
+        assert [tool.name for tool in tools] == ["finish", "finish_source"]
+        assert tools[0] is SIMPLE_FINISH_TOOL
+        assert tools[1].parameters is FinishSourceParams
+    finally:
+        db.close()
+
+
+class _FakeUsage:
+    def summary(self) -> dict:
+        return {"calls": 1}
+
+
+class _FakeClient:
+    def __init__(self, *args, **kwargs):
+        self.usage = _FakeUsage()
+
+    async def close(self) -> None:
+        pass
+
+
+class _FakeSession:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def run(self, task):
+        return None, [], {}
+
+
+def _capturing_agent(captured: list[dict]):
+    class _FakeAgent:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+
+        def session(self, **kwargs):
+            return _FakeSession()
+
+    return _FakeAgent
+
+
+def test_coder_gets_finish_source_only_on_a_source_mission(config, monkeypatch):
+    from mnemosyne.dev import agent as dev_agent
+
+    captured: list[dict] = []
+    monkeypatch.setattr(dev_agent, "Agent", _capturing_agent(captured))
+    monkeypatch.setattr(dev_agent, "build_agent_client", lambda *a, **k: _FakeClient())
+    monkeypatch.setattr(dev_agent, "_ensure_clean", lambda *a, **k: None)
+    monkeypatch.setattr(dev_agent, "persist_session", lambda *a, **k: None)
+
+    db = Database(config.db_file())
+    try:
+        ordinary = db.enqueue_task("coder", "mission ordinaire")
+        source = db.enqueue_task(
+            "coder",
+            "mission de source",
+            payload={"kind": "resolver_source", "source_id": "source_x"},
+        )
+        mailbox = Mailbox(db)
+        asyncio.run(
+            dev_agent.run_dev_agent(
+                config, "mission ordinaire", mailbox=mailbox, task_id=ordinary
+            )
+        )
+        assert "finish_tool" not in captured[-1]
+
+        asyncio.run(
+            dev_agent.run_dev_agent(
+                config, "mission de source", mailbox=mailbox, task_id=source
+            )
+        )
+        tools = captured[-1]["finish_tool"]
+        assert [tool.name for tool in tools] == ["finish", "finish_source"]
+        assert tools[1].parameters is FinishSourceParams
+    finally:
+        db.close()
+
+
+def test_browser_gets_finish_source_only_on_a_source_mission(config, monkeypatch):
+    from mnemosyne.agents import browser_agent
+
+    captured: list[dict] = []
+    monkeypatch.setattr(browser_agent, "Agent", _capturing_agent(captured))
+    monkeypatch.setattr(
+        browser_agent, "build_agent_client", lambda *a, **k: _FakeClient()
+    )
+    monkeypatch.setattr(
+        "mnemosyne.agents.session_cache.persist_session", lambda *a, **k: None
+    )
+
+    db = Database(config.db_file())
+    try:
+        ordinary = db.enqueue_task("browser", "mission ordinaire")
+        source = db.enqueue_task(
+            "browser",
+            "mission de source",
+            payload={"kind": "resolver_source", "source_id": "source_x"},
+        )
+        mailbox = Mailbox(db)
+        asyncio.run(
+            browser_agent.run_browser_agent(
+                config, "mission ordinaire", mailbox=mailbox, task_id=ordinary
+            )
+        )
+        assert "finish_tool" not in captured[-1]
+
+        asyncio.run(
+            browser_agent.run_browser_agent(
+                config, "mission de source", mailbox=mailbox, task_id=source
+            )
+        )
+        tools = captured[-1]["finish_tool"]
+        assert [tool.name for tool in tools] == ["finish", "finish_source"]
+        assert tools[1].parameters is FinishSourceParams
+    finally:
+        db.close()

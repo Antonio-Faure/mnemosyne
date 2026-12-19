@@ -31,6 +31,7 @@ from stirrup.core.models import (
 from mnemosyne.agents.mailbox import Mailbox
 from mnemosyne.agents.outcome import AgentOutcome
 from mnemosyne.agents.progress import ProgressWatch, watch_provider
+from mnemosyne.agents.source_mission import mission_finish_tools
 from mnemosyne.browser.recordings import prune_recordings
 from mnemosyne.browser.stirrup_client import build_agent_client
 from mnemosyne.config import Config
@@ -601,6 +602,10 @@ async def run_browser_agent(
         config, mailbox, token=token, journal=journal, task_id=task_id, vault_get=vault_get
     )
     skills = _load_skills(provider.repo)
+    source_finish = mission_finish_tools(config, mailbox.db, task_id)
+    finish_args = (
+        {"finish_tool": source_finish} if source_finish is not None else {}
+    )
     agent = Agent(
         client=client,
         name="browser_agent",
@@ -613,6 +618,7 @@ async def run_browser_agent(
         ),
         tools=[watch_provider(provider, provider.progress, "navigateur")],
         max_turns=max_turns or config.agents.max_turns,
+        **finish_args,
     )
     out_dir = config.root / config.agents.output_dir
     ensure_dir(out_dir)

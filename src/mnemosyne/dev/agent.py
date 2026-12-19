@@ -15,6 +15,7 @@ from stirrup import Agent
 from mnemosyne.agents.outcome import AgentOutcome
 from mnemosyne.agents.progress import ProgressWatch, watch_provider
 from mnemosyne.agents.session_cache import cache_base_dir, persist_session
+from mnemosyne.agents.source_mission import mission_finish_tools
 from mnemosyne.browser.stirrup_client import build_agent_client
 from mnemosyne.config import Config
 from mnemosyne.db import Database
@@ -97,6 +98,10 @@ async def run_dev_agent(
             stall_repeat=config.agents.stall_repeat,
         )
         watched = watch_provider(provider, progress, "codeur")
+        source_finish = mission_finish_tools(config, watch_db, task_id)
+        finish_args = (
+            {"finish_tool": source_finish} if source_finish is not None else {}
+        )
         agent = Agent(
             client=client,
             name="mnemosyne_dev",
@@ -107,6 +112,7 @@ async def run_dev_agent(
             ),
             tools=[watched],
             max_turns=max_turns or config.dev.max_turns,
+            **finish_args,
         )
         out_dir = config.root / config.agents.output_dir
         ensure_dir(out_dir)

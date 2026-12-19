@@ -2,16 +2,50 @@
 
 from __future__ import annotations
 
+import json
+
 from mnemosyne.agents.mailbox import Mailbox
 from mnemosyne.agents.supervisor import (
-    _complete_resolver_dependencies,
+    _finalize_source_mission,
     wake_next_resolver,
 )
 from mnemosyne.db import Database
+from mnemosyne.resolver.source_requests import (
+    create_source_mission,
+    record_mission_outcome,
+)
 
 
 def _db(config) -> Database:
     return Database(config.db_file())
+
+
+def _source_mission(
+    db: Database,
+    resolver: int,
+    *,
+    source_id: str = "source_x",
+    agent: str = "coder",
+) -> tuple[int, int]:
+    return create_source_mission(
+        db,
+        resolver_task_id=resolver,
+        sentence_id="yt_1",
+        source_id=source_id,
+        source_name=source_id.replace("_", " ").title(),
+        verification_query='"Citroën" 1933',
+        reason="photos d'usine en 1933",
+        agent=agent,
+        objective=f"Intégrer {source_id}",
+    )
+
+
+def _request(db: Database, request_id: int) -> dict:
+    row = db._conn.execute(
+        "SELECT * FROM resolver_requests WHERE id = ?", (request_id,)
+    ).fetchone()
+    assert row is not None
+    return dict(row)
 
 
 def test_next_task_filters_agent_family(config):
@@ -31,19 +65,18 @@ def test_resolver_parks_while_sources_pending(config):
     try:
         resolver = db.enqueue_task("resolver", "illustrate a sentence")
         db.set_task_status(resolver, "running", agent="resolver")
-        coder = db.enqueue_task("coder", "add source X")
-        request = db.create_resolver_request(
-            resolver,
-            sentence_id="yt_1",
-            source_id="source_x",
-            source_name="Source X",
-            agent_task_id=coder,
-        )
+        mission, request = _source_mission(db, resolver, source_id="source_x")
         assert request > 0
         assert db.task_waiting_on_sources(resolver) is True
         assert db.next_task(agents=("resolver",)) is None
 
-        db.complete_resolver_requests_for_agent_task(coder, status="done", note="added")
+        record_mission_outcome(
+            db,
+            mission,
+            outcome="abandoned",
+            summary="impasse",
+            evidence="aucun endpoint exploitable",
+        )
         assert db.task_waiting_on_sources(resolver) is False
         # A wake message is what makes it runnable again.
         Mailbox(db).post("system", "resolver", "[SOURCES READY]", resolver)
@@ -85,54 +118,70 @@ def test_multiple_requests_wake_only_when_all_terminal(config):
     try:
         resolver = db.enqueue_task("resolver", "illustrate a sentence")
         db.set_task_status(resolver, "running", agent="resolver")
-        first = db.enqueue_task("coder", "add source A")
-        second = db.enqueue_task("coder", "add source B")
-        db.create_resolver_request(
-            resolver, source_id="a", source_name="A", agent_task_id=first
-        )
-        db.create_resolver_request(
-            resolver, source_id="b", source_name="B", agent_task_id=second
-        )
+        first, _ = _source_mission(db, resolver, source_id="source_a")
+        second, _ = _source_mission(db, resolver, source_id="source_b")
 
-        assert db.complete_resolver_requests_for_agent_task(first, status="done") == [resolver]
+        assert record_mission_outcome(
+            db,
+            first,
+            outcome="covered",
+            summary="déjà couverte",
+            evidence="source_a couverte",
+            canonical_source_id="gallica",
+        ) == []
         assert db.task_waiting_on_sources(resolver) is True
         assert db.next_task(agents=("resolver",)) is None
 
-        assert db.complete_resolver_requests_for_agent_task(second, status="failed") == [resolver]
+        assert record_mission_outcome(
+            db,
+            second,
+            outcome="failed",
+            summary="échec",
+            evidence="exception",
+        ) == [resolver]
         assert db.task_waiting_on_sources(resolver) is False
+        assert db.get_task(resolver)["ready_at"] is not None
     finally:
         db.close()
 
 
-def test_supervisor_helper_posts_one_wake_message(config):
+def test_supervisor_finalizer_does_not_reclassify_recorded_outcome(config):
     db = _db(config)
     try:
         resolver = db.enqueue_task("resolver", "illustrate a sentence")
         db.set_task_status(resolver, "running", agent="resolver")
-        agent_task = db.enqueue_task("coder", "add source A")
-        db.create_resolver_request(
-            resolver,
-            source_id="gallica",
-            source_name="Gallica (BnF)",
-            agent_task_id=agent_task,
+        mission, request_id = _source_mission(
+            db, resolver, source_id="source_a", agent="coder"
         )
-        _complete_resolver_dependencies(
-            config, db, Mailbox(db), agent_task, "done", "source added"
+        ready = record_mission_outcome(
+            db,
+            mission,
+            outcome="covered",
+            summary="déjà couverte",
+            evidence="source_a couverte",
+            canonical_source_id="gallica",
         )
+        assert ready == [resolver]
         # The wake is queued, not posted immediately: one per resolver tick.
-        pending = db.pending_task_messages(resolver, "resolver")
-        assert pending == []
+        assert db.pending_task_messages(resolver, "resolver") == []
         assert db.get_task(resolver)["ready_at"] is not None
         assert wake_next_resolver(db, Mailbox(db)) == resolver
         pending = db.pending_task_messages(resolver, "resolver")
         assert len(pending) == 1
         assert pending[0]["sender"] == "system"
         assert "SOURCES READY" in pending[0]["body"]
-        assert "Gallica (BnF): done" in pending[0]["body"]
-        # Completing again must not post a duplicate.
-        _complete_resolver_dependencies(
-            config, db, Mailbox(db), agent_task, "done", "source added"
+        assert "covered" in pending[0]["body"]
+        assert _request(db, request_id)["status"] == "covered"
+
+        # A structured outcome is final: the supervisor must not reclassify it.
+        assert (
+            _finalize_source_mission(
+                config, db, mission, close_status="done", note="PR ouverte"
+            )
+            == "done"
         )
+        assert db.get_task(mission)["outcome"] == "covered"
+        assert _request(db, request_id)["status"] == "covered"
         assert len(db.pending_task_messages(resolver, "resolver")) == 1
     finally:
         db.close()
@@ -150,58 +199,86 @@ def test_cancel_cleanup_removes_resolver_requests(config):
         db.close()
 
 
-def test_review_request_keeps_resolver_parked(config):
-    """A PR in review is not a failure: the resolution stays parked."""
+def test_pr_open_request_keeps_resolver_parked(config):
+    """A PR waiting for merge is an active request, not a failure."""
     db = _db(config)
     try:
         resolver = db.enqueue_task("resolver", "illustrate a sentence")
         db.set_task_status(resolver, "running", agent="resolver")
-        coder = db.enqueue_task("coder", "add source gallica")
-        db.create_resolver_request(
-            resolver,
-            source_id="gallica",
-            source_name="Gallica",
-            agent_task_id=coder,
+        mission, request_id = _source_mission(db, resolver, source_id="source_a")
+        pr_url = "https://github.com/example/mnemosyne/pull/3"
+        record_mission_outcome(
+            db,
+            mission,
+            outcome="added",
+            summary="source ajoutée",
+            evidence="descripteur + connecteur + test",
+            pr_url=pr_url,
+            verification={"query": "Citroën 1933", "assets": 1},
         )
-
-        _complete_resolver_dependencies(
-            config, db, Mailbox(db), coder, "review", "PR ouverte, en attente de merge"
-        )
-
-        request = db.resolver_requests(resolver)[0]
-        assert request["status"] == "review"
+        request = _request(db, request_id)
+        assert request["status"] == "pr_open"
+        assert request["pr_url"] == pr_url
         assert db.task_waiting_on_sources(resolver) is True
         assert db.next_task(agents=("resolver",)) is None
+
+        # The mission task may close while its request stays pr_open.
+        assert (
+            _finalize_source_mission(
+                config,
+                db,
+                mission,
+                close_status="done",
+                note="PR ouverte, en attente de merge",
+            )
+            == "done"
+        )
+        assert db.get_task(mission)["status"] == "pending"
+        assert _request(db, request_id)["status"] == "pr_open"
+        assert db.task_waiting_on_sources(resolver) is True
     finally:
         db.close()
 
 
-def test_done_with_open_pr_note_does_not_fail_request(config):
-    """A finish note saying a PR is open must not become a definitive failure."""
+def test_done_with_open_pr_note_without_outcome_fails_the_mission(config):
+    """Free-text PR notes never classify a mission; missing finish_source fails it."""
     db = _db(config)
     try:
         resolver = db.enqueue_task("resolver", "illustrate a sentence")
         db.set_task_status(resolver, "running", agent="resolver")
-        coder = db.enqueue_task("coder", "add missing source")
-        db.create_resolver_request(
-            resolver,
-            source_id="missing_source",
-            source_name="Missing source",
-            agent_task_id=coder,
-        )
+        mission, request_id = _source_mission(db, resolver, source_id="missing_source")
 
-        _complete_resolver_dependencies(
+        status = _finalize_source_mission(
             config,
             db,
-            Mailbox(db),
-            coder,
-            "done",
-            "PR ouverte, pas encore mergée",
+            mission,
+            close_status="done",
+            note="PR ouverte, non mergée",
         )
 
-        request = db.resolver_requests(resolver)[0]
-        assert request["status"] == "review"
-        assert db.task_waiting_on_sources(resolver) is True
+        assert status == "failed"
+        task = db.get_task(mission)
+        assert task["outcome"] == "failed"
+        request = _request(db, request_id)
+        assert request["status"] == "failed"
+        assert request["status"] not in ("review", "pr_open")
+        evidence = json.loads(request["evidence"])
+        assert "finish_source" in evidence["evidence"]
+        assert db.get_task(resolver)["ready_at"] is not None
+    finally:
+        db.close()
+
+
+def test_finalizer_leaves_non_source_tasks_untouched(config):
+    db = _db(config)
+    try:
+        task_id = db.enqueue_task("coder", "mission technique ordinaire")
+        status = _finalize_source_mission(
+            config, db, task_id, close_status="review", note="à revoir"
+        )
+        assert status == "review"
+        assert db.get_task(task_id)["outcome"] is None
+        assert db.all_resolver_requests() == []
     finally:
         db.close()
 
@@ -252,52 +329,6 @@ def test_reconcile_ignores_bypass_ids(config):
 
         assert reconcile_resolver_requests(config, db) == 0
         assert db.resolver_requests(resolver)[0]["status"] == "failed"
-    finally:
-        db.close()
-
-
-def test_review_source_request_keeps_resolver_parked(config):
-    db = _db(config)
-    try:
-        resolver = db.enqueue_task("resolver", "illustrate a sentence")
-        db.set_task_status(resolver, "running", agent="resolver")
-        mission = db.enqueue_task("coder", "add source A")
-        db.create_resolver_request(
-            resolver, source_id="gallica", source_name="Gallica", agent_task_id=mission
-        )
-        _complete_resolver_dependencies(
-            config, db, Mailbox(db), mission, "review", "PR en revue"
-        )
-        request = db.resolver_requests(resolver)[0]
-        assert request["status"] == "review"
-        assert db.task_waiting_on_sources(resolver) is True
-    finally:
-        db.close()
-
-
-def test_done_with_open_pr_note_stays_in_review_instead_of_failed(config):
-    db = _db(config)
-    try:
-        resolver = db.enqueue_task("resolver", "illustrate a sentence")
-        db.set_task_status(resolver, "running", agent="resolver")
-        mission = db.enqueue_task("coder", "add a missing source")
-        db.create_resolver_request(
-            resolver,
-            source_id="missing_source",
-            source_name="Missing",
-            agent_task_id=mission,
-        )
-        _complete_resolver_dependencies(
-            config,
-            db,
-            Mailbox(db),
-            mission,
-            "done",
-            "PR ouverte : https://example.invalid/pr/1 (non mergée)",
-        )
-        request = db.resolver_requests(resolver)[0]
-        assert request["status"] == "review"
-        assert db.task_waiting_on_sources(resolver) is True
     finally:
         db.close()
 

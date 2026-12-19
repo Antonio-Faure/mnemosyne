@@ -25,7 +25,10 @@ from mnemosyne.resolver.agent import (
     build_system_prompt,
 )
 from mnemosyne.resolver.decision import DecisionResult
-from mnemosyne.resolver.source_requests import create_source_mission
+from mnemosyne.resolver.source_requests import (
+    create_source_mission,
+    record_mission_outcome,
+)
 
 
 def _db(config) -> Database:
@@ -209,6 +212,65 @@ def test_request_source_links_to_an_open_mission(config):
         assert linked[0]["agent_task_id"] == mission_id
         assert linked[0]["status"] == "open"
         assert linked[0]["verification_query"] == '"Belgique" 1914'
+    finally:
+        db.close()
+
+
+def test_request_source_links_to_a_pr_open_mission_already_done(config):
+    """A finished mission with a PR still open accepts another resolution."""
+    db = _db(config)
+    try:
+        first_id = _seed_task(db, config)
+        second_id = db.enqueue_task("resolver", "second sentence")
+        db.set_task_status(second_id, "running", agent="resolver")
+        mission_id, first_request = create_source_mission(
+            db,
+            resolver_task_id=first_id,
+            sentence_id="yt_demo_1",
+            source_id="kbr_be",
+            source_name="KBR Belgium",
+            api_url="https://api.kbr.be/",
+            verification_query='"Belgique" 1914',
+            reason="1914 Belgium photos",
+            objective="Intégrer KBR Belgium",
+        )
+        assert first_request
+        pr_url = "https://github.com/o/r/pull/12"
+        record_mission_outcome(
+            db,
+            mission_id,
+            outcome="added",
+            summary="source ajoutée",
+            evidence="descripteur + connecteur + test",
+            pr_url=pr_url,
+            verification={"query": '"Belgique" 1914', "assets": 1},
+        )
+        db.set_task_status(mission_id, "done", agent="coder", note="PR ouverte")
+        assert db.resolver_requests(first_id)[0]["status"] == "pr_open"
+
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=second_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        before = len(db.list_tasks())
+        result = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="kbr_be",
+                    source_name="KBR Belgium",
+                    reason="1914 Belgium photos",
+                    verification_query="Citroën 1933",
+                    api_url="https://api.kbr.be/",
+                )
+            )
+        )
+        assert result.success is True
+        assert "liée à la mission" in result.content
+        assert len(db.list_tasks()) == before
+        linked = db.resolver_requests(second_id)
+        assert len(linked) == 1
+        assert linked[0]["agent_task_id"] == mission_id
+        assert linked[0]["status"] == "open"
+        assert linked[0]["verification_query"] == '"Belgique" 1914'
+        assert linked[0]["profile_of"] is None
     finally:
         db.close()
 

@@ -2032,7 +2032,7 @@ class ResolverToolProvider(ToolProvider):
                 mission_id = int(latest.get("agent_task_id") or 0)
                 mission = self.db.get_task(mission_id) if mission_id else None
                 mission_status = str((mission or {}).get("status") or "")
-                if mission is None or mission_status not in ("pending", "running"):
+                if mission is None or mission_status not in ("pending", "running", "done"):
                     return _fail(
                         f"la source `{p.source_id}` a déjà une mission "
                         f"#{mission_id or '?'} terminée ou introuvable (statut "

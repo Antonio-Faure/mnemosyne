@@ -280,9 +280,22 @@ def test_closing_an_agent_task_wakes_the_parked_resolver(config, monkeypatch):
     """The half that was missing: a finished source task must free the resolver."""
     from mnemosyne.agents import supervisor
     from mnemosyne.agents.outcome import AgentOutcome
+    from mnemosyne.agents.source_mission import (
+        FinishSourceParams,
+        build_finish_source_tool,
+    )
 
     async def fake_browser(cfg, task, mailbox, journal, vault_get, task_id=None, max_turns=None):
-        return AgentOutcome(finish="source added")
+        tool = build_finish_source_tool(cfg, mailbox.db, task_id)
+        result = await tool.executor(
+            FinishSourceParams(
+                outcome="abandoned",
+                summary="impasse technique",
+                evidence="aucun endpoint exploitable",
+            )
+        )
+        assert result.success is True
+        return AgentOutcome(finish="impasse technique", turns=1)
 
     monkeypatch.setitem(supervisor._RUNNERS, "browser", fake_browser)
 
@@ -293,15 +306,15 @@ def test_closing_an_agent_task_wakes_the_parked_resolver(config, monkeypatch):
         db.update_task_payload(
             resolver_id, {"_search_calls": 6, "_source_search_calls": 4}
         )
-        source_task_id = db.enqueue_task(
-            "browser", "add the missing source", payload={"kind": "resolver_source"}
-        )
-        db.create_resolver_request(
-            resolver_id,
+        source_task_id, _ = create_source_mission(
+            db,
+            resolver_task_id=resolver_id,
             sentence_id="yt_demo_1",
-            source_id="gallica",
-            source_name="Gallica (BnF)",
-            agent_task_id=source_task_id,
+            source_id="source_x",
+            source_name="Source X",
+            verification_query='"Citroën" 1933',
+            objective="Intégrer Source X",
+            agent="browser",
         )
         assert db.task_waiting_on_sources(resolver_id) is True
     finally:
@@ -315,7 +328,7 @@ def test_closing_an_agent_task_wakes_the_parked_resolver(config, monkeypatch):
     db = _db(config)
     try:
         request = db.resolver_requests(resolver_id)[0]
-        assert request["status"] == "done"
+        assert request["status"] == "abandoned"
         assert db.task_waiting_on_sources(resolver_id) is False
         task = db.get_task(resolver_id)
         payload = __import__("json").loads(task["payload"])
@@ -332,6 +345,7 @@ def test_closing_an_agent_task_wakes_the_parked_resolver(config, monkeypatch):
         ]
         assert wake, "the resolver must receive a [SOURCES READY] message"
         assert wake[0]["sender"] == "system"
+        assert "abandoned" in wake[0]["body"]
     finally:
         db.close()
 
@@ -1166,7 +1180,7 @@ def test_catalog_assets_survive_a_new_activation(config):
         db.close()
 
 
-def test_finished_source_task_without_a_catalog_source_is_failed(config, monkeypatch):
+def test_source_task_closed_without_finish_source_is_failed(config, monkeypatch):
     from mnemosyne.agents import supervisor
     from mnemosyne.agents.outcome import AgentOutcome
 
@@ -1178,15 +1192,15 @@ def test_finished_source_task_without_a_catalog_source_is_failed(config, monkeyp
     try:
         resolver_id = db.enqueue_task("resolver", "illustrate a sentence")
         db.set_task_status(resolver_id, "running", agent="resolver")
-        source_task_id = db.enqueue_task(
-            "browser", "add the missing source", payload={"kind": "resolver_source"}
-        )
-        db.create_resolver_request(
-            resolver_id,
+        source_task_id, _ = create_source_mission(
+            db,
+            resolver_task_id=resolver_id,
             sentence_id="yt_demo_1",
             source_id="not_in_catalog",
             source_name="Missing source",
-            agent_task_id=source_task_id,
+            verification_query='"Citroën" 1933',
+            objective="Intégrer Missing source",
+            agent="browser",
         )
     finally:
         db.close()
@@ -1198,8 +1212,11 @@ def test_finished_source_task_without_a_catalog_source_is_failed(config, monkeyp
     db = _db(config)
     try:
         request = db.resolver_requests(resolver_id)[0]
+        assert request["agent_task_id"] == source_task_id
         assert request["status"] == "failed"
-        assert "absente du catalogue" in (request["note"] or "")
+        evidence = __import__("json").loads(request["evidence"])
+        assert "finish_source" in evidence["evidence"]
+        assert db.get_task(source_task_id)["outcome"] == "failed"
     finally:
         db.close()
 
@@ -2058,7 +2075,14 @@ def test_request_source_refuses_terminal_same_id_even_with_specialisation(config
         first = asyncio.run(tools["request_source"].executor(params))
         assert first.success is True
         mission = db.resolver_requests(task_id)[0]["agent_task_id"]
-        db.set_task_status(mission, "done", agent="coder", note="PR ouverte")
+        record_mission_outcome(
+            db,
+            mission,
+            outcome="abandoned",
+            summary="impasse",
+            evidence="aucun endpoint exploitable",
+        )
+        db.set_task_status(mission, "done", agent="coder")
 
         second = asyncio.run(
             tools["request_source"].executor(
