@@ -104,6 +104,7 @@ navigateur la demande ; la référence est stockée dans le descripteur sous
 | vam | Victoria and Albert Museum | Victoria and Albert Museum, London | GB | iiif | varies | V&A Terms and Conditions (restrictif) |
 | vatican | Vatican Library — DigiVatLib | Biblioteca Apostolica Vaticana | VA | iiif | varies | Usage gratuit non commercial d'après le site — à confirmer |
 | wellcome | Wellcome Collection | Wellcome Collection, London | GB | iiif | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) | CC BY-NC — usage non commercial |
+| musee_arts_metiers | Musée des Arts et Métiers (Cnam) — collections techniques (machines, mécanismes, engrenages) | Musée des Arts et Métiers — Cnam | FR | rest | Droits réservés — CGU du portail | Bloquée, en attente d'autorisation écrite (CGU §3 : extraction automatique / robots interdits). Méta API CollectiveAccess (`ccProxy.ashx`) documentée, connecteur inactif. Demande envoyée à musee-doc@cnam.fr le 2026-12-08. |
 
 ## Raccourcis licence
 
