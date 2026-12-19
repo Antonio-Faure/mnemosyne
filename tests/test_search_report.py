@@ -11,7 +11,11 @@ import yaml
 from mnemosyne.agents.mailbox import Mailbox
 from mnemosyne.connectors.base import Connector
 from mnemosyne.db import Database
-from mnemosyne.engine import Engine
+from mnemosyne.engine import (
+    SEARCH_ERROR_MAX_CHARS,
+    Engine,
+    sanitize_search_error,
+)
 from mnemosyne.models import Asset
 from mnemosyne.resolver.agent import (
     CatalogSearchParams,
@@ -261,6 +265,71 @@ async def test_flagged_source_is_skipped(config, monkeypatch, tmp_path):
     assert report.assets == []
 
 
+@pytest.mark.asyncio
+async def test_error_redacts_url_query_secret_and_truncates(config, monkeypatch):
+    leaked = (
+        "Client error '403 Forbidden' for url "
+        "'https://api.europeana.eu/record/v2/search.json?wskey=SUPERSECRET&query=usine' "
+        + "server details " * 120
+    )
+
+    class Leaky(Connector):
+        async def search(self, query, limit=20, **filters):
+            raise RuntimeError(leaked)
+
+    monkeypatch.setattr("mnemosyne.engine.build_connector", lambda d, http: Leaky(d, http))
+    engine = _engine(config)
+    try:
+        report = await engine.search_report("usine", source_ids=["gallica"])
+    finally:
+        await engine.aclose()
+
+    error = report.sources[0].error or ""
+    assert "SUPERSECRET" not in error
+    assert "wskey=" not in error
+    assert "403 Forbidden" in error
+    assert "api.europeana.eu/record/v2/search.json" in error
+    assert len(error) <= SEARCH_ERROR_MAX_CHARS
+    assert error.endswith("…")
+
+
+def test_sanitize_search_error_redacts_known_env_secret_values(monkeypatch):
+    monkeypatch.setenv("EUROPEANA_API_KEY", "ENVSECRETVALUE")
+
+    error = sanitize_search_error(
+        "upstream said ENVSECRETVALUE bad api_key=OTHERKEY Authorization: Bearer TOPSECRET"
+    )
+
+    assert "ENVSECRETVALUE" not in error
+    assert "OTHERKEY" not in error
+    assert "TOPSECRET" not in error
+    assert "upstream said" in error
+    assert "<redacted>" in error
+
+
+@pytest.mark.asyncio
+async def test_search_report_fallback_exception_is_sanitized(config, monkeypatch):
+    async def boom(*args, **kwargs):
+        raise RuntimeError(
+            "boom https://api.smithsonian.example/search?api_key=SUPERSECRET&q=x "
+            + "x" * 1000
+        )
+
+    engine = _engine(config)
+    try:
+        monkeypatch.setattr(engine, "_search_one_report", boom)
+        report = await engine.search_report("usine", source_ids=["gallica"])
+    finally:
+        await engine.aclose()
+
+    status = report.sources[0]
+    assert status.status == "error"
+    error = status.error or ""
+    assert "SUPERSECRET" not in error
+    assert "api.smithsonian.example" in error
+    assert len(error) <= SEARCH_ERROR_MAX_CHARS
+
+
 def _db(config) -> Database:
     return Database(config.db_file())
 
@@ -317,6 +386,38 @@ def test_catalog_search_warns_when_every_source_errors(config, monkeypatch):
     assert "HTTP 403" in result.content
     assert "ne peut pas conclure" in result.content or "trou de couverture" in result.content
     assert "aucun résultat pour" not in result.content
+
+
+def test_catalog_search_output_never_exposes_query_secret(config, monkeypatch):
+    class Leaky(Connector):
+        async def search(self, query, limit=20, **filters):
+            raise RuntimeError(
+                "Client error '403 Forbidden' for url "
+                "'https://api.europeana.eu/search.json?wskey=SUPERSECRET&query=usine'"
+            )
+
+    monkeypatch.setattr("mnemosyne.engine.build_connector", lambda d, http: Leaky(d, http))
+    db = _db(config)
+    try:
+        task_id = _seed_task(db)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        asyncio.run(
+            tools["catalog_toggle"].executor(
+                CatalogToggleParams(source_ids=["gallica"])
+            )
+        )
+        result = asyncio.run(
+            tools["catalog_search"].executor(CatalogSearchParams(query="usine"))
+        )
+    finally:
+        db.close()
+
+    assert result.success is True
+    assert "SUPERSECRET" not in result.content
+    assert "wskey=" not in result.content
+    assert "403 Forbidden" in result.content
+    assert "api.europeana.eu/search.json" in result.content
 
 
 def test_catalog_search_lists_source_status_on_success(config, monkeypatch):

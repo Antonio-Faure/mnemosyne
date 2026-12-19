@@ -6,6 +6,8 @@ Shared by the CLI, the aggregation API and the heartbeat.
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -45,6 +47,46 @@ class SourceSearchStatus:
 class SearchReport:
     assets: list[Asset]
     sources: list[SourceSearchStatus]
+
+
+SEARCH_ERROR_MAX_CHARS = 300
+_URL_QUERY_RE = re.compile(r"((?:https?|ftp)://[^\s?'\"<>)]+)\?[^\s'\"<>)]*")
+_SECRET_PARAM_RE = re.compile(
+    r"(?i)\b(api[_-]?key|wskey|apikey|key|token|access[_-]?token|secret|password)"
+    r"=([^&\s'\"<>)]+)"
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)([^\s'\"<>)]+)")
+
+
+def _known_secret_values() -> list[str]:
+    values: set[str] = set()
+    for name, value in os.environ.items():
+        upper = name.upper()
+        if not any(marker in upper for marker in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
+            continue
+        cleaned = value.strip()
+        if len(cleaned) >= 4:
+            values.add(cleaned)
+    return sorted(values, key=len, reverse=True)
+
+
+def sanitize_search_error(error: BaseException | str) -> str:
+    """Bound and redact a search error before it reaches status/tool output.
+
+    Connector exceptions can embed request URLs with query-string API keys
+    (Europeana ``wskey``, DPLA/Smithsonian ``api_key``) and arbitrary server
+    text. Keep the useful status/domain summary, strip query strings, redact
+    known secret env values, and truncate to a few hundred characters.
+    """
+    text = " ".join(str(error).split())
+    text = _URL_QUERY_RE.sub(r"\1", text)
+    for secret in _known_secret_values():
+        text = text.replace(secret, "<redacted>")
+    text = _SECRET_PARAM_RE.sub(r"\1=<redacted>", text)
+    text = _BEARER_RE.sub(r"\1<redacted>", text)
+    if len(text) > SEARCH_ERROR_MAX_CHARS:
+        text = text[: SEARCH_ERROR_MAX_CHARS - 1].rstrip() + "…"
+    return text or "erreur inconnue"
 
 
 def _is_permanent_failure(exc: Exception) -> bool:
@@ -188,7 +230,9 @@ class Engine:
                         outcomes[descriptor.id] = (
                             [],
                             SourceSearchStatus(
-                                descriptor.id, "error", error=str(result)
+                                descriptor.id,
+                                "error",
+                                error=sanitize_search_error(result),
                             ),
                         )
                     else:
@@ -409,7 +453,9 @@ class Engine:
             )
         except GovernorBlocked as exc:
             log.warning("%s: %s", descriptor.id, exc)
-            return [], SourceSearchStatus(descriptor.id, "blocked", error=str(exc))
+            return [], SourceSearchStatus(
+                descriptor.id, "blocked", error=sanitize_search_error(exc)
+            )
         except Exception as exc:  # noqa: BLE001 - one provider must not break the call
             log.warning("%s search error: %s", descriptor.id, exc)
             await self._degrade(
@@ -417,7 +463,9 @@ class Engine:
                 str(exc),
                 permanent=_is_permanent_failure(exc),
             )
-            return [], SourceSearchStatus(descriptor.id, "error", error=str(exc))
+            return [], SourceSearchStatus(
+                descriptor.id, "error", error=sanitize_search_error(exc)
+            )
         self.governor.record("search")
         record = self.db.get_source(descriptor.id)
         if record and (
