@@ -12,6 +12,7 @@ from stirrup.core.models import EmptyParams
 
 from mnemosyne.agents.mailbox import Mailbox
 from mnemosyne.db import Database
+from mnemosyne.engine import SearchReport
 from mnemosyne.resolver.agent import (
     MAX_CATALOG_SEARCHES,
     CatalogSearchParams,
@@ -855,11 +856,13 @@ def test_catalog_toggle_flips_several_sources_and_search_uses_the_perimeter(
     _write_source(sources_dir, "other", enabled=True, notes="Autre fonds.")
     seen: list[list[str] | None] = []
 
-    async def fake_search(self, query, source_ids=None, limit=20, **kwargs):
+    async def fake_search_report(self, query, source_ids=None, limit=20, **kwargs):
         seen.append(source_ids)
-        return []
+        return SearchReport(assets=[], sources=[])
 
-    monkeypatch.setattr("mnemosyne.resolver.agent.Engine.search", fake_search)
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.Engine.search_report", fake_search_report
+    )
     db = _db(config)
     try:
         task_id = _seed_task(db, config)
@@ -904,11 +907,13 @@ def test_catalog_search_has_no_source_switch():
 def test_catalog_search_budget_stops_the_loop(config, monkeypatch):
     calls: list[str] = []
 
-    async def fake_search(self, query, source_ids=None, limit=20, **kwargs):
+    async def fake_search_report(self, query, source_ids=None, limit=20, **kwargs):
         calls.append(query)
-        return []
+        return SearchReport(assets=[], sources=[])
 
-    monkeypatch.setattr("mnemosyne.resolver.agent.Engine.search", fake_search)
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.Engine.search_report", fake_search_report
+    )
     db = _db(config)
     try:
         task_id = _seed_task(db, config)
@@ -1064,10 +1069,12 @@ def test_record_illustration_falls_back_to_the_official_thumbnail(config, monkey
 
 
 def test_search_budget_survives_a_new_activation(config, monkeypatch):
-    async def fake_search(self, query, source_ids=None, limit=20, **kwargs):
-        return []
+    async def fake_search_report(self, query, source_ids=None, limit=20, **kwargs):
+        return SearchReport(assets=[], sources=[])
 
-    monkeypatch.setattr("mnemosyne.resolver.agent.Engine.search", fake_search)
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.Engine.search_report", fake_search_report
+    )
     db = _db(config)
     try:
         task_id = _seed_task(db, config)

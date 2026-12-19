@@ -33,7 +33,7 @@ from mnemosyne.agents.session_cache import cache_base_dir, persist_session
 from mnemosyne.browser.stirrup_client import build_agent_client
 from mnemosyne.config import Config
 from mnemosyne.db import Database
-from mnemosyne.engine import Engine
+from mnemosyne.engine import Engine, SourceSearchStatus
 from mnemosyne.http import HttpClient, domain_of
 from mnemosyne.journal import Journal
 from mnemosyne.logger import get_logger
@@ -103,6 +103,35 @@ def _ok(content: str) -> ToolResult[ToolUseCountMetadata]:
 
 def _fail(content: str) -> ToolResult[ToolUseCountMetadata]:
     return ToolResult(content=content, success=False, metadata=ToolUseCountMetadata())
+
+
+_FAILED_SOURCE_STATUSES = frozenset({"error", "blocked", "timeout", "skipped"})
+
+
+def _has_failed_sources(sources: list[SourceSearchStatus]) -> bool:
+    return any(source.status in _FAILED_SOURCE_STATUSES for source in sources)
+
+
+def _format_search_sources(sources: list[SourceSearchStatus]) -> str:
+    """Render the per-source report block, with an explicit coverage warning."""
+    lines = ["Sources :"]
+    for source in sources:
+        detail = source.error or (
+            f"{source.asset_count} asset(s)" if source.status == "ok" else ""
+        )
+        line = f"- {source.source_id}: {source.status}"
+        if detail:
+            line += f" ({detail})"
+        lines.append(line)
+    failed = [s for s in sources if s.status in _FAILED_SOURCE_STATUSES]
+    if failed:
+        lines.append(
+            "⚠️ "
+            + ", ".join(f"{s.source_id}={s.status}" for s in failed)
+            + " : ces sources n'ont pas permis de conclure à un trou de couverture ; "
+            "vérifie leur état (catalog_inventory) ou réessaie."
+        )
+    return "\n".join(lines)
 
 
 #: Connector words only: "Library of Congress" and "Library of Congress — Prints"
@@ -1043,7 +1072,7 @@ class ResolverToolProvider(ToolProvider):
                 self._catalog_synced = True
             engine = Engine(self.config)
             try:
-                assets = await engine.search(
+                report = await engine.search_report(
                     p.query,
                     source_ids=scope,
                     limit=per_source_limit,
@@ -1059,6 +1088,10 @@ class ResolverToolProvider(ToolProvider):
             # must not burn one of the six searches.
             self._search_calls = attempt_number
             self._save_progress()
+            assets = report.assets
+            sources = report.sources
+            sources_block = _format_search_sources(sources)
+            failed_sources = _has_failed_sources(sources)
             where = f"le périmètre ({len(scope)} source(s))"
             filters = []
             if p.date_from is not None or p.date_to is not None:
@@ -1074,9 +1107,17 @@ class ResolverToolProvider(ToolProvider):
                 filters.append(f"type={p.document_type}")
             filter_label = " · " + " · ".join(filters) if filters else ""
             if not assets:
+                if failed_sources:
+                    return _ok(
+                        f"{attempt} — aucune source n'a renvoyé d'asset exploitable "
+                        f"pour {p.query!r} dans {where}{filter_label} : ces sources "
+                        "n'ont pas permis de conclure à un trou de couverture ; "
+                        "vérifie leur état (catalog_inventory) ou réessaie.\n"
+                        + sources_block
+                    )
                 return _ok(
                     f"{attempt} — aucun résultat pour {p.query!r} dans {where}"
-                    f"{filter_label}."
+                    f"{filter_label}.\n{sources_block}"
                 )
             assets = filter_assets(
                 assets,
@@ -1089,7 +1130,7 @@ class ResolverToolProvider(ToolProvider):
                     f"{attempt} — {p.query!r} a renvoyé des résultats, mais aucun "
                     f"ne passe les filtres{filter_label}. Élargis la date ou passe "
                     "document_type=any ; ne conclus pas à un trou de couverture "
-                    "sur ce seul essai."
+                    f"sur ce seul essai.\n{sources_block}"
                 )
 
             if judge_mode and key:
@@ -1197,6 +1238,7 @@ class ResolverToolProvider(ToolProvider):
                             "le top 30 est un cutoff de classement. Visionne les "
                             "3-5 premiers avec preview_candidate avant de choisir."
                         )
+                        lines.append(sources_block)
                         if self._search_calls >= MAX_CATALOG_SEARCHES:
                             lines.append(
                                 "Dernière recherche autorisée : décide avec ces "
@@ -1243,7 +1285,13 @@ class ResolverToolProvider(ToolProvider):
                 header += (
                     "\n⚠️ " + judge_warning + "\nRésultats bruts non classés par le juge."
                 )
-            payload = header + "\n" + json.dumps(shown, ensure_ascii=False)
+            payload = (
+                header
+                + "\n"
+                + sources_block
+                + "\n"
+                + json.dumps(shown, ensure_ascii=False)
+            )
             hidden = len(ranked) - len(shown)
             if hidden > 0:
                 payload += f"\n… {hidden} autre(s) candidat(s) non affiché(s)."

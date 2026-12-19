@@ -12,6 +12,7 @@ from mnemosyne.agents import supervisor
 from mnemosyne.agents.mailbox import Mailbox
 from mnemosyne.config import Config
 from mnemosyne.db import Database
+from mnemosyne.engine import SearchReport
 from mnemosyne.models import Asset
 from mnemosyne.operator.telegram import question_text
 from mnemosyne.resolver.agent import (
@@ -100,10 +101,12 @@ def test_catalog_search_filters_exact_year_and_document_type(config, monkeypatch
         page_url="https://example.org/greve",
     )
 
-    async def fake_search(self, query, source_ids=None, limit=20, **kwargs):
-        return [portrait, strike]
+    async def fake_search_report(self, query, source_ids=None, limit=20, **kwargs):
+        return SearchReport(assets=[portrait, strike], sources=[])
 
-    monkeypatch.setattr("mnemosyne.resolver.agent.Engine.search", fake_search)
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.Engine.search_report", fake_search_report
+    )
     db = _db(config)
     try:
         task_id = _seed_task(db, config)
@@ -294,8 +297,8 @@ def test_catalog_search_judge_scores_all_and_returns_top_30(config, monkeypatch)
         for i in range(150)
     ]
 
-    async def fake_search(self, query, source_ids=None, limit=20, **kwargs):
-        return assets
+    async def fake_search_report(self, query, source_ids=None, limit=20, **kwargs):
+        return SearchReport(assets=assets, sources=[])
 
     calls = {"decide": 0}
 
@@ -312,7 +315,9 @@ def test_catalog_search_judge_scores_all_and_returns_top_30(config, monkeypatch)
                 answers=answers, model="fake", usage={}, latency_s=0.0
             )
 
-    monkeypatch.setattr("mnemosyne.resolver.agent.Engine.search", fake_search)
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.Engine.search_report", fake_search_report
+    )
     monkeypatch.setattr(
         "mnemosyne.resolver.agent.resolve_openrouter_key", lambda vault_get=None: "key"
     )
@@ -360,10 +365,12 @@ def test_catalog_search_falls_back_without_openrouter_key(config, monkeypatch):
         page_url="https://example.org/a0",
     )
 
-    async def fake_search(self, query, source_ids=None, limit=20, **kwargs):
-        return [asset]
+    async def fake_search_report(self, query, source_ids=None, limit=20, **kwargs):
+        return SearchReport(assets=[asset], sources=[])
 
-    monkeypatch.setattr("mnemosyne.resolver.agent.Engine.search", fake_search)
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.Engine.search_report", fake_search_report
+    )
     monkeypatch.setattr(
         "mnemosyne.resolver.agent.resolve_openrouter_key", lambda vault_get=None: None
     )
@@ -430,8 +437,8 @@ def test_catalog_search_judge_marks_incertain(config, monkeypatch):
         page_url="https://example.org/a0",
     )
 
-    async def fake_search(self, query, source_ids=None, limit=20, **kwargs):
-        return [asset]
+    async def fake_search_report(self, query, source_ids=None, limit=20, **kwargs):
+        return SearchReport(assets=[asset], sources=[])
 
     class UncertainClient:
         def __init__(self, **kwargs):
@@ -445,7 +452,9 @@ def test_catalog_search_judge_marks_incertain(config, monkeypatch):
                 answers=answers, model="fake", usage={}, latency_s=0.0
             )
 
-    monkeypatch.setattr("mnemosyne.resolver.agent.Engine.search", fake_search)
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.Engine.search_report", fake_search_report
+    )
     monkeypatch.setattr(
         "mnemosyne.resolver.agent.resolve_openrouter_key", lambda vault_get=None: "key"
     )

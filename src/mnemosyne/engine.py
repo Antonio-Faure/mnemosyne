@@ -8,7 +8,8 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from mnemosyne.catalog import Catalog
 from mnemosyne.config import Config
@@ -28,6 +29,22 @@ log = get_logger("engine")
 #: page through APIs (10 s pacing, 30 s HTTP timeout, 3 retries) and one dead
 #: host would otherwise stall every caller — the resolver included.
 SOURCE_SEARCH_TIMEOUT_S = 60.0
+
+SearchStatus = Literal["ok", "empty", "error", "blocked", "skipped", "timeout"]
+
+
+@dataclass
+class SourceSearchStatus:
+    source_id: str
+    status: SearchStatus
+    error: str | None = None
+    asset_count: int = 0
+
+
+@dataclass
+class SearchReport:
+    assets: list[Asset]
+    sources: list[SourceSearchStatus]
 
 
 def _is_permanent_failure(exc: Exception) -> bool:
@@ -67,45 +84,128 @@ class Engine:
         date_from: int | None = None,
         date_to: int | None = None,
     ) -> list[Asset]:
-        blocked = active_source_ids()
-        descriptors = [
-            d
-            for d in self.catalog.list()
-            if d.enabled
-            and d.id not in blocked
-            and (source_ids is None or d.id in source_ids)
-        ]
-        if not descriptors:
-            return []
-        if not self.governor.allowed("search"):
-            log.warning(
-                "daily catalog-search cap reached (%d); no provider queried",
-                self.governor.cap("search") or 0,
-            )
-            return []
-
-        results = await asyncio.gather(
-            *(
-                self._search_one(
-                    d,
-                    query,
-                    limit,
-                    date_from=date_from,
-                    date_to=date_to,
-                )
-                for d in descriptors
-            ),
-            return_exceptions=True,
+        report = await self.search_report(
+            query,
+            source_ids=source_ids,
+            limit=limit,
+            date_from=date_from,
+            date_to=date_to,
         )
+        return report.assets
+
+    async def search_report(
+        self,
+        query: str,
+        source_ids: list[str] | None = None,
+        limit: int = 20,
+        *,
+        date_from: int | None = None,
+        date_to: int | None = None,
+    ) -> SearchReport:
+        flags = active_flags()
+        descriptors_by_id = {d.id: d for d in self.catalog.list()}
+        outcomes: dict[str, tuple[list[Asset], SourceSearchStatus]] = {}
+        ordered_ids: list[str] = []
+        targets: list[SourceDescriptor] = []
+
+        if source_ids is None:
+            for descriptor in self.catalog.list():
+                if not descriptor.enabled or descriptor.id in flags:
+                    continue
+                ordered_ids.append(descriptor.id)
+                targets.append(descriptor)
+        else:
+            seen: set[str] = set()
+            for source_id in source_ids:
+                if source_id in seen:
+                    continue
+                seen.add(source_id)
+                ordered_ids.append(source_id)
+                descriptor = descriptors_by_id.get(source_id)
+                if descriptor is None:
+                    outcomes[source_id] = (
+                        [],
+                        SourceSearchStatus(
+                            source_id, "skipped", error="source inconnue"
+                        ),
+                    )
+                elif not descriptor.enabled:
+                    outcomes[source_id] = (
+                        [],
+                        SourceSearchStatus(
+                            source_id, "skipped", error="source désactivée"
+                        ),
+                    )
+                elif source_id in flags:
+                    summary = flag_summary(source_id, flags[source_id])
+                    reason = str(summary.get("reason") or "désactivation temporaire")
+                    outcomes[source_id] = (
+                        [],
+                        SourceSearchStatus(
+                            source_id,
+                            "skipped",
+                            error=f"pause temporaire : {reason}",
+                        ),
+                    )
+                else:
+                    targets.append(descriptor)
+
+        if targets:
+            if not self.governor.allowed("search"):
+                log.warning(
+                    "daily catalog-search cap reached (%d); no provider queried",
+                    self.governor.cap("search") or 0,
+                )
+                for descriptor in targets:
+                    outcomes[descriptor.id] = (
+                        [],
+                        SourceSearchStatus(
+                            descriptor.id,
+                            "blocked",
+                            error=(
+                                "plafond quotidien de recherches atteint "
+                                f"({self.governor.cap('search') or 0})"
+                            ),
+                        ),
+                    )
+            else:
+                results = await asyncio.gather(
+                    *(
+                        self._search_one_report(
+                            descriptor,
+                            query,
+                            limit,
+                            date_from=date_from,
+                            date_to=date_to,
+                        )
+                        for descriptor in targets
+                    ),
+                    return_exceptions=True,
+                )
+                for descriptor, result in zip(targets, results, strict=True):
+                    if isinstance(result, BaseException):
+                        log.debug("source search failed: %s", result)
+                        outcomes[descriptor.id] = (
+                            [],
+                            SourceSearchStatus(
+                                descriptor.id, "error", error=str(result)
+                            ),
+                        )
+                    else:
+                        outcomes[descriptor.id] = result
+
         merged: list[Asset] = []
-        for res in results:
-            if isinstance(res, list):
-                merged.extend(res)
-            elif isinstance(res, Exception):
-                log.debug("source search failed: %s", res)
+        statuses: list[SourceSearchStatus] = []
+        for source_id in ordered_ids:
+            assets, status = outcomes[source_id]
+            merged.extend(assets)
+            statuses.append(status)
         # a work aggregated by several providers (Europeana/DPLA/Commons…) is
         # one record: collapse identical title+creator across sources
-        return dedup_across_sources(normalize(merged))
+        return SearchReport(
+            assets=dedup_across_sources(normalize(merged)),
+            sources=statuses,
+        )
 
     async def search_stream(
         self,
@@ -239,6 +339,24 @@ class Engine:
         date_from: int | None = None,
         date_to: int | None = None,
     ) -> list[Asset]:
+        assets, _status = await self._search_one_report(
+            descriptor,
+            query,
+            limit,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        return assets
+
+    async def _search_one_report(
+        self,
+        descriptor: SourceDescriptor,
+        query: str,
+        limit: int,
+        *,
+        date_from: int | None = None,
+        date_to: int | None = None,
+    ) -> tuple[list[Asset], SourceSearchStatus]:
         connector = build_connector(descriptor, self.http)
         if connector is None:
             log.debug(
@@ -246,19 +364,30 @@ class Engine:
                 descriptor.id,
                 descriptor.protocol,
             )
-            return []
+            return [], SourceSearchStatus(
+                descriptor.id,
+                "skipped",
+                error=f"aucun connecteur (protocole {descriptor.protocol})",
+            )
         if not self.governor.allowed("search"):
             # read-only query: it has its own daily budget. The per-domain
             # pacing is the politeness guard here.
             log.debug("search cap reached for today; skipping %s", descriptor.id)
-            return []
+            return [], SourceSearchStatus(
+                descriptor.id,
+                "blocked",
+                error=(
+                    "plafond quotidien de recherches atteint "
+                    f"({self.governor.cap('search') or 0})"
+                ),
+            )
         rate = descriptor.rate_limit_per_s
         if rate and rate > 0 and self.governor is not None:
             # make the descriptor's declared politeness real (seconds per call)
             self.governor.set_domain_interval(domain_of(descriptor.base_url), 1.0 / float(rate))
         index = DedupIndex()
         try:
-            assets = await asyncio.wait_for(
+            raw_assets = await asyncio.wait_for(
                 connector.search(
                     query,
                     limit=limit,
@@ -273,10 +402,14 @@ class Engine:
                 descriptor.id,
                 SOURCE_SEARCH_TIMEOUT_S,
             )
-            return []
+            return [], SourceSearchStatus(
+                descriptor.id,
+                "timeout",
+                error=f"délai dépassé ({SOURCE_SEARCH_TIMEOUT_S:.0f}s)",
+            )
         except GovernorBlocked as exc:
             log.warning("%s: %s", descriptor.id, exc)
-            return []
+            return [], SourceSearchStatus(descriptor.id, "blocked", error=str(exc))
         except Exception as exc:  # noqa: BLE001 - one provider must not break the call
             log.warning("%s search error: %s", descriptor.id, exc)
             await self._degrade(
@@ -284,7 +417,7 @@ class Engine:
                 str(exc),
                 permanent=_is_permanent_failure(exc),
             )
-            return []
+            return [], SourceSearchStatus(descriptor.id, "error", error=str(exc))
         self.governor.record("search")
         record = self.db.get_source(descriptor.id)
         if record and (
@@ -294,10 +427,16 @@ class Engine:
             # A real successful search is stronger evidence than a failed
             # probe: clear a transient degraded state immediately.
             self.db.record_source_success(descriptor.id)
-        fresh = [a for a in normalize(assets) if not index.is_duplicate(a)]
+        raw = list(raw_assets or [])
+        fresh = [a for a in normalize(raw) if not index.is_duplicate(a)]
         for a in fresh:
             index.add(a)
-        return fresh
+        status: SourceSearchStatus = SourceSearchStatus(
+            descriptor.id,
+            "ok" if fresh else "empty",
+            asset_count=len(raw),
+        )
+        return fresh, status
 
     # ── verify ───────────────────────────────────────────────────────────
     async def verify(self, source_id: str) -> bool | None:
