@@ -52,6 +52,8 @@ class SourceDescriptor(BaseModel):
     priority: int = 100
     tags: list[str] = Field(default_factory=list)
     seeds: list[str] = Field(default_factory=list)
+    aliases: list[str] = Field(default_factory=list)
+    profile_of: str | None = None
     enabled: bool = True
     notes: str | None = None
     extra: dict[str, Any] = Field(default_factory=dict)

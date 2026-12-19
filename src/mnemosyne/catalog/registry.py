@@ -9,6 +9,7 @@ import yaml
 from mnemosyne.db import Database
 from mnemosyne.logger import get_logger
 from mnemosyne.models import SourceDescriptor, SourceState
+from mnemosyne.source_identity import filter_valid_descriptors
 
 log = get_logger("catalog")
 
@@ -34,7 +35,10 @@ class Catalog:
                 descriptors.append(SourceDescriptor(**raw))
             except Exception as exc:  # noqa: BLE001 - surface a clear config error
                 log.error("invalid descriptor %s: %s", path.name, exc)
-        return descriptors
+        valid, rejected = filter_valid_descriptors(descriptors)
+        for descriptor, message in rejected:
+            log.error("conflicting descriptor %s: %s", descriptor.id, message)
+        return valid
 
     def sync(self) -> list[SourceDescriptor]:
         """Upsert every descriptor into the DB (state preserved across syncs)."""
