@@ -5,7 +5,17 @@ from pathlib import Path
 import pytest
 import yaml
 
+from mnemosyne.browser import cookies as browser_cookies
 from mnemosyne.config import AppConfig, Config
+
+
+@pytest.fixture(autouse=True)
+def _no_real_browser_cookie_harvest(monkeypatch):
+    """Tests never talk to the developer's Chrome; fallback tests stub it."""
+    monkeypatch.setenv("MNEMOSYNE_BROWSER_COOKIES", "0")
+    browser_cookies.clear()
+    yield
+    browser_cookies.clear()
 
 
 @pytest.fixture

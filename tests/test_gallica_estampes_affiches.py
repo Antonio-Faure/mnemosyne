@@ -20,7 +20,7 @@ SRU = f"""<?xml version="1.0" encoding="UTF-8"?>
           <dc:title>Bibendum, pneumatiques Michelin</dc:title>
           <dc:creator>O'Galop</dc:creator>
           <dc:date>1910</dc:date>
-          <dc:type>affiche</dc:type>
+          <dc:type>image</dc:type>
           <dc:description>Affiche publicitaire pour le pneu Michelin</dc:description>
           <dc:rights>Domaine public</dc:rights>
           <dc:identifier>https://gallica.bnf.fr/{ARK}</dc:identifier>
@@ -82,9 +82,11 @@ async def test_search_parses_poster_records():
     params = http.calls[0][1]["params"]
     assert params["operation"] == "searchRetrieve"
     assert 'gallica all "Michelin"' in params["query"]
-    # La restriction estampe/affiche est forcée au niveau de la requête SRU.
-    assert 'dc.type all "estampe"' in params["query"]
-    assert 'dc.type all "affiche"' in params["query"]
+    # La restriction image est forcée au niveau de la requête SRU ; le genre
+    # affiche/estampe est ensuite déduit du texte du record.
+    assert 'dc.type all "image"' in params["query"]
+    assert 'dc.type all "estampe"' not in params["query"]
+    assert 'dc.type all "affiche"' not in params["query"]
 
 
 @pytest.mark.asyncio
@@ -108,13 +110,19 @@ async def test_doc_types_are_overridable_via_extra():
     await connector.search("Michelin", limit=5)
     params = http.calls[0][1]["params"]
     assert 'dc.type all "carte"' in params["query"]
-    assert 'dc.type all "estampe"' not in params["query"]
+    assert 'dc.type all "image"' not in params["query"]
 
 
 @pytest.mark.asyncio
 async def test_estampe_genre_is_detected():
     connector = GallicaEstampesAffichesConnector(
-        _descriptor(), FakeHttp(SRU.replace("<dc:type>affiche", "<dc:type>estampe"))
+        _descriptor(),
+        FakeHttp(
+            SRU.replace(
+                "Affiche publicitaire pour le pneu Michelin",
+                "Estampe, gravure pour le pneu Michelin",
+            )
+        ),
     )
     assets = await connector.search("Michelin", limit=5)
     assert assets[0].extra.get("genre") == "estampe"

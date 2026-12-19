@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from mnemosyne.browser.cookies import host_allowed, session_for
 from mnemosyne.logger import get_logger
 
 log = get_logger("resolver.image")
@@ -76,6 +77,27 @@ def _fallback_url(url: str) -> str | None:
                 f"{filename}?width=1280"
             )
     return None
+
+
+def _iiif_preview_url(url: str, max_dim: int) -> str | None:
+    """Ask the institution's own IIIF endpoint for a readable preview size.
+
+    This does not proxy or mirror anything: it replaces the ``full`` size
+    segment of an existing IIIF Image API URL with ``<max_dim>,``. Gallica,
+    for example, serves the same page at ``/full/1280,/0/native.jpg``.
+    """
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, ValueError):
+        return None
+    segments = parsed.path.split("/")
+    if "iiif" not in segments or len(segments) < 5:
+        return None
+    # IIIF Image API: .../{region}/{size}/{rotation}/{quality}.{format}
+    if segments[-3] not in ("full", "max"):
+        return None
+    segments[-3] = f"{max_dim},"
+    return str(parsed.copy_with(path="/".join(segments)))
 
 
 def normalise_image_url(url: str) -> str:
@@ -150,6 +172,7 @@ async def inspect_image(
         "hard_failures": [],
         "warnings": [],
         "preview": None,
+        "preview_url": None,
     }
     if not _valid_url(normalized):
         result["hard_failures"].append("URL invalide : http(s) attendu")
@@ -187,6 +210,7 @@ async def inspect_image(
     success = False
     last_error: str | None = None
     used_fallback = False
+    cookie_tried = False
     try:
         for candidate in candidates:
             for attempt in range(_MAX_ATTEMPTS):
@@ -209,7 +233,10 @@ async def inspect_image(
                             if content_length and content_length.isdigit():
                                 result["image_bytes"] = int(content_length)
                             async for chunk in response.aiter_bytes():
-                                data.extend(chunk)
+                                remaining = max_fetch_bytes - len(data)
+                                if remaining <= 0:
+                                    break
+                                data.extend(chunk[:remaining])
                                 if len(data) >= max_fetch_bytes:
                                     break
                             success = True
@@ -218,6 +245,21 @@ async def inspect_image(
                 except (httpx.HTTPError, ValueError) as exc:
                     last_error = str(exc) or type(exc).__name__
                     retryable = True
+                if (
+                    last_error == "HTTP 403"
+                    and not cookie_tried
+                    and host_allowed(candidate)
+                ):
+                    cookie_tried = True
+                    session = await session_for(candidate)
+                    if session is not None:
+                        headers.update(session.headers())
+                        log.info(
+                            "image 403 on %s: retrying with the local Chrome session",
+                            host,
+                        )
+                        retryable = True
+                        attempt_limit = attempt + 2
                 if not retryable or attempt + 1 >= attempt_limit:
                     break
                 log.debug(
@@ -230,14 +272,17 @@ async def inspect_image(
                 await asyncio.sleep(min(1.5 * (2**attempt), 8.0))
             if success:
                 break
-    finally:
-        if own_client:
-            await client.aclose()
+    except (httpx.HTTPError, ValueError) as exc:
+        # The per-attempt loop already catches request errors; this guard keeps
+        # an unexpected transport error from leaking the owned client.
+        last_error = str(exc) or type(exc).__name__
 
     if not success:
         if last_error == "HTTP 403" and host:
             _HOST_BLOCK_UNTIL[host] = time.monotonic() + _HOST_BLOCK_SECONDS
         result["hard_failures"].append(last_error or "échec de téléchargement")
+        if own_client:
+            await client.aclose()
         return result
     if host:
         _HOST_BLOCK_UNTIL.pop(host, None)
@@ -252,6 +297,8 @@ async def inspect_image(
         result["image_bytes"] = len(raw)
     if not raw:
         result["hard_failures"].append("réponse vide")
+        if own_client:
+            await client.aclose()
         return result
 
     image_format = None
@@ -302,9 +349,38 @@ async def inspect_image(
 
     result["preview"] = _preview(raw, preview_max) if preview else None
     if preview and result["preview"] is None:
+        # A huge press page (e.g. Gallica 6887×9747) is often cut at
+        # max_fetch_bytes, so Pillow can read its dimensions but not decode it.
+        # Ask the institution's own IIIF endpoint for a readable size; the
+        # native URL and dimensions stay the provenance source.
+        reduced_url = _iiif_preview_url(normalized, preview_max)
+        if reduced_url and reduced_url != normalized:
+            reduced = await inspect_image(
+                reduced_url,
+                preview_max=preview_max,
+                min_side=min_side,
+                min_bytes=min_bytes,
+                warn_side=warn_side,
+                warn_bytes=warn_bytes,
+                max_fetch_bytes=max(max_fetch_bytes, 4_000_000),
+                preview=True,
+                referer=referer,
+                client=client,
+            )
+            if reduced.get("preview"):
+                result["preview"] = reduced["preview"]
+                result["preview_url"] = reduced.get("final_url") or reduced_url
+                result["warnings"].append(
+                    f"aperçu réduit automatiquement à {preview_max} px par "
+                    "l'API IIIF de l'institution (URL et dimensions d'origine "
+                    "conservées)"
+                )
+    if preview and result["preview"] is None:
         result["warnings"].append(
             "aperçu impossible (image tronquée ou format non décodable) ; "
             "dimensions/issues vérifiées sur les en-têtes"
         )
+    if own_client:
+        await client.aclose()
     result["ok"] = not result["hard_failures"]
     return result

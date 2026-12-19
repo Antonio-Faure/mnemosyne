@@ -8,6 +8,7 @@ import httpx
 import pytest
 from PIL import Image
 
+from mnemosyne.browser.cookies import BrowserSession
 from mnemosyne.db import Database
 from mnemosyne.resolver import imagecheck
 from mnemosyne.resolver.imagecheck import inspect_image, normalise_image_url
@@ -135,6 +136,50 @@ def test_illustrations_are_unique_by_image_and_asset(config):
 
 
 @pytest.mark.asyncio
+async def test_inspect_image_fetches_a_reduced_iiif_preview_for_a_truncated_page():
+    calls: list[str] = []
+    native = _png(800, 600)
+    reduced = _png(1280, 900)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if "full/1280," in str(request.url):
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "image/png",
+                    "content-length": str(len(reduced)),
+                },
+                content=reduced,
+            )
+        return httpx.Response(
+            200,
+            headers={
+                "content-type": "image/png",
+                "content-length": str(len(native)),
+            },
+            content=native,
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    result = await inspect_image(
+        "https://gallica.bnf.fr/iiif/ark:/12148/x/f1/full/full/0/native.jpg",
+        client=client,
+        max_fetch_bytes=100,
+        min_side=10,
+        min_bytes=10,
+        preview_max=1280,
+    )
+    await client.aclose()
+    assert result["ok"] is True
+    assert result["preview"]
+    assert "full/1280," in result["preview_url"]
+    assert result["final_url"].endswith("native.jpg")
+    assert any("réduit automatiquement" in warning for warning in result["warnings"])
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_inspect_image_retries_a_transient_403(monkeypatch):
     calls = {"n": 0}
     payload = _png()
@@ -222,6 +267,48 @@ async def test_inspect_image_uses_the_institution_fallback_url(monkeypatch):
     assert "1024" in result["final_url"]
     assert any("repli" in warning for warning in result["warnings"])
     assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_inspect_image_retries_a_gallica_403_with_the_browser_session(monkeypatch):
+    calls: list[dict[str, str]] = []
+    payload = _png()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append({key.lower(): value for key, value in request.headers.items()})
+        if len(calls) == 1:
+            return httpx.Response(403, headers={"content-type": "text/html"}, content=b"no")
+        return httpx.Response(
+            200,
+            headers={"content-type": "image/png", "content-length": str(len(payload))},
+            content=payload,
+        )
+
+    async def fake_session(_url, force=False):
+        return BrowserSession(
+            host="gallica.bnf.fr",
+            user_agent="Chrome-test",
+            cookies={"cf_clearance": "token"},
+            fetched_at=0.0,
+        )
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("mnemosyne.resolver.imagecheck.session_for", fake_session)
+    monkeypatch.setattr("mnemosyne.resolver.imagecheck.asyncio.sleep", no_sleep)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    result = await inspect_image(
+        "https://gallica.bnf.fr/iiif/ark:/12148/x/f1/full/full/0/native.jpg",
+        client=client,
+        min_side=10,
+        min_bytes=10,
+    )
+    await client.aclose()
+    assert result["ok"] is True
+    assert len(calls) == 2
+    assert calls[1]["cookie"] == "cf_clearance=token"
+    assert calls[1]["user-agent"] == "Chrome-test"
 
 
 @pytest.mark.asyncio

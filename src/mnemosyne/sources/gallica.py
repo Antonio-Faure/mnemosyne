@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 
 from mnemosyne.connectors.base import Connector
 from mnemosyne.models import Asset
+from mnemosyne.sources.gallica_common import date_clause
 from mnemosyne.util import parse_year
 
 _ARK_RE = re.compile(r"(ark:/12148/[A-Za-z0-9._-]+)")
@@ -26,10 +27,13 @@ def _texts(elem: ET.Element, name: str) -> list[str]:
 
 class GallicaConnector(Connector):
     async def search(self, query: str, limit: int = 20, **filters) -> list[Asset]:
+        cql = f'gallica all "{query}"' + date_clause(
+            filters.get("date_from"), filters.get("date_to")
+        )
         params = {
             "operation": "searchRetrieve",
             "version": "1.2",
-            "query": f'gallica all "{query}"',
+            "query": cql,
             "maximumRecords": str(min(limit, 50)),
             "startRecord": "1",
         }

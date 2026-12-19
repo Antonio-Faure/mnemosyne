@@ -2,7 +2,7 @@
 
 Source sœur **photo-only** du connecteur `gallica` générique. Même API
 officielle (SRU Dublin Core + images exposées via IIIF, aucun scraping HTML),
-mais la requête SRU est restreinte au type documentaire « photographie » afin de
+mais la requête SRU est restreinte au type documentaire « image » afin de
 ne plus enfouir les collections photographiques des agences de presse sous les
 livres et les journaux.
 
@@ -24,6 +24,7 @@ import xml.etree.ElementTree as ET
 
 from mnemosyne.connectors.base import Connector
 from mnemosyne.models import Asset
+from mnemosyne.sources.gallica_common import date_clause
 from mnemosyne.util import parse_year
 
 _ARK_RE = re.compile(r"(ark:/12148/[A-Za-z0-9._-]+)")
@@ -31,9 +32,10 @@ _ARK_RE = re.compile(r"(ark:/12148/[A-Za-z0-9._-]+)")
 #: Agences de presse dont les photographies sont visées par cette source sœur.
 _AGENCIES = ("Agence Rol", "Agence Meurisse", "Agence Mondial")
 
-#: Valeur du facette `dc.type` de Gallica qui isole les photographies.
-#: Surchargeable via `descriptor.extra["doc_type"]`.
-_PHOTO_TYPE = "photographie"
+#: Valeur du facette `dc.type` de Gallica qui isole les images (photographies,
+#: affiches, estampes). The old value `photographie` is not a real SRU facet and
+#: returned zero records. Surchargeable via `descriptor.extra["doc_type"]`.
+_PHOTO_TYPE = "image"
 
 #: Champs Dublin Core où l'on cherche une mention d'agence de presse.
 _AGENCY_FIELDS = (
@@ -67,6 +69,7 @@ class GallicaAgencesPhotosConnector(Connector):
         # Restriction *au niveau requête* : sinon les livres/journaux dominent le
         # classement et enfouissent les photographies (cf. connecteur `gallica`).
         cql = f'(gallica all "{query}") and (dc.type all "{doc_type}")'
+        cql += date_clause(filters.get("date_from"), filters.get("date_to"))
         params = {
             "operation": "searchRetrieve",
             "version": "1.2",

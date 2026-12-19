@@ -5,6 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from mnemosyne.browser.cookies import BrowserSession
 from mnemosyne.http import HttpClient
 
 
@@ -50,6 +51,35 @@ async def test_403_is_reported_to_the_governor_and_not_retried():
 
     assert governor.blocks == ["blocked.example.org"]
     assert calls == ["https://blocked.example.org/page"]  # no retry on a denial
+
+
+@pytest.mark.asyncio
+async def test_403_on_gallica_retries_with_the_browser_session(monkeypatch):
+    calls: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.headers.get("cookie"))
+        if len(calls) == 1:
+            return httpx.Response(403, request=request)
+        return httpx.Response(200, json={"ok": True}, request=request)
+
+    async def fake_session(_url, force=False):
+        return BrowserSession(
+            host="gallica.bnf.fr",
+            user_agent="Chrome-test",
+            cookies={"cf_clearance": "token"},
+            fetched_at=0.0,
+        )
+
+    monkeypatch.setattr("mnemosyne.http.session_for", fake_session)
+    client = _client(handler)
+    try:
+        payload = await client.get_json("https://gallica.bnf.fr/SRU?operation=searchRetrieve")
+    finally:
+        await client.aclose()
+
+    assert payload == {"ok": True}
+    assert calls == [None, "cf_clearance=token"]
 
 
 @pytest.mark.asyncio

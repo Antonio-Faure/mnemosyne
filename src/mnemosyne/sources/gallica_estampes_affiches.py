@@ -26,14 +26,15 @@ import xml.etree.ElementTree as ET
 
 from mnemosyne.connectors.base import Connector
 from mnemosyne.models import Asset
+from mnemosyne.sources.gallica_common import date_clause
 from mnemosyne.util import parse_year
 
 _ARK_RE = re.compile(r"(ark:/12148/[A-Za-z0-9._-]+)")
 
-#: Valeurs du facette `dc.type` de Gallica qui isolent les estampes et les
-#: affiches (Département des Estampes et de la photographie). Surchargeable via
-#: `descriptor.extra["doc_types"]` (liste ou chaîne).
-_DEFAULT_DOC_TYPES = ("estampe", "affiche")
+#: Valeurs du facette `dc.type` de Gallica qui isolent les images (les valeurs
+#: `estampe`/`affiche` ne sont pas des facettes SRU réelles et renvoyaient zéro).
+#: Surchargeable via `descriptor.extra["doc_types"]` (liste ou chaîne).
+_DEFAULT_DOC_TYPES = ("image",)
 
 #: Genres exposés dans `extra.genre` / tag `genre:<nom>`, par ordre de
 #: préférence (l'affiche, plus spécifique, prime sur l'estampe).
@@ -70,6 +71,7 @@ class GallicaEstampesAffichesConnector(Connector):
         # dominent le classement et enfouissent les affiches (cf. `gallica`).
         type_clause = " or ".join(f'(dc.type all "{t}")' for t in doc_types)
         cql = f'(gallica all "{query}") and ({type_clause})'
+        cql += date_clause(filters.get("date_from"), filters.get("date_to"))
         params = {
             "operation": "searchRetrieve",
             "version": "1.2",
@@ -92,7 +94,7 @@ class GallicaEstampesAffichesConnector(Connector):
             if _localname(record.tag) != "record":
                 continue
             asset = self._parse_record(record)
-            if asset:
+            if asset and asset.extra.get("genre"):
                 assets.append(asset)
             if len(assets) >= limit:
                 break
@@ -145,9 +147,20 @@ class GallicaEstampesAffichesConnector(Connector):
 
     @staticmethod
     def _detect_genre(record: ET.Element) -> str | None:
-        """Return the document genre (affiche/estampe) declared in the record."""
-        haystack = " ".join(_texts(record, "type")).lower()
+        """Return the document genre (affiche/estampe) from the record text.
+
+        ``dc.type`` only says ``image``; the genre is in the title, description,
+        subject or a more specific type field.  A record with no print/poster
+        signal is not emitted by this source.
+        """
+        fields = ("title", "description", "subject", "type")
+        haystack = " ".join(
+            text for name in fields for text in _texts(record, name)
+        ).lower()
         for genre in _GENRES:
             if genre in haystack:
                 return genre
+        for term in ("gravure", "lithographie", "caricature", "estampe"):
+            if term in haystack:
+                return "estampe"
         return None

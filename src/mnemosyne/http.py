@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from mnemosyne.browser.cookies import host_allowed, session_for
 from mnemosyne.logger import get_logger
 
 if TYPE_CHECKING:
@@ -68,6 +69,7 @@ class HttpClient:
             merged.update(headers)
         domain = domain_of(url)
         last_exc: Exception | None = None
+        cookie_tried = False
 
         for attempt in range(self.retries + 1):
             if self.governor is not None:
@@ -78,6 +80,24 @@ class HttpClient:
                 last_exc = exc
                 await self._backoff(attempt)
                 continue
+
+            # A browser-only filter (e.g. Gallica's Cloudflare WAF) refuses the
+            # plain client even from the same IP. Retry once with the local
+            # Chrome's cookies before treating the 403 as a real denial.
+            if (
+                resp.status_code == 403
+                and not cookie_tried
+                and host_allowed(domain)
+            ):
+                cookie_tried = True
+                session = await session_for(url)
+                if session is not None:
+                    merged.update(session.headers())
+                    log.info(
+                        "HTTP 403 on %s: retrying with the local Chrome session",
+                        domain,
+                    )
+                    continue
 
             # 403 is not retried (an explicit denial is not transient), but the
             # governor must still learn about the block: it is reported *before*

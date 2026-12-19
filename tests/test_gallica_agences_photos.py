@@ -20,7 +20,7 @@ SRU = f"""<?xml version="1.0" encoding="UTF-8"?>
           <dc:title>Usine Citroën, quai de Javel</dc:title>
           <dc:creator>Agence Mondial</dc:creator>
           <dc:date>1932</dc:date>
-          <dc:type>photographie</dc:type>
+          <dc:type>image</dc:type>
           <dc:description>Vue de l'usine automobile</dc:description>
           <dc:rights>Domaine public</dc:rights>
           <dc:identifier>https://gallica.bnf.fr/{ARK}</dc:identifier>
@@ -59,6 +59,22 @@ def _descriptor(**extra: Any) -> SourceDescriptor:
 
 
 @pytest.mark.asyncio
+async def test_date_filter_is_forwarded_to_sru():
+    http = FakeHttp(SRU)
+    connector = GallicaAgencesPhotosConnector(_descriptor(), http)
+    await connector.search("Citroën", limit=5, date_from=1933, date_to=1933)
+    params = http.calls[0][1]["params"]
+    assert 'dc.date all "1933"' in params["query"]
+
+    http = FakeHttp(SRU)
+    connector = GallicaAgencesPhotosConnector(_descriptor(), http)
+    await connector.search("Citroën", limit=5, date_from=1930, date_to=1935)
+    params = http.calls[0][1]["params"]
+    assert 'dc.date >= "1930"' in params["query"]
+    assert 'dc.date <= "1935"' in params["query"]
+
+
+@pytest.mark.asyncio
 async def test_search_parses_photo_records():
     http = FakeHttp(SRU)
     connector = GallicaAgencesPhotosConnector(_descriptor(), http)
@@ -82,8 +98,8 @@ async def test_search_parses_photo_records():
     params = http.calls[0][1]["params"]
     assert params["operation"] == "searchRetrieve"
     assert 'gallica all "Citroën"' in params["query"]
-    # La restriction photo-only est forcée au niveau de la requête SRU.
-    assert 'dc.type all "photographie"' in params["query"]
+    # La restriction image-only est forcée au niveau de la requête SRU.
+    assert 'dc.type all "image"' in params["query"]
 
 
 @pytest.mark.asyncio
