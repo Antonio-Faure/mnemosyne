@@ -105,6 +105,34 @@ les connexions vers des institutions peu couvertes et les corrections
 d'informations. Ouvrez une issue ou une pull request :
 <https://github.com/Antonio-Faure/mnemosyne>.
 
+### Démarrage rapide
+
+Prérequis : Python 3.11+ (Node 20+ seulement pour l'interface de l'Observatoire).
+
+```bash
+make install                    # crée .venv et installe le paquet en mode dev
+cp .env.example .env            # renseigne les secrets (voir docs/CREDENTIALS.md)
+make test                       # suite pytest
+make lint                       # ruff
+make vocab                      # vérifie la nomenclature (docs/NOMENCLATURE.md)
+```
+
+Pour exécuter les agents en local, installe aussi les extras utiles :
+`.venv/bin/pip install -e '.[agent]'` (et `.[browser]` pour l'agent navigateur).
+
+En Docker (cœur + Chrome + Observatoire) :
+
+```bash
+cp .env.example .env
+docker compose up -d --build    # ou : make up
+```
+
+- `mnemosyne` : heartbeat, Chrome headful (CDP `127.0.0.1:9222`, noVNC
+  `127.0.0.1:6080`), agents. Il n'expose pas d'API.
+- `observatory` : API et interface sur <http://127.0.0.1:8090/explorer>.
+- En mode local sans Docker : `make serve` expose l'API et la page sur
+  <http://127.0.0.1:8080/explorer>.
+
 ### API
 
 ```bash
@@ -155,6 +183,36 @@ mnemosyne run
 L'architecture, les connecteurs et l'état des sources sont documentés dans
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) et
 [`docs/SOURCES.md`](docs/SOURCES.md).
+
+### Architecture et agents
+
+- **Cœur** : un heartbeat durable (SQLite WAL) planifie les jobs (vérification
+  des sources, rodage, journaux) ; un gouverneur adaptatif règle le rythme des
+  requêtes et les quotas ; un registre de sources charge les descripteurs
+  `config/sources/*.yaml` et leurs connecteurs (`src/mnemosyne/sources/`).
+- **Recherche live** : l'API FastAPI interroge les sources en parallèle, sans
+  télécharger ni copier les images. `/search` renvoie le JSON classé et
+  `/search/stream` le flux NDJSON progressif ; la page `/explorer` les affiche.
+- **Archivist** : deux équipes d'agents autonomes, pilotées par le heartbeat.
+  **Le Résolveur** cherche l'image d'une phrase (résultats classés, juge de
+  présence, vérification par l'opérateur) et demande à l'Atelier une source
+  manquante. **L'Atelier** réunit l'agent codeur (connecteurs, tests, PR) et
+  l'agent navigateur (comptes, accès, e-mails, helpers) ; une mission de source
+  porte un contrat vérifiable avant d'ouvrir une PR.
+- **Observatoire** : deux kanbans en lecture seule (Le Résolveur et L'Atelier),
+  les sessions, la chronologie et l'état des demandes de sources. Détail :
+  [`docs/OBSERVATORY.md`](docs/OBSERVATORY.md).
+- **Opérateur** : les agents posent leurs questions par Telegram (un bot par
+  agent) ou par la CLI ; une seule question ouverte par agent, sans bloquer les
+  autres tâches. Détail : [`docs/OPERATEUR-TELEGRAM.md`](docs/OPERATEUR-TELEGRAM.md).
+- **Sécurité et provenance** : secrets chiffrés dans le coffre (`vault/`),
+  aucune image hébergée ou proxyfiée, URLs officielles des institutions. Voir
+  [`docs/CREDENTIALS.md`](docs/CREDENTIALS.md) et
+  [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
+
+Pour modifier l'interface de l'Observatoire : `cd web && npm install && npm run
+build`. Les prompts des agents sont dans `agents/*.md` et les skills de méthode
+dans `harness/skills/`.
 
 ## Licence
 
@@ -260,6 +318,34 @@ The code is MIT-licensed. Contributions are welcome, especially connections to
 under-covered institutions and information fixes. Open an issue or a pull
 request: <https://github.com/Antonio-Faure/mnemosyne>.
 
+### Quick start
+
+Requirements: Python 3.11+ (Node 20+ only for the Observatory interface).
+
+```bash
+make install                    # create .venv and install the package for dev
+cp .env.example .env            # fill in secrets (see docs/CREDENTIALS.md)
+make test                       # pytest suite
+make lint                       # ruff
+make vocab                      # check the nomenclature (docs/NOMENCLATURE.md)
+```
+
+To run agents locally, install the relevant extras too:
+`.venv/bin/pip install -e '.[agent]'` (and `.[browser]` for the browser agent).
+
+With Docker (core + Chrome + Observatory):
+
+```bash
+cp .env.example .env
+docker compose up -d --build    # or: make up
+```
+
+- `mnemosyne`: heartbeat, headful Chrome (CDP `127.0.0.1:9222`, noVNC
+  `127.0.0.1:6080`) and agents. It does not expose the API.
+- `observatory`: API and interface at <http://127.0.0.1:8090/explorer>.
+- Local mode without Docker: `make serve` exposes the API and page at
+  <http://127.0.0.1:8080/explorer>.
+
 #### API
 
 ```bash
@@ -307,6 +393,36 @@ mnemosyne run
 Architecture, connectors and source status are documented in
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
 [`docs/SOURCES.md`](docs/SOURCES.md).
+
+#### Architecture and agents
+
+- **Core**: a durable heartbeat (SQLite WAL) schedules jobs (source
+  verification, warmup, journals); an adaptive governor paces requests and
+  quotas; a source registry loads descriptors from `config/sources/*.yaml` and
+  their connectors (`src/mnemosyne/sources/`).
+- **Live search**: the FastAPI API queries sources in parallel without
+  downloading or copying images. `/search` returns ranked JSON and
+  `/search/stream` streams progressive NDJSON; the `/explorer` page displays
+  them.
+- **Archivist**: two autonomous agent teams driven by the heartbeat.
+  **The Resolver** finds an image for a sentence (ranked results, keyword
+  judge, operator validation) and asks the Atelier for a missing source.
+  **The Atelier** brings together the coder agent (connectors, tests, PRs) and
+  the browser agent (accounts, access, emails, helpers); a source mission must
+  meet a verifiable contract before opening a PR.
+- **Observatory**: two read-only kanban boards (The Resolver and The Atelier),
+  sessions, chronology and source-request statuses. Details:
+  [`docs/OBSERVATORY.md`](docs/OBSERVATORY.md).
+- **Operator**: agents ask questions over Telegram (one bot per agent) or the
+  CLI; one open question per agent at a time, without blocking other tasks.
+  Details: [`docs/OPERATEUR-TELEGRAM.md`](docs/OPERATEUR-TELEGRAM.md).
+- **Security and provenance**: secrets encrypted in the vault (`vault/`), no
+  hosted or proxied images, official institution URLs. See
+  [`docs/CREDENTIALS.md`](docs/CREDENTIALS.md) and
+  [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
+
+To modify the Observatory interface: `cd web && npm install && npm run build`.
+Agent prompts live in `agents/*.md` and method skills in `harness/skills/`.
 
 ### Licence
 
