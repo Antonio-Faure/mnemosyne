@@ -22,10 +22,15 @@ from mnemosyne.resolver.agent import (
     RequestSourceParams,
     ResolverToolProvider,
     SearchTranscriptParams,
+    SourceSearchParams,
     VideoContextParams,
+    WaitForSourcesParams,
     WebResearchParams,
+    _normalise_source_results,
     _parse_bing_rss,
+    _source_document_types,
 )
+from mnemosyne.resolver.hashing import dhash, hamming
 
 
 def _db(config) -> Database:
@@ -54,12 +59,28 @@ def _seed_task(db: Database, config) -> int:
     return task_id
 
 
-def _seed_asset(provider, asset_id: str, image_url: str, thumbnail_url: str = "") -> None:
+def _seed_asset(
+    provider,
+    asset_id: str,
+    image_url: str,
+    thumbnail_url: str = "",
+    *,
+    title: str = "",
+    year: int | None = None,
+    license: str = "",
+    rights: str = "",
+) -> None:
     provider._catalog_assets[asset_id] = {
         "image_url": image_url,
         "thumbnail_url": thumbnail_url,
         "page_url": f"https://example.org/notice/{asset_id}",
         "source_id": "wikimedia",
+        "title": title,
+        "description": "",
+        "year": year,
+        "date_text": str(year) if year is not None else "",
+        "license": license,
+        "rights": rights,
     }
 
 
@@ -112,7 +133,9 @@ def test_request_source_creates_agent_task_and_dependency(config):
         assert len(requests) == 1
         assert requests[0]["agent_task_id"] == agent_task["id"]
         assert db.task_waiting_on_sources(task_id) is True
-        wait_msg = asyncio.run(by_name["wait_for_sources"].executor(EmptyParams()))
+        wait_msg = asyncio.run(
+            provider.wait_for_sources_tool().executor(WaitForSourcesParams())
+        )
         assert wait_msg.success is True
         assert "1 source" in wait_msg.content
         asyncio.run(provider.__aexit__(None, None, None))
@@ -277,6 +300,10 @@ def test_closing_an_agent_task_wakes_the_parked_resolver(config, monkeypatch):
         payload = __import__("json").loads(db.get_task(resolver_id)["payload"])
         assert payload["_search_calls"] == 0
         assert payload["_source_search_calls"] == 0
+        assert payload.get("_ready_to_wake") is True
+        # The wake is deliberately progressive: one resolution per resolver tick.
+        woke = supervisor.wake_next_resolver(db, Mailbox(db))
+        assert woke == resolver_id
         wake = [
             message
             for message in db.list_messages()
@@ -321,6 +348,13 @@ def test_record_result_cannot_self_validate_while_a_question_is_open(config):
             image_url="https://example.org/chosen.jpg",
             image_context="Troupes belges",
             asset_id="a1",
+        )
+        db.record_resolver_review(
+            task_id,
+            ask_id="ask-1",
+            decision="valide",
+            asset_id="a1",
+            image_url="https://example.org/chosen.jpg",
         )
         allowed = asyncio.run(
             by_name["record_result"].executor(
@@ -506,7 +540,7 @@ def _fake_image_check(url: str, **kwargs):
     }
 
 
-def test_record_illustration_records_the_exact_image_and_result(config, monkeypatch):
+def test_record_illustration_records_a_provisional_image_then_result(config, monkeypatch):
     async def fake(url, **kwargs):
         return _fake_image_check(url)
 
@@ -536,6 +570,23 @@ def test_record_illustration_records_the_exact_image_and_result(config, monkeypa
         assert stored["sentence"] == params.sentence
         assert stored["image_context"] == params.image_context
         assert stored["quality"] == []
+        # The illustration is provisional: no verdict before the operator.
+        assert db.get_resolver_result(task_id) is None
+        db.record_resolver_review(
+            task_id,
+            ask_id="ask-photo",
+            decision="valide",
+            asset_id="asset-photo",
+            image_url=stored["image_url"],
+        )
+        verdict = asyncio.run(
+            tools["record_result"].executor(
+                RecordResultParams(
+                    status="partial", asset_id="asset-photo", evidence="validé"
+                )
+            )
+        )
+        assert verdict.success is True
         assert db.get_resolver_result(task_id)["status"] == "partial"
         assert db.get_resolver_result(task_id)["asset_id"] == "asset-photo"
         asyncio.run(provider.__aexit__(None, None, None))
@@ -710,7 +761,14 @@ def test_pending_operator_question_writes_nothing(config):
         db.close()
 
 
-def _write_source(sources_dir, source_id: str, *, enabled: bool, notes: str) -> None:
+def _write_source(
+    sources_dir,
+    source_id: str,
+    *,
+    enabled: bool,
+    notes: str,
+    tags: list[str] | None = None,
+) -> None:
     (sources_dir / f"{source_id}.yaml").write_text(
         yaml.safe_dump(
             {
@@ -721,6 +779,7 @@ def _write_source(sources_dir, source_id: str, *, enabled: bool, notes: str) -> 
                 "auth": "none",
                 "enabled": enabled,
                 "notes": notes,
+                "tags": tags or [],
                 "seeds": ["test seed"],
             }
         ),
@@ -745,7 +804,9 @@ def test_catalog_toggle_flips_the_session_perimeter(config, sources_dir):
         assert inventory.success is True
         assert "global=activée" in inventory.content
         assert "global=désactivée" in inventory.content
-        assert "recherche=oui" in inventory.content
+        # New default: nothing is selected until the resolver chooses.
+        assert "recherche=non" in inventory.content
+        assert "périmètre de recherche : 0" in inventory.content
         assert "contexte: Bibliothèque nationale de France" in inventory.content
         assert "contexte: Fonds local désactivé" in inventory.content
 
@@ -754,6 +815,13 @@ def test_catalog_toggle_flips_the_session_perimeter(config, sources_dir):
         )
         assert blocked.success is False
         assert "désactivée globalement" in blocked.content
+
+        on = asyncio.run(
+            tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["gallica"]))
+        )
+        assert on.success is True
+        assert "activée(s) : gallica" in on.content
+        assert "1/1" in on.content
 
         off = asyncio.run(
             tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["gallica"]))
@@ -766,14 +834,13 @@ def test_catalog_toggle_flips_the_session_perimeter(config, sources_dir):
             tools["catalog_search"].executor(CatalogSearchParams(query="1900"))
         )
         assert empty.success is False
-        assert "périmètre de recherche vide" in empty.content
+        assert "aucune source sélectionnée" in empty.content
 
-        on = asyncio.run(
+        again = asyncio.run(
             tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["gallica"]))
         )
-        assert on.success is True
-        assert "activée(s) : gallica" in on.content
-        assert "1/1" in on.content
+        assert again.success is True
+        assert "1/1" in again.content
 
         listed = asyncio.run(tools["catalog_inventory"].executor(EmptyParams()))
         assert "recherche=oui" in listed.content
@@ -787,7 +854,7 @@ def test_catalog_toggle_flips_several_sources_and_search_uses_the_perimeter(
     _write_source(sources_dir, "other", enabled=True, notes="Autre fonds.")
     seen: list[list[str] | None] = []
 
-    async def fake_search(self, query, source_ids=None, limit=20):
+    async def fake_search(self, query, source_ids=None, limit=20, **kwargs):
         seen.append(source_ids)
         return []
 
@@ -798,32 +865,32 @@ def test_catalog_toggle_flips_several_sources_and_search_uses_the_perimeter(
         provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
         tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
 
-        both_off = asyncio.run(
-            tools["catalog_toggle"].executor(
-                CatalogToggleParams(source_ids=["gallica", "other"])
-            )
-        )
-        assert both_off.success is True
-        assert "désactivée(s) : gallica, other" in both_off.content
-        assert "0/2" in both_off.content
-
-        asyncio.run(tools["catalog_search"].executor(CatalogSearchParams(query="1900")))
-        assert seen == []  # the empty perimeter never reaches the engine
-
-        asyncio.run(
-            tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["gallica"]))
-        )
-        asyncio.run(tools["catalog_search"].executor(CatalogSearchParams(query="1900")))
-        assert seen[-1] == ["gallica"]
-
         both_on = asyncio.run(
             tools["catalog_toggle"].executor(
                 CatalogToggleParams(source_ids=["gallica", "other"])
             )
         )
-        assert "activée(s) : other" in both_on.content
-        assert "désactivée(s) : gallica" in both_on.content
-        assert "1/2" in both_on.content
+        assert both_on.success is True
+        assert "activée(s) : gallica, other" in both_on.content
+        assert "2/2" in both_on.content
+
+        asyncio.run(tools["catalog_search"].executor(CatalogSearchParams(query="1900")))
+        assert sorted(seen[-1] or []) == ["gallica", "other"]
+
+        one_off = asyncio.run(
+            tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["gallica"]))
+        )
+        assert "désactivée(s) : gallica" in one_off.content
+        assert "1/2" in one_off.content
+        asyncio.run(tools["catalog_search"].executor(CatalogSearchParams(query="1900")))
+        assert seen[-1] == ["other"]
+
+        empty = asyncio.run(
+            tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["other"]))
+        )
+        assert "0/2" in empty.content
+        asyncio.run(tools["catalog_search"].executor(CatalogSearchParams(query="1900")))
+        assert seen[-1] == ["other"]  # empty perimeter never reaches the engine
     finally:
         db.close()
 
@@ -836,7 +903,7 @@ def test_catalog_search_has_no_source_switch():
 def test_catalog_search_budget_stops_the_loop(config, monkeypatch):
     calls: list[str] = []
 
-    async def fake_search(self, query, source_ids=None, limit=20):
+    async def fake_search(self, query, source_ids=None, limit=20, **kwargs):
         calls.append(query)
         return []
 
@@ -846,6 +913,9 @@ def test_catalog_search_budget_stops_the_loop(config, monkeypatch):
         task_id = _seed_task(db, config)
         provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
         tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        asyncio.run(
+            tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["gallica"]))
+        )
 
         for number in range(1, MAX_CATALOG_SEARCHES + 1):
             result = asyncio.run(
@@ -993,7 +1063,7 @@ def test_record_illustration_falls_back_to_the_official_thumbnail(config, monkey
 
 
 def test_search_budget_survives_a_new_activation(config, monkeypatch):
-    async def fake_search(self, query, source_ids=None, limit=20):
+    async def fake_search(self, query, source_ids=None, limit=20, **kwargs):
         return []
 
     monkeypatch.setattr("mnemosyne.resolver.agent.Engine.search", fake_search)
@@ -1002,6 +1072,9 @@ def test_search_budget_survives_a_new_activation(config, monkeypatch):
         task_id = _seed_task(db, config)
         first = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
         tools = {tool.name: tool for tool in asyncio.run(first.__aenter__())}
+        asyncio.run(
+            tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["gallica"]))
+        )
         for number in range(2):
             result = asyncio.run(
                 tools["catalog_search"].executor(
@@ -1186,6 +1259,13 @@ def test_record_result_refuses_a_different_asset(config, monkeypatch):
         )
         assert bad.success is False
         assert "asset_id incohérent" in bad.content
+        db.record_resolver_review(
+            task_id,
+            ask_id="ask-asset",
+            decision="valide",
+            asset_id="asset-a",
+            image_url="https://example.org/a.jpg",
+        )
         good = asyncio.run(
             tools["record_result"].executor(
                 RecordResultParams(status="match", asset_id="asset-a", evidence="ok")
@@ -1274,6 +1354,12 @@ def test_web_research_is_context_only_and_budgeted(config, monkeypatch):
 
     monkeypatch.setattr("mnemosyne.resolver.agent._bing_search", fake_bing)
     monkeypatch.setattr("mnemosyne.resolver.agent._fetch_page_text", fake_page)
+    monkeypatch.delenv("TINYFISH_API_KEY", raising=False)
+    monkeypatch.delenv("tinyfish_api_key", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("openrouter_api_key", raising=False)
+    config.resolver.tinyfish_enabled = False
+    config.resolver.triage_enabled = False
     db = _db(config)
     try:
         task_id = _seed_task(db, config)
@@ -1294,6 +1380,740 @@ def test_web_research_is_context_only_and_budgeted(config, monkeypatch):
         assert blocked.success is False
         assert "budget" in blocked.content
         assert provider._catalog_assets == {}
+        asyncio.run(provider.__aexit__(None, None, None))
+    finally:
+        db.close()
+
+
+def test_record_result_requires_a_validated_review(config, monkeypatch):
+    async def fake(url, **kwargs):
+        return _fake_image_check(url)
+
+    monkeypatch.setattr("mnemosyne.resolver.agent.inspect_image", fake)
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        _seed_asset(provider, "asset-a", "https://example.org/a.jpg")
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        recorded = asyncio.run(
+            tools["record_illustration"].executor(
+                RecordIllustrationParams(
+                    image_url="https://example.org/a.jpg",
+                    sentence="In 1914, Belgium was invaded.",
+                    context="contexte",
+                    image_context="bon asset",
+                    asset_id="asset-a",
+                )
+            )
+        )
+        assert recorded.success is True
+        blocked = asyncio.run(
+            tools["record_result"].executor(
+                RecordResultParams(status="match", asset_id="asset-a")
+            )
+        )
+        assert blocked.success is False
+        assert "pas été validée" in blocked.content
+
+        db.record_resolver_review(
+            task_id,
+            ask_id="ask-1",
+            decision="refuse",
+            asset_id="asset-a",
+            image_url="https://example.org/a.jpg",
+        )
+        refused = asyncio.run(
+            tools["record_result"].executor(
+                RecordResultParams(status="match", asset_id="asset-a")
+            )
+        )
+        assert refused.success is False
+
+        db.record_resolver_review(
+            task_id,
+            ask_id="ask-2",
+            decision="valide",
+            asset_id="asset-other",
+            image_url="https://example.org/a.jpg",
+        )
+        mismatch = asyncio.run(
+            tools["record_result"].executor(
+                RecordResultParams(status="match", asset_id="asset-a")
+            )
+        )
+        assert mismatch.success is False
+        assert "autre asset" in mismatch.content
+
+        db.record_resolver_review(
+            task_id,
+            ask_id="ask-3",
+            decision="valide",
+            asset_id="asset-a",
+            image_url="https://example.org/a.jpg",
+        )
+        good = asyncio.run(
+            tools["record_result"].executor(
+                RecordResultParams(status="match", asset_id="asset-a")
+            )
+        )
+        assert good.success is True
+    finally:
+        db.close()
+
+
+def test_record_illustration_refuses_a_perceptual_duplicate(config, monkeypatch):
+    async def fake(url, **kwargs):
+        return _fake_image_check(url)
+
+    monkeypatch.setattr("mnemosyne.resolver.agent.inspect_image", fake)
+    db = _db(config)
+    try:
+        first_task = _seed_task(db, config)
+        first = ResolverToolProvider(config, Mailbox(db), task_id=first_task)
+        _seed_asset(first, "asset-a", "https://example.org/a.jpg")
+        first_tools = {tool.name: tool for tool in asyncio.run(first.__aenter__())}
+        recorded = asyncio.run(
+            first_tools["record_illustration"].executor(
+                RecordIllustrationParams(
+                    image_url="https://example.org/a.jpg",
+                    sentence="In 1914, Belgium was invaded.",
+                    context="contexte",
+                    image_context="première image",
+                    asset_id="asset-a",
+                )
+            )
+        )
+        assert recorded.success is True
+
+        second_task = db.enqueue_task("resolver", "another sentence")
+        db.set_task_status(second_task, "running", agent="resolver")
+        second = ResolverToolProvider(config, Mailbox(db), task_id=second_task)
+        _seed_asset(second, "asset-b", "https://example.org/b.jpg")
+        second_tools = {tool.name: tool for tool in asyncio.run(second.__aenter__())}
+        duplicate = asyncio.run(
+            second_tools["record_illustration"].executor(
+                RecordIllustrationParams(
+                    image_url="https://example.org/b.jpg",
+                    sentence="Another sentence.",
+                    context="contexte",
+                    image_context="même image sous une autre URL",
+                    asset_id="asset-b",
+                )
+            )
+        )
+        assert duplicate.success is False
+        assert "doublon perceptuel" in duplicate.content
+    finally:
+        db.close()
+
+
+def test_normalise_source_results_dedupes_and_classifies():
+    rows = [
+        {
+            "title": "Archives nationales — fonds photographique",
+            "url": "https://www.archives-nationales.culture.gouv.fr/photo",
+            "snippet": "archives",
+        },
+        {
+            "title": "Archives nationales",
+            "url": "https://archives-nationales.culture.gouv.fr/",
+            "snippet": "doublon",
+        },
+        {
+            "title": "Bibliothèque nationale de France",
+            "url": "https://www.bnf.fr/fr",
+            "snippet": "bibliothèque",
+        },
+        {
+            "title": "Facebook",
+            "url": "https://www.facebook.com/archive",
+            "snippet": "social",
+        },
+    ]
+    result = _normalise_source_results(rows)
+    assert [row["domain"] for row in result] == [
+        "archives-nationales.culture.gouv.fr",
+        "bnf.fr",
+    ]
+    assert result[0]["kind"] == "archives"
+    assert result[1]["kind"] == "bibliothèque"
+
+
+def test_source_document_types_from_tags():
+    assert _source_document_types(["photography", "industry"]) == ["industrie", "photo"]
+    assert _source_document_types(["books"]) == ["livres"]
+    assert _source_document_types(["press"]) == ["presse"]
+    assert _source_document_types(["presse"]) == ["presse"]
+
+
+def test_request_source_requires_an_endpoint_url(config):
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        result = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="kbr_be",
+                    source_name="KBR Belgium",
+                    reason="1914 Belgium photos",
+                )
+            )
+        )
+        assert result.success is False
+        assert "URL d'API" in result.content
+    finally:
+        db.close()
+
+
+def test_inventory_shows_state_and_document_types(config, sources_dir):
+    _write_source(
+        sources_dir,
+        "photo_fund",
+        enabled=True,
+        notes="Fonds photo.",
+        tags=["photography", "industry"],
+    )
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        result = asyncio.run(tools["catalog_inventory"].executor(EmptyParams()))
+        assert result.success is True
+        assert "état=" in result.content
+        assert "types: industrie, photo" in result.content
+        assert "types de documents:" in result.content
+        assert "photo (1)" in result.content
+    finally:
+        db.close()
+
+
+def test_preview_includes_rights_metadata(config, monkeypatch):
+    async def fake(url, **kwargs):
+        return _fake_image_check(url)
+
+    monkeypatch.setattr("mnemosyne.resolver.agent.inspect_image", fake)
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        _seed_asset(
+            provider,
+            "asset-meta",
+            "https://example.org/meta.jpg",
+            title="André Citroën",
+            year=1933,
+            license="Public domain",
+            rights="BnF, utilisation libre",
+        )
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        from mnemosyne.resolver.agent import PreviewCandidateParams
+
+        result = asyncio.run(
+            tools["preview_candidate"].executor(
+                PreviewCandidateParams(asset_id="asset-meta")
+            )
+        )
+        assert result.success is True
+        text = result.content[0] if isinstance(result.content, list) else result.content
+        assert "licence=Public domain" in text
+        assert "année=1933" in text
+        assert "André Citroën" in text
+    finally:
+        db.close()
+
+
+def test_dhash_is_stable_for_identical_images():
+    png = _png_bytes()
+    assert dhash(png) is not None
+    assert hamming(dhash(png), dhash(png)) == 0
+
+
+def test_request_source_rejects_image_and_social_endpoints(config):
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        image = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="photo_host",
+                    source_name="Photo host",
+                    reason="photos",
+                    api_url="https://example.org/photo.jpg",
+                )
+            )
+        )
+        assert image.success is False
+        assert "est une image" in image.content
+
+        social = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="photo_host",
+                    source_name="Photo host",
+                    reason="photos",
+                    api_url="https://www.facebook.com/archive",
+                )
+            )
+        )
+        assert social.success is False
+        assert "réseau social" in social.content
+    finally:
+        db.close()
+
+
+def test_probe_source_detects_a_iiif_manifest(config, monkeypatch):
+    class FakeResponse:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+        text = (
+            '{"@context": "http://iiif.io/api/presentation/3/context.json", '
+            '"type": "Manifest", "items": []}'
+        )
+        content = text.encode()
+
+        def json(self):
+            import json as _json
+
+            return _json.loads(self.text)
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+        async def get(self, url, **kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.HttpClient", lambda *args, **kwargs: FakeClient()
+    )
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        from mnemosyne.resolver.agent import ProbeSourceParams
+
+        result = asyncio.run(
+            tools["probe_source"].executor(
+                ProbeSourceParams(url="https://example.org/iiif/manifest")
+            )
+        )
+        assert result.success is True
+        assert "IIIF manifest probable" in result.content
+        assert '"type": "Manifest"' in result.content
+    finally:
+        db.close()
+
+
+def test_operator_review_is_tied_to_the_image_the_operator_saw(config, monkeypatch):
+    async def fake_ask(*args, **kwargs):
+        return {"ask_id": "ask-1", "status": "answered", "answer": "Valide"}
+
+    monkeypatch.setattr("mnemosyne.resolver.agent.ask_operator", fake_ask)
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        db.upsert_resolver_illustration(
+            task_id,
+            segment_id="yt_demo_1",
+            sentence="In 1914, Belgium was invaded.",
+            context="contexte",
+            image_url="https://example.org/new.jpg",
+            image_context="image courante",
+            asset_id="asset-new",
+        )
+        db.create_ask(
+            "ask-1",
+            task_id,
+            "resolver",
+            "Valide cette image ?",
+            [{"label": "Valide"}, {"label": "Refuse"}],
+            image_url="https://example.org/old.jpg",
+        )
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        from mnemosyne.operator.models import AskOperatorParams
+
+        result = asyncio.run(
+            tools["ask_operator"].executor(
+                AskOperatorParams(
+                    question="Valide cette image ?",
+                    options=[{"label": "Valide"}, {"label": "Refuse"}],
+                    image_url="https://example.org/old.jpg",
+                )
+            )
+        )
+        assert result.success is True
+        review = db.latest_resolver_review(task_id)
+        assert review["decision"] == "valide"
+        assert review["image_url"] == "https://example.org/old.jpg"
+        assert review["asset_id"] is None
+
+        db.answer_ask("ask-1", "Valide")
+        verdict = asyncio.run(
+            tools["record_result"].executor(
+                RecordResultParams(status="match", asset_id="asset-new")
+            )
+        )
+        assert verdict.success is False
+        assert "autre image" in verdict.content
+    finally:
+        db.close()
+
+
+class _FakeTriageClient:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def decide(self, *, state, questions):
+        import json
+
+        from mnemosyne.resolver.decision import DecisionResult
+
+        leads = json.loads(state[1].split("\n", 1)[1])
+        by_id = {item["id"]: item for item in leads}
+        strict = "Deuxième passe stricte" in next(iter(questions.values()))[
+            "instructions"
+        ]
+        answers = {}
+        for key in questions:
+            index = int(key[1:].split("__", 1)[0])
+            title = by_id[f"c{index}"]["title"].lower()
+            if "blog" in title:
+                probability = 0.05
+            elif "archives" in title:
+                probability = 0.90
+            else:
+                probability = 0.80 if strict else 0.50
+            answers[key] = {"type": "noul", "noul": probability}
+        return DecisionResult(
+            answers=answers, model="fake-decider", usage={}, latency_s=0.0
+        )
+
+
+def _tiny_source_rows():
+    return [
+        {
+            "title": "Archives nationales — fonds photographique",
+            "url": "https://archives-nationales.culture.gouv.fr/photo",
+            "snippet": "archives",
+            "site_name": "archives-nationales.culture.gouv.fr",
+        },
+        {
+            "title": "Blog photo",
+            "url": "https://blog.example.org/citroen",
+            "snippet": "blog",
+            "site_name": "blog.example.org",
+        },
+        {
+            "title": "Musée de l'automobile",
+            "url": "https://musee.example.org/collection",
+            "snippet": "musée",
+            "site_name": "musee.example.org",
+        },
+    ]
+
+
+def test_source_search_uses_tinyfish_and_decision_triage(config, monkeypatch):
+    async def fake_tiny(query, **kwargs):
+        return _tiny_source_rows()
+
+    async def fake_bing(query, limit=6):
+        raise AssertionError("Bing must not be called when TinySearch works")
+
+    monkeypatch.setenv("TINYFISH_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter")
+    monkeypatch.setattr("mnemosyne.resolver.agent.tiny_search", fake_tiny)
+    monkeypatch.setattr("mnemosyne.resolver.agent._bing_search", fake_bing)
+    monkeypatch.setattr("mnemosyne.resolver.agent.DecisionClient", _FakeTriageClient)
+    config.resolver.triage_min_keep = 0
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        result = asyncio.run(
+            tools["source_search"].executor(
+                SourceSearchParams(query="Citroën 1933 photographies")
+            )
+        )
+        assert result.success is True
+        assert "TinySearch" in result.content
+        assert "Triage : 2/3 retenues" in result.content
+        assert "Archives nationales" in result.content
+        assert "Blog photo" not in result.content
+        assert "Écartées par le triage" in result.content
+        assert "reformule avec « archives »" in result.content
+        assert provider._source_search_calls == 1
+    finally:
+        db.close()
+
+
+def test_source_search_falls_back_to_bing_when_tinyfish_fails(config, monkeypatch):
+    async def fake_tiny(query, **kwargs):
+        raise RuntimeError("quota")
+
+    async def fake_bing(query, limit=6):
+        return [
+            {
+                "title": "Archives de la ville",
+                "url": "https://archives.example.org/photo",
+                "snippet": "fonds photo",
+            }
+        ]
+
+    monkeypatch.setenv("TINYFISH_API_KEY", "test-key")
+    monkeypatch.setattr("mnemosyne.resolver.agent.tiny_search", fake_tiny)
+    monkeypatch.setattr("mnemosyne.resolver.agent._bing_search", fake_bing)
+    config.resolver.triage_enabled = False
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        result = asyncio.run(
+            tools["source_search"].executor(SourceSearchParams(query="fonds photo"))
+        )
+        assert result.success is True
+        assert "Bing" in result.content
+        assert "TinySearch indisponible" in result.content
+        assert "Archives de la ville" in result.content
+    finally:
+        db.close()
+
+
+def test_web_research_uses_tinyfetch_markdown(config, monkeypatch):
+    from mnemosyne.websearch import FetchedPage
+
+    async def fake_tiny(query, **kwargs):
+        return [
+            {
+                "title": "Les munitionnettes",
+                "url": "https://histoire.example.org/munitionnettes",
+                "snippet": "court extrait",
+                "site_name": "histoire.example.org",
+            }
+        ]
+
+    async def fake_fetch(urls, **kwargs):
+        return {
+            urls[0]: FetchedPage(
+                url=urls[0],
+                final_url=urls[0],
+                title="Les munitionnettes",
+                description="",
+                text="Texte long sur les munitionnettes en 1916.",
+            )
+        }
+
+    async def forbidden(url, max_chars=1200):
+        raise AssertionError("plain fetch must not be called when TinyFetch works")
+
+    monkeypatch.setenv("TINYFISH_API_KEY", "test-key")
+    monkeypatch.setattr("mnemosyne.resolver.agent.tiny_search", fake_tiny)
+    monkeypatch.setattr("mnemosyne.resolver.agent.tiny_fetch", fake_fetch)
+    monkeypatch.setattr("mnemosyne.resolver.agent._fetch_page_text", forbidden)
+    config.resolver.triage_enabled = False
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        result = asyncio.run(
+            tools["web_research"].executor(
+                WebResearchParams(query="munitionnettes 1916")
+            )
+        )
+        assert result.success is True
+        assert "Texte long sur les munitionnettes" in result.content
+    finally:
+        db.close()
+
+
+def test_source_search_keeps_raw_leads_when_triage_fails(config, monkeypatch):
+    async def fake_tiny(query, **kwargs):
+        return _tiny_source_rows()
+
+    class BrokenDecisionClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def decide(self, **kwargs):
+            raise RuntimeError("decider down")
+
+    monkeypatch.setenv("TINYFISH_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter")
+    monkeypatch.setattr("mnemosyne.resolver.agent.tiny_search", fake_tiny)
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.DecisionClient", BrokenDecisionClient
+    )
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        result = asyncio.run(
+            tools["source_search"].executor(
+                SourceSearchParams(query="Citroën 1933 photographies")
+            )
+        )
+        assert result.success is True
+        assert "triage indisponible" in result.content
+        assert "Archives nationales" in result.content
+        assert "Blog photo" in result.content
+    finally:
+        db.close()
+
+
+def test_wait_for_sources_fails_without_a_pending_request(config):
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        result = asyncio.run(
+            provider.wait_for_sources_tool().executor(WaitForSourcesParams())
+        )
+        assert result.success is False
+        assert "aucune source" in result.content
+    finally:
+        db.close()
+
+
+def test_request_source_refuses_terminal_same_id_even_with_specialisation(config):
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        params = RequestSourceParams(
+            source_id="source_done",
+            source_name="Source done",
+            reason="first request",
+            api_url="https://example.invalid/api",
+        )
+        first = asyncio.run(tools["request_source"].executor(params))
+        assert first.success is True
+        mission = db.resolver_requests(task_id)[0]["agent_task_id"]
+        db.set_task_status(mission, "done", agent="coder", note="PR ouverte")
+
+        second = asyncio.run(
+            tools["request_source"].executor(
+                params.model_copy(update={"specialisation": True})
+            )
+        )
+        assert second.success is False
+        assert "déjà une mission" in second.content
+        assert "Ne recrée pas" in second.content
+        assert len(db.resolver_requests(task_id)) == 1
+        asyncio.run(provider.__aexit__(None, None, None))
+    finally:
+        db.close()
+
+
+def test_request_source_refuses_same_family_without_specialisation(config):
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        first = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="test_family_articles",
+                    source_name="Test family articles",
+                    reason="press articles",
+                    api_url="https://example.invalid/SRU",
+                )
+            )
+        )
+        assert first.success is True
+        second = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="test_family_fascicules",
+                    source_name="Test family fascicules",
+                    reason="another press profile",
+                    api_url="https://example.invalid/SRU",
+                )
+            )
+        )
+        assert second.success is False
+        assert "même famille" in second.content
+        assert len(db.resolver_requests(task_id)) == 1
+        asyncio.run(provider.__aexit__(None, None, None))
+    finally:
+        db.close()
+
+
+def test_inventory_lists_atelier_source_requests(config):
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        created = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="inventory_source",
+                    source_name="Inventory source",
+                    reason="inventory test",
+                    api_url="https://example.invalid/api",
+                )
+            )
+        )
+        assert created.success is True
+        inventory = asyncio.run(tools["catalog_inventory"].executor(EmptyParams()))
+        assert "Demandes de source (Atelier)" in inventory.content
+        assert "inventory_source" in inventory.content
+        assert "une source = une mission" in inventory.content
+        asyncio.run(provider.__aexit__(None, None, None))
+    finally:
+        db.close()
+
+
+def test_request_source_refuses_alias_same_source_even_with_specialisation(config):
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        first = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="citroen_heritage",
+                    source_name="Citroën heritage",
+                    reason="first alias",
+                    api_url="https://example.invalid/api",
+                )
+            )
+        )
+        assert first.success is True
+        second = asyncio.run(
+            tools["request_source"].executor(
+                RequestSourceParams(
+                    source_id="conservatoire_citroen",
+                    source_name="Conservatoire Citroën",
+                    reason="same institution, new name",
+                    api_url="https://example.invalid/api",
+                    specialisation=True,
+                )
+            )
+        )
+        assert second.success is False
+        assert "déjà" in second.content
+        assert len(db.resolver_requests(task_id)) == 1
         asyncio.run(provider.__aexit__(None, None, None))
     finally:
         db.close()

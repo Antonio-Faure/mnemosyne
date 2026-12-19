@@ -17,7 +17,7 @@ remember("europeana_api_key", "<value>")     # browser agent tool (real tool)
 ```
 
 The `remember` tool refuses the reserved keys (`github_token`,
-`opencode_api_key`): only the operator sets those.
+`opencode_api_key`, `openrouter_api_key`): only the operator sets those.
 
 At startup, `Engine` runs `export_vault_secrets()`
 (`src/mnemosyne/secrets.py`): for every descriptor with a `key_env`, the matching
@@ -41,7 +41,40 @@ editing `.env`.
 |--------------------|----------------------------------|
 | `github_token`     | coder agent (push + PR)          |
 | `opencode_api_key` | LLM client (fallback)            |
+| `openrouter_api_key` | keyword judge + web-lead triage (Perplexity Decider via OpenRouter) |
+| `tinyfish_api_key` | TinySearch / TinyFetch (source and context retrieval) |
 | `<source>_api_key` | connectors (via the bridge)      |
+
+### OpenRouter (juge de mots-clés)
+
+Le mode juge de `catalog_search` (`brief` + `keywords`) utilise l'API Decisions
+d'OpenRouter (`perplexity/pplx-decider-v1.3:free`). La clé se lit dans
+`OPENROUTER_API_KEY` (ou `openrouter_api_key`), puis dans le vault sous
+`openrouter_api_key` :
+
+```bash
+mnemosyne vault set openrouter_api_key "<clé>"
+```
+
+Sans clé, `catalog_search` renvoie les résultats bruts avec un avertissement
+et le Résolveur peut continuer. Le juge ne reçoit que du texte (descriptions),
+jamais les images.
+
+### TinyFish (recherche de sources et de contexte)
+
+`source_search` et `web_research` utilisent **TinySearch** (résultats
+structurés) et **TinyFetch** (markdown propre) quand la clé est disponible.
+La clé se lit dans `TINYFISH_API_KEY` (ou `tinyfish_api_key`), puis dans le
+vault sous `tinyfish_api_key` :
+
+```bash
+mnemosyne vault set tinyfish_api_key "<clé>"
+```
+
+Sans clé, les outils retombent sur Bing RSS + fetch simple, sans erreur.
+Quotas gratuits TinyFish : 12 000 recherches/jour et 1 000 URLs/jour. Les
+résultats restent des **pistes** : aucune image n'est téléchargée et
+`probe_source` reste la preuve qu'un endpoint existe.
 
 ## Rules
 

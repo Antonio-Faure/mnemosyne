@@ -1,0 +1,317 @@
+# Méthode de résolution — une phrase, un document d'époque
+
+Tu ne cherches pas « une image de X ». Tu cherches **le document d'époque qui
+porte le contexte de la phrase** : une coupure de presse, une photo de presse,
+une caricature, une gravure, une affiche, un acte, un certificat. Un portrait
+ou une usine générique n'est pas un résultat et ne comble pas un trou de
+couverture.
+
+## Le test avant de choisir
+
+Pose-toi cette question avant d'enregistrer une image :
+
+> « Est-ce que cette image **montre le document** dont parle la phrase, ou
+> est-ce que j'illustre le sujet **par proximité** ? »
+
+Si c'est la deuxième réponse, ce n'est pas un résultat : c'est un trou de
+couverture. Demande la source qui détient le document, ou abstiens-toi.
+
+## 0. Fiche de compréhension — avant toute recherche
+
+Lis la fiche de contexte vidéo, puis le fait s'il existe. Écris noir sur blanc :
+
+- ce que la phrase affirme : qui, quoi, où, quand, événement ;
+- ce que l'image doit montrer ou prouver ;
+- ce qu'il faut exclure : anachronisme, autre lieu, autre personne, sujet
+  générique, simple logo ;
+- le type de document attendu : coupure de presse, photo de presse, caricature,
+  gravure, affiche, acte, certificat, document de société.
+
+Si un référent reste flou, utilise dans cet ordre :
+
+1. `video_context` pour élargir la fenêtre et le plan ;
+2. `search_transcript` pour retrouver un terme, un lieu, une personne ;
+3. `read_transcript` pour lire une plage précise ;
+4. `web_research` pour le contexte historique externe (texte seulement).
+
+`web_research` utilise TinySearch/TinyFetch quand la clé est configurée
+(repli Bing sinon) : les pages hors sujet sont écartées par un triage du modèle
+de décision. Une piste marquée `?` est incertaine et conservée ; ne la traite
+pas comme une preuve. Ces pages ne fournissent jamais une image ni une source.
+
+Si le référent reste indécidable après ces outils, termine en `ambiguous` ou
+pose une question précise à l'opérateur. Ne cherche jamais au hasard.
+
+## 1. Hypothèses de documents
+
+Formule 2 à 4 hypothèses **de documents**, pas de portraits :
+
+- la photo de presse de l'événement (date + lieu + acteurs) ;
+- la coupure de presse qui titre sur l'événement ;
+- la caricature ou la gravure de l'époque ;
+- l'affiche, l'acte, le certificat ou le document de société ;
+- le portrait d'un acteur **seulement** si la phrase parle de lui ; jamais
+  pour combler un trou de couverture sur l'entreprise, l'événement ou l'objet.
+
+Chaque hypothèse doit pouvoir se traduire en une requête et une source. Si tu
+ne peux pas nommer le document attendu, tu n'as pas encore compris la phrase.
+
+Le type de document peut t'aider à choisir les sources, mais il **n'entre ni
+dans les mots-clés ni dans le score du juge**.
+
+## 2. Sources — périmètre vide au départ
+
+Le périmètre commence **vide**. `catalog_inventory` liste les sources, mais
+aucune n'est interrogée tant que tu ne l'as pas choisie.
+
+Choisis 2 à 4 sources selon le type de document :
+
+- photos de presse : `gallica_agences_photos`, `europeana`,
+  `wikimedia_commons_photos` ;
+- pages de journal / coupures : `gallica` (presse), `europeana` ;
+- estampes, affiches, caricatures : `gallica_estampes_affiches`,
+  `paris_musees`, `met` ;
+- archives d'entreprises : `anmt` (seeds seulement), `la_contemporaine_argonnaute`.
+
+`catalog_toggle(source_ids=[...])` active ou désactive les sources pour cette
+session. Une source désactivée globalement ou temporairement flaggée ne peut
+pas être activée : ne la demande pas, choisis-en une autre.
+
+Une source est pertinente si elle détient plausiblement des images de **ce
+sujet, à cette date, dans ce lieu**, pas si elle contient des images en général.
+
+## 3. Mots-clés et juge de présence
+
+Avant de juger, écris une liste de **3 à 12 mots-clés concrets** :
+
+- entités résolues : `André Citroën`, `Pierre Michelin`, `Lazard` ;
+- événement/action : `grève`, `démission`, `liquidation`, `conseil d'administration` ;
+- lieu : `Javel`, `Montlhéry`, `tribunal de commerce` ;
+- acteur collectif : `ouvriers`, `banquiers`.
+
+Pas de date dans les mots-clés : la date est une question séparée. Pas de type
+de document. Pas de mot-clé obligatoire : tout est additif.
+
+Appelle ensuite **`catalog_search` avec `keywords`** (c'est le mode juge) :
+
+```text
+catalog_search(query, brief, keywords, date_from, date_to, limit=200)
+```
+
+- `query` décrit ce que l'image doit montrer ;
+- `brief` est la phrase et son contexte (ce que l'image doit illustrer), pas la
+  réponse attendue ;
+- `keywords` est ta liste ;
+- `date_from`/`date_to` forment la fenêtre binaire.
+
+Le juge lit **uniquement les descriptions** des candidats, jamais les images.
+Pour chaque mot-clé, il renvoie une probabilité de présence :
+
+- si le mot-clé est **déjà présent exactement** dans le titre ou la description
+  (accents/casse normalisés, frontières de mots), il est marqué présent **sans
+  appeler le modèle** ; seuls les mots-clés absents partent au juge ;
+- `P >= 0,70` → présent (`✓`) ;
+- `P < 0,30` → absent (`✗`) ;
+- `0,30 <= P < 0,70` → rejugé avec un critère strict ; si encore incertain,
+  marqué `incertain` et compté absent.
+
+La date est lue dans les métadonnées (`year`/`date_text`), pas envoyée au
+modèle : dans la fenêtre → présente, hors fenêtre → absente, inconnue →
+`incertain`. Les mots-clés ont un poids 1, la date un poids 2.
+
+`catalog_search` en **mode juge** rend le **top 30** classé par `x/X`. Le juge
+n'élimine personne : les candidats suivants sont seulement sous le cutoff. Sans
+`keywords`, `catalog_search` rend des lignes brutes pour une exploration rapide ;
+le classement de référence est le mode juge.
+
+## 4. Lire le classement
+
+Pour chaque candidat du top 30 :
+
+- `x/X` : nombre de mots-clés présents + date, sur le total ;
+- `✓` : présent, `✗` : absent, `incertain` : incertain (compté absent) ;
+- la date : `✓`, `✗` ou `incertain` ;
+- le titre, l'année, la description courte et l'`asset_id`.
+
+Tu dois **réfléchir à la pertinence** avant de visionner : quels mots-clés
+manquent ? Le score est-il porté par la date ou par les entités ? Un
+`incertain` sur un mot-clé central est un signal : vérifie l'image toi-même.
+Le juge ne voit pas l'image ; il ne peut pas reconnaître un visage ni juger un
+cadrage.
+
+Ne renvoie pas les 150 candidats : le top 30 est la shortlist de travail.
+
+## 5. Visionner avant de choisir
+
+`preview_candidate(asset_id)` affiche l'image réelle, ses dimensions et son
+poids, **sans rien écrire**. Utilise-le sur les 3 meilleurs candidats maximum
+(5 aperçus par résolution). Vérifie :
+
+- le sujet est visible et correspond à la phrase ;
+- la date et le lieu sont cohérents ;
+- le cadrage, la lisibilité, la résolution ;
+- le détail qui justifie la phrase (une foule, une tribune, un titre, une
+  machine, un acteur) ;
+- l'absence de doublon visuel : la même photo peut apparaître via deux sources.
+
+Ne choisis pas un candidat que tu n'as pas vu.
+
+## 6. Enregistrer, puis faire valider
+
+`record_illustration` enregistre une **illustration provisoire** : asset du
+catalogue, URL exacte, phrase, contexte, ce que montre l'image. Il vérifie le
+lien, les dimensions, le poids, l'unicité et les **doublons perceptuels**
+(dHash) contre les images déjà retenues. Il n'écrit pas le verdict final.
+
+Ensuite `ask_operator` avec :
+
+- `Valide — l'image correspond` ;
+- `Refuse — mauvaise correspondance` ;
+- `Ambigu — à revoir`.
+
+Passe aussi `image_url` (l'URL exacte de l'image) pour que l'opérateur voie
+l'aperçu dans Telegram. Cite la description, la date, la source, les droits et
+l'URL exacte. Explique pourquoi c'est défendable, et ce que l'image ne montre
+pas.
+
+- **Valide** : appelle `record_result(match)` ou `record_result(partial)` pour
+  figer le verdict, puis `finish`.
+- **Refuse** : choisis le candidat suivant de la shortlist, rappelle
+  `record_illustration`, puis `ask_operator`. Si la shortlist est épuisée,
+  passe au diagnostic.
+- **Ambigu** : demande ce qui gêne (sujet, date, cadrage, interprétation), puis
+  décide. Si l'ambiguïté est dans la phrase, termine en `ambiguous`.
+
+Pas d'auto-validation : `record_result(match|partial)` est refusé tant que la
+dernière review opérateur n'est pas `valide` **sur le même asset et la même
+URL**. Une question encore ouverte bloque aussi le verdict.
+
+Avant d'enregistrer un portrait, une usine générique, un logo ou une image
+postérieure, vérifie que ce n'est pas un **fallback de couverture** : si le
+catalogue n'a aucun document du sujet, de la période ou du type attendu, ce
+n'est pas une illustration `partial`, c'est un trou de couverture à traiter à
+l'étape 8. Un repli ne « ferme » jamais le trou.
+
+## 7. Diagnostiquer l'échec avant d'abstenir
+
+Si aucune image n'est défendable, reprends dans l'ordre :
+
+1. **Mots-clés** : as-tu cherché le document ou seulement le nom ? Essaie une
+   variante de mots-clés, ou ajuste la fenêtre de date, puis relance
+   `catalog_search` en mode juge dans la limite du budget.
+2. **Sources** : le périmètre contenait-il les bonnes sources ? Les as-tu
+   sélectionnées, ou laissées vides ? Une source de texte n'est pas une source
+   photo.
+3. **Couverture** : les meilleures sources du catalogue couvrent-elles
+   réellement ce sujet, cette date, ce lieu ? Deux recherches de noms qui ne
+   renvoient que des livres/périodiques/portraits = trou de couverture.
+
+Ne demande pas une source avant d'avoir fait ce diagnostic. Ne demande jamais
+une source déjà au catalogue, déjà demandée, ou déjà refusée : utilise
+`catalog_toggle` + `catalog_search`, ou cherche une autre source.
+
+Si le diagnostic conclut à un **trou de couverture réel** (aucun document du
+sujet, de la période ou du type attendu dans le catalogue), la suite logique
+passe avant tout enregistrement de repli :
+
+1. `source_search` pour nommer l'institution ou le fonds qui détient le document ;
+2. `probe_source` pour prouver un endpoint API/IIIF/recherche réel ;
+3. `request_source` une fois par source ;
+4. `wait_for_sources` et arrêt du tour.
+
+Un portrait, une usine générique, un logo ou une image postérieure ne comble
+pas ce trou : il masque l'absence du document. Ce n'est qu'après le retour
+`[SOURCES READY]` (source ajoutée ou refusée) que tu peux revenir à un candidat
+de repli. Si la source ajoutée ne donne rien, termine en `no_match` ou
+`ambiguous` argumenté, pas en `partial` de complaisance.
+
+## 8. Découvrir des sources — le skill multi-étages
+
+Si le diagnostic conclut que le catalogue n'a pas la source, consulte
+`source-discovery` et construis la carte des sources :
+
+- fonds/entreprise/collection nommée ;
+- ville/commune ;
+- département/comté/province ;
+- région/Land/état ;
+- pays (archives nationales, bibliothèque nationale, agences de presse) ;
+- aire culturelle/région du monde ;
+- agrégateurs internationaux ;
+- musées techniques/spécialisés ;
+- archives de presse.
+
+Commence par le niveau le plus spécifique que tu peux nommer ; élargis
+seulement si le niveau précédent est vide. Pour chaque piste, vérifie un
+endpoint réel (API/IIIF/OAI), un exemple d'image, les droits et la couverture
+lieu/période. Une page d'accueil n'est pas une source.
+
+`source_search` sert à trouver l'institution, jamais l'image (4 recherches
+maximum). Il interroge TinySearch (repli Bing), déduplique par domaine, classe
+les institutions, puis le modèle de décision écarte les pages manifestement
+hors sujet. Les pistes marquées `?` sont incertaines : garde-les en bas de ta
+liste.
+
+Un site de club, de marque ou de passionné peut cacher une **photothèque**, un
+**conservatoire** ou un **fonds** : si une piste est écartée, reformule avec
+`archives`, `photothèque`, `fonds`, `collection` ou `inventaire` avant de
+l'abandonner. Une page qui nomme un fonds précis est retenue même si le site
+est amateur ; un simple article historique sans référence à un fonds est
+écarté. Ne considère jamais une piste comme une source tant que
+`probe_source` n'a pas prouvé un endpoint réel.
+
+`probe_source(url)` vérifie un endpoint candidat (HTTP, content-type,
+clés JSON, signal IIIF, formulaire de recherche ; session Chrome sur 403) avant
+de le demander : utilise-le pour prouver qu'une API/IIIF existe réellement. Ne
+récupère aucune image sur le web et ne passe jamais une URL d'image trouvée
+ainsi à `record_illustration`.
+
+## 9. Demander à l'Atelier, puis s'éteindre
+
+Pour chaque source réelle trouvée, appelle `request_source` **une fois** avec
+un `source_id` stable, un nom, une raison de couverture et une URL http(s)
+d'API, de documentation ou de portail (jamais une URL d'image). Si le
+diagnostic est un trou de couverture, cette étape fait partie du travail, même
+si un portrait ou une image générique est disponible.
+
+- Si la source est déjà au catalogue : `catalog_toggle` + `catalog_search`,
+  pas de demande.
+- Si une autre résolution l'a déjà demandée : le tool te **lie** à la mission
+  existante. N'en crée pas une deuxième ; appelle `wait_for_sources` et arrête
+  ton tour.
+- Si la source a déjà été refusée/abandonnée : ne la redemande pas. Cherche une
+  autre source ou abstiens-toi.
+
+Après les demandes, `wait_for_sources` et **arrête ton tour**. La résolution
+est parquée, sans coût. Le système la réveillera quand toutes les missions
+liées seront terminales.
+
+## 10. Réveil et reprise
+
+Au message `[SOURCES READY]`, lis les statuts :
+
+- source ajoutée : reteste avec la meta API à jour ; le budget de recherche a
+  été remis à zéro ; reprends à l'étape 2 ou 3 selon ce qui a changé ;
+- source refusée ou échouée : ne la redemande pas ; cherche une alternative ou
+  abstiens-toi ;
+- source en review : la mission est terminale mais la source n'est pas encore
+  active ; ne force pas un match avec ce qui n'existe pas.
+
+Le réveil est progressif : une résolution liée par tick. Ne présume pas que
+toutes les autres ont déjà été réveillées.
+
+## Budgets
+
+- 6 `catalog_search` par session ; le mode juge compte comme une recherche.
+  Réserve 2 recherches pour le diagnostic ;
+- 4 `source_search`, 6 `probe_source`, 4 `web_research` ;
+- 5 aperçus read-only ;
+- 1 seule question opérateur ouverte à la fois.
+
+Les compteurs sont persistés et remis à zéro sur `[SOURCES READY]`. Ne brûle
+pas le budget sur des variantes du même nom.
+
+## Sortie finale
+
+Termine par `finish` en résumant factuellement : phrase, contexte, documents
+cherchés, requêtes, candidat retenu ou abstention, preuves, sources demandées
+et état, prochaine action.

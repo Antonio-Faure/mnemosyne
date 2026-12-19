@@ -56,20 +56,33 @@ pour maintenir le flux ; l'opérateur n'intervient que sur les verdicts.
 
 ### Deux garde-fous de validation
 
-- **Pas d'auto-validation** : `record_result(match|partial)` est refusé tant
-  qu'une question `ask_operator` de la tâche est `pending`. L'abstention
-  (`no_match`/`ambiguous`) reste possible sans personne.
+- **Pas d'auto-validation** : `record_illustration` ne pose que l'illustration
+  provisoire ; `record_result(match|partial)` exige une review opérateur
+  `valide` **sur le même `asset_id`/URL**, et aucune question `pending`.
+  L'abstention (`no_match`/`ambiguous`) reste possible sans personne.
+- **Une image par phrase, une phrase par image** : `record_illustration`
+  vérifie l'URL/asset et un **dHash perceptuel** contre les images déjà
+  enregistrées (seuil `resolver.duplicate_hash_distance`, 6 par défaut) : la
+  même photo recadrée via Europeana/Commons est refusée comme doublon.
 - **Titre ≠ sujet** : les grands fonds titrent une *série* (« The German
   Invasion of Belgium ») dont l'image montre parfois autre chose (des troupes
   belges à Ostend). La description tranche ; un titre trompeur est un négatif
   dur dans le golden dataset.
+- **Trou de couverture ≠ fallback** : quand le diagnostic conclut qu'aucun
+  document du sujet/période/type n'existe au catalogue, le résolveur doit
+  passer par `source_search` → `probe_source` → `request_source` →
+  `wait_for_sources`. Un portrait, une usine générique, un logo ou une image
+  postérieure ne peut pas être enregistré comme `partial` pour « fermer » la
+  phrase : c'est une abstention ou une demande de source, pas un repli.
 
 ### Réveil par une source
 
 Quand une mission de source liée à une `resolver_requests` se ferme, le
-superviseur marque la demande `done`/`failed` et poste `[SOURCES READY]` au
-résolveur dès qu'il n'attend plus aucune source. Le résolveur reprend alors la
-phrase avec la meta API à jour.
+superviseur vérifie que la source existe, est activée et n'est pas flaggée,
+marque la demande `done`/`failed`, puis **planifie** le réveil. Le réveil n'est
+pas posté à toutes les résolutions d'un coup : le job resolver en réveille
+**une par tick**, plus ancienne d'abord. Le résolveur reprend alors la phrase
+avec la meta API à jour et des budgets remis à zéro.
 
 ## Agent resolver
 
@@ -78,44 +91,56 @@ propres :
 
 | Outil | Rôle |
 |---|---|
-| `catalog_inventory()` | liste toutes les sources avec état global, présence dans le périmètre et contexte (institution, pays, licence, tags, notes) |
-| `catalog_toggle(source_ids)` | bascule l'état des sources **pour cette session** (active ↔ inactive), plusieurs d'un coup ; une source désactivée globalement ne peut pas être activée |
-| `source_search(query, limit)` | cherche sur le web une **source** (archive, musée, API/IIIF) qui couvre un trou de couverture ; **jamais une image**, **4 recherches max**, des pistes à vérifier avant `request_source` |
-| `web_research(query, limit)` | cherche le **contexte historique** (personne, date, lieu, technologie, histoire de l'usine) en texte ; **jamais une image ni une source**, **4 recherches max**, extraits de pages bornés |
-| `catalog_search(query, limit)` | interroge la meta API **dans le périmètre courant** uniquement ; **6 recherches max par session**, ensuite le tool refuse |
-
-Le compteur de recherches et les `asset_id` déjà vus sont **persistés dans la tâche** : une reprise après attente de source ou redémarrage ne remet ni le budget à zéro ni la provenance à blanc.
+| `catalog_inventory()` | liste toutes les sources avec état global, **état de santé**, présence dans le périmètre, accès, tags, **types de documents** et contexte (institution, pays, licence, notes) |
+| `catalog_toggle(source_ids)` | bascule l'état des sources **pour cette session** (active ↔ inactive), plusieurs d'un coup ; le périmètre démarre **vide**, une source désactivée globalement ne peut pas être activée |
+| `source_search(query, limit)` | cherche sur le web une **source** (archive, musée, API/IIIF) qui couvre un trou de couverture ; **jamais une image**, **4 recherches max**. TinySearch (repli Bing) → déduplication par domaine → classement par type d'institution → **triage par le modèle de décision** (seules les négatives franches sont écartées ; incertain = conservé/marqué, minimum 3 pistes). À vérifier avec `probe_source` |
+| `probe_source(url)` | inspecte un endpoint candidat (HTTP, content-type, clés JSON, signal IIIF, formulaire de recherche) avec la session Chrome sur 403 ; **6 max**, ne télécharge jamais une image |
+| `web_research(query, limit)` | cherche le **contexte historique** (personne, date, lieu, technologie, histoire de l'usine) en texte ; **jamais une image ni une source**, **4 recherches max**. TinySearch/TinyFetch (repli Bing/fetch simple) → triage par le modèle de décision ; extraits de pages bornés |
+| `catalog_search(query, brief, keywords, date_from, date_to, document_type, limit)` | interroge la meta API **dans le périmètre courant**. La fenêtre de dates est poussée aux connecteurs qui la supportent (Gallica `dc.date`) puis re-filtrée. Sans `keywords` : lignes brutes. Avec `keywords` + `brief` : fait noter **chaque description** par le juge (Perplexity Decider) sur 3-12 mots-clés, puis rend le **top 30** classé `x/X`. Le juge ne voit pas les images, n'élimine personne ; sans clé OpenRouter, retour brut avec avertissement. **6 recherches max par session**. |
+| `preview_candidate(asset_id)` | affiche l'image réelle, dimensions/poids, **source, année, licence, droits**, **sans écrire** ; budget `resolver.max_previews` |
+| `record_illustration(...)` | enregistre une **illustration provisoire** après inspection (lien, dimensions, unicité **+ doublon perceptuel dHash**) et renvoie l'aperçu ; le verdict final reste à `record_result` |
+| `record_result(status, asset_id, evidence)` | enregistre le verdict final : `no_match`/`ambiguous` directement ; `match`/`partial` **seulement après une review opérateur `valide` sur le même asset/URL** |
+| `request_source(source, reason, api_url)` | enqueue une mission de source, ou **lie** la résolution à la mission déjà ouverte pour la même source ; une **URL d'API/docs/portail http(s) est obligatoire** |
+| `wait_for_sources()` | parke la session resolver jusqu'à complétion |
+| `ask_operator` | demande la validation humaine (Telegram/CLI) ; `image_url` envoie l'aperçu du candidat |
 | `video_context(before, after)` | résumé global, plan et fenêtre plus large autour de la phrase |
 | `search_transcript(query)` | retrouve un terme, un lieu ou une personne dans la transcription |
 | `read_transcript(start_s, end_s)` | lit la transcription entre deux timecodes |
-| `record_illustration(image_url, sentence, context, image_context, thumbnail_url)` | vérifie le lien, la qualité et l'unicité, enregistre l'image exacte ; si l'URL native est refusée (403), tente le `thumbnail_url` officiel du même asset, puis renvoie un aperçu visuel |
-| `request_source(source, reason)` | enqueue **une tâche agent par source** + dépendance |
-| `wait_for_sources()` | parke la session resolver jusqu'à complétion |
-| `record_result(status, asset_id, evidence)` | enregistre un `no_match`/`ambiguous` (le `match`/`partial` passe par `record_illustration`) |
-| `ask_operator` | demande la validation humaine (Telegram/CLI) |
+
+Le compteur de recherches et les `asset_id` déjà vus sont **persistés dans la tâche** : une reprise après attente de source ou redémarrage ne remet ni le budget à zéro ni la provenance à blanc.
 
 Le résolveur n'écrit pas dans le registre des sources : il lit la meta API et produit des
 candidats, des verdicts et des demandes de sources.
 
 ### Une image par phrase, une phrase par image
 
-`record_illustration` est le **tool de réussite** (inspection + enregistrement
-en un appel). Il exige :
+`record_illustration` enregistre l'**illustration provisoire** (inspection +
+écriture de l'image, pas du verdict). Il exige :
 
 - l'URL exacte de l'image (pas la fiche) ;
 - la phrase et le contexte source qu'elle illustre ;
 - le contexte de l'image (ce qu'elle montre et pourquoi elle convient) ;
-- un statut `match` ou `partial`.
+- un statut `match` ou `partial` **visé**, que `record_result` confirmera après
+  validation.
 
 Il vérifie que le lien renvoie une image réelle, que ses dimensions et son
 poids passent le minimum (`resolver.min_image_side`, `resolver.min_image_bytes`),
 et que l'image **n'est pas déjà utilisée par une autre résolution** — toutes
 sources confondues. La contrainte est aussi en base (`image_url UNIQUE`,
 `asset_id UNIQUE`, `resolver_task_id UNIQUE`) : impossible de réutiliser la
-même photo pour toutes les phrases d'une vidéo. En cas de succès, le tool
-renvoie l'aperçu de l'image dans le résultat : le modèle peut vérifier qu'elle
-correspond ; sinon il rappelle le tool avec une autre image (la dernière
-remplace la précédente) ou enregistre `no_match`.
+même photo pour toutes les phrases d'une vidéo. Un **dHash perceptuel** est
+calculé sur l'aperçu et comparé aux images déjà enregistrées (seuil
+`resolver.duplicate_hash_distance`) : un recadrage ou une copie via un autre
+agrégateur est signalé comme doublon. En cas de succès, le tool
+renvoie l'aperçu de l'image dans le résultat ; l'agent peut d'abord utiliser
+`preview_candidate` (read-only) pour comparer les 3 meilleurs candidats, puis
+`record_illustration` sur l'élu, puis `record_result(match|partial)` après
+validation opérateur. Si l'image ne convient pas, il rappelle
+`record_illustration` avec une autre image (la dernière remplace la précédente)
+ou enregistre `no_match`.
+
+Le verdict final n'est plus écrit par `record_illustration` : la base ne dit
+pas `match` avant la réponse de l'opérateur.
 
 Un **403 transitoire** est réessayé **une fois** (429/5xx : jusqu'à 3, backoff) et un échec n'est
 **jamais mis en cache** : le modèle peut réessayer. Si l'URL native est refusée,
@@ -123,6 +148,75 @@ le fetcher tente une variante **officielle** de la même image (Gallica
 `full/1024,`, Wikimedia `Special:FilePath`) avec un `Referer` de la fiche. Aucun
 contournement de blocage, aucun miroir, aucun réhébergement : si l'institution
 refuse durablement, on choisit une autre image ou on s'abstient.
+
+### Juge de présence de mots-clés
+
+`catalog_search` en **mode juge** (avec `brief` + `keywords`) comble le vide
+entre la recherche brute et l'œil du Résolveur :
+
+- le Résolveur fournit un **brief** (phrase + contexte) et **3 à 12 mots-clés**
+  concrets (entités résolues, événements, lieux ; jamais la date ni le type) ;
+- le juge reçoit les **descriptions** des candidats, pas les images ;
+- les mots-clés **déjà présents exactement** dans le titre/description
+  (accents/casse normalisés) sont marqués présents **en code**, sans question
+  au modèle ; seuls les absents partent au juge ;
+- pour chaque mot-clé envoyé, une question `noul` renvoie `P(présent)` :
+  - `P >= 0,70` → présent (`✓`) ;
+  - `P < 0,30` → absent (`✗`) ;
+  - `30 % <= P < 70 %` → rejugé avec un critère strict ; si encore incertain,
+    marqué `incertain` et compté absent ;
+- la date est lue dans les métadonnées (`year`/`date_text`), pas envoyée au
+  modèle : dans la fenêtre → présente, hors fenêtre → absente, inconnue →
+  `incertain` ; poids 2 ; les mots-clés pèsent 1 ;
+- le code calcule `x/X`, trie et garde le **top 30**. Le juge n'élimine personne :
+  les autres candidats sont seulement sous le cutoff ;
+- les résultats sont stockés dans `resolver_judgements` pour la calibration ;
+- les appels sont groupés par lots de `resolver.judge_batch_size` (10 par
+  défaut ; benchmark live 18 candidats/5 mots-clés : labels identiques à
+  batch 1, MAE probabilité ~0,002) ;
+- mesure live : **~152 tokens d'entrée par question**, **~489 par image**,
+  **~4,5 k max par requête** à batch 10 ; un modèle local à contexte 8 k est
+  donc largement suffisant pour ce format ;
+  `scripts/bench_judge.py` permet de tester 2/3/5/10.
+
+Le juge ne reçoit jamais l'image : il ne peut pas reconnaître un visage ni juger
+un cadrage. Le Résolveur visionne ensuite les 3-5 premiers avec
+`preview_candidate`.
+
+### Triage des pistes web (sources et contexte)
+
+TinySearch/Bing renvoient des pages ; le même modèle de décision répond à une
+question fermée **par piste**, avant que le Résolveur ne les voie :
+
+- `source_search` : « Est-ce une institution patrimoniale ou un agrégateur
+  susceptible de proposer des collections/API d'images sur ce sujet ? » La
+  question accepte aussi une page de club/marque/amateur qui **nomme un fonds,
+  une photothèque, un conservatoire ou un catalogue** ; un simple article
+  historique sans référence à un fonds reste écarté. Si une piste est écartée,
+  le Résolveur reformule avec `archives`, `photothèque`, `fonds` ou
+  `collection` avant de l'abandonner ;
+- `web_research` : « Est-ce une page de contexte historique fiable sur ce
+  sujet, plutôt qu'une page commerciale/SEO/hors sujet ? » ;
+- une seule question `noul` par piste, groupée par `resolver.triage_batch_size`
+  (10) ; `P >= 0,70` = retenue, `P < 0,30` = écartée, `0,30-0,70` = deuxième
+  passe stricte ;
+- une piste encore `incertaine` est **conservée et marquée `?`** : manquer une
+  source réelle coûte plus cher qu'afficher une piste faible ;
+- `resolver.triage_min_keep` (3) empêche le triage de vider la liste : les
+  meilleures négatives sont promues en « secours » ;
+- si le modèle est indisponible, les pistes brutes sont affichées avec un
+  avertissement ; le triage ne bloque jamais la recherche ;
+- le triage ne crée aucune preuve : `probe_source` reste obligatoire avant
+  `request_source`, et une page de contexte n'est jamais une provenance d'image.
+
+TinyFish est une couche de **récupération** (TinySearch/TinyFetch), pas un
+modèle : le triage est un appel séparé au Decider. Sans `TINYFISH_API_KEY`,
+repli Bing RSS + fetch simple, sans changement de budget. Mesure live du
+28/11 : TinySearch renvoie 10 résultats en ~1,7 s ; TinyFetch lit 3 pages en
+~12,6 s (une page ANMT bloquée par Anubis, donc TinyFetch ne contourne pas les
+anti-bots) ; `source_search` Citroën 1933 garde 4/7 pistes (les sites
+d'amateurs sont écartés) ; `web_research` munitionnettes garde 10/10 et affiche
+les 4 meilleures. Le Decider reste à ~0,5 s et coût 0 sur ces lots.
 
 ### Contexte vidéo
 
@@ -151,10 +245,12 @@ est le domaine du navigateur.
 ```text
 resolver task (sentence)
   └─ request_source("kbr.be")
-       └─ agent task (coder/browser) : ajouter la source
-            └─ à la fermeture : resolver_requests.status = done
+       ├─ aucune demande ouverte : agent task (coder/browser) : ajouter la source
+       └─ demande déjà ouverte : lien vers la même mission (agent_task_id)
+            └─ à la fermeture : resolver_requests.status = done/failed
                  └─ si toutes les demandes sont terminales :
-                      mailbox system → resolver
+                      _ready_to_wake = true
+                      job resolver : un réveil par tick, plus ancien d'abord
                       next_task() réveille la session resolver
 ```
 
@@ -176,13 +272,26 @@ resolver_requests (
 ```
 
 - `request_source` crée la mission de source et la ligne `resolver_requests`.
-- Le supervisor, à la fermeture d'une tâche agent, marque la demande
-  `done`/`failed`.
-- Quand toutes les demandes d'une session resolver sont terminales, il poste
-  un message `system → resolver` et la session reprend.
+  Il exige une **URL d'API/docs/portail http(s)**, jamais une URL d'image ni
+  un réseau social ; `probe_source` sert à l'inspecter (statut, content-type,
+  IIIF/API, exemple) avant la demande. Pas de limite au nombre de demandes ;
+  une source refusée/abandonnée n'est pas redemandée.
+  Si une autre résolution a déjà une demande ouverte pour la même source, il
+  crée seulement une ligne liée au même `agent_task_id` : une mission sert N
+  résolutions.
+- Une source déjà refusée/abandonnée (`failed`) n'est pas redemandée.
+- Le supervisor, à la fermeture d'une tâche agent, vérifie la source
+  (existence, `enabled`, flag temporaire), marque la demande `done`/`failed`.
+- Quand toutes les demandes d'une session resolver sont terminales, il pose
+  `_ready_to_wake` ; le job resolver poste `[SOURCES READY]` à une résolution
+  par tick, plus ancienne d'abord.
 - Pendant l'attente, `next_task()` parke la session resolver (zéro token,
   file non bloquée). Contrairement à `ask_operator`, qui attend la réponse
   dans le même tour, une demande de source parque la session.
+- Une question `ask_operator` ouverte est prioritaire : même si un
+  `[SOURCES READY]` arrive entre-temps, la tâche reste parkée jusqu'à la
+  réponse, puis reprend avec les deux messages. Le redémarrage du conteneur ne
+  perd ni la question ni le message Telegram.
 
 ## Vérification humaine / anti-triche
 
@@ -194,8 +303,9 @@ Le resolver ne peut pas se contenter d'un score. Pour chaque résultat validé :
    - `Valide`
    - `Refuse`
    - `Ambigu`
-3. la réponse est stockée dans `resolver_reviews` et, si `Valide`, devient une
-   ligne `resolver_golden` (label humain) ;
+3. la réponse est stockée dans `resolver_reviews` (décision `valide`,
+   `refuse` ou `ambigu`) ; la promotion en `resolver_golden` reste un acte
+   éditorial séparé ;
 4. un `Refuse` devient un **hard negative** rejoué plus tard.
 
 Contrôles anti-triche automatiques avant la revue :
@@ -319,9 +429,26 @@ resolver_requests (
 
 resolver_reviews (
   id INTEGER PRIMARY KEY,
-  resolver_task_id INTEGER, asset_id TEXT,
-  verdict TEXT,             -- valide|refuse|ambigu
-  reviewer TEXT, notes TEXT, reviewed_at TEXT
+  resolver_task_id INTEGER NOT NULL,
+  ask_id TEXT,
+  decision TEXT,            -- valide|refuse|ambigu
+  asset_id TEXT,
+  image_url TEXT,
+  notes TEXT,
+  reviewed_at TEXT
+)
+
+resolver_judgements (
+  id INTEGER PRIMARY KEY,
+  resolver_task_id INTEGER NOT NULL,
+  asset_id TEXT NOT NULL,
+  model TEXT,
+  total REAL, max_total REAL,
+  keywords TEXT,            -- JSON [{text, probability, label, rejudged}]
+  date_label TEXT,          -- present|absent|incertain|none
+  date_probability REAL,
+  uncertain INTEGER,
+  created_at TEXT
 )
 ```
 

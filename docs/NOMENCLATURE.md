@@ -86,6 +86,12 @@ navigateur » et « l'agent résolveur ». On ne dit pas « le système résolve
 | **Ambigu** | `ambiguous` : jugement impossible en l'état | ambiguous (sauf code) |
 | **Le jeu de référence** | le corpus avec issues attendues (`resolver_golden`) | golden (sauf code) |
 | **Un trou de couverture** | une source manquante révélée par une abstention | gap |
+| **Un mot-clé** | terme concret (entité, événement, lieu) dont la présence est jugée dans la description d'un candidat | keyword (sauf code) |
+| **La présence lexicale** | mot-clé présent exactement dans le titre ou la description (accents/casse normalisés) ; réglé en code, sans appel au juge | match exact, keyword match |
+| **Le juge de présence** | modèle de décision qui note la présence des mots-clés dans les descriptions, sans voir les images | decision model, classifieur |
+| **Le triage des pistes** | filtrage des résultats web par une question fermée du modèle de décision, une par piste ; une négative franche est écartée, une incertaine est conservée et marquée | ranking, scoring |
+| **Un incertain** | mot-clé ou date dont la probabilité reste entre 30 % et 70 % après rejugement ; compté absent | ambiguous (sauf code) |
+| **Un doublon perceptuel** | image visuellement identique à une image déjà utilisée, même via une autre URL ou un autre agrégateur | doublon sémantique |
 
 ## 5. États, issues et kanbans
 
@@ -238,6 +244,10 @@ Les types sont des **badges et des filtres**, pas des colonnes.
 | `ambiguous` | ambigu |
 | `resolver_golden` | jeu de référence |
 | `claim` | fait |
+| `judge` / `judgement` | juge de présence / jugement |
+| `triage` | triage des pistes |
+| `keyword` | mot-clé |
+| `uncertain` | incertain |
 | `status` | statut |
 | `state` | état |
 | `outcome` | issue |

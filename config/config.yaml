@@ -111,6 +111,36 @@ resolver:
   min_image_bytes: 8000
   inspect_max_bytes: 8000000
   inspect_preview_max: 1280
+  # Aperçus read-only avant enregistrement (le visionnage ne doit pas écrire).
+  max_previews: 5
+  # Distance de Hamming max pour considérer deux images comme doublons.
+  duplicate_hash_distance: 6
+  # Juge de présence de mots-clés (Perplexity Decider via OpenRouter).
+  # Texte uniquement : le juge lit les descriptions, pas les images.
+  judge_enabled: true
+  judge_model: perplexity/pplx-decider-v1.3:free
+  # Si l'API Decisions refuse le suffixe :free, utiliser le slug de base
+  # `perplexity/pplx-decider-v1.3` (vérifier le coût avant).
+  judge_batch_size: 10
+  judge_max_candidates: 200
+  judge_top_k: 30
+  judge_present_threshold: 0.70
+  judge_absent_threshold: 0.30
+  judge_lexical_guard: true
+  judge_keyword_weight: 1.0
+  judge_date_weight: 2.0
+  judge_timeout_s: 60.0
+  # TinyFish TinySearch/TinyFetch (gratuit dans les quotas) pour la recherche
+  # de sources et de contexte ; Bing RSS sert de repli.
+  tinyfish_enabled: true
+  tinyfish_timeout_s: 25.0
+  # Triage des pistes web par le modèle de décision : seule une négative
+  # franche est écartée, une piste incertaine est conservée et signalée.
+  triage_enabled: true
+  triage_batch_size: 10
+  triage_present_threshold: 0.70
+  triage_absent_threshold: 0.30
+  triage_min_keep: 3
 
 # Public identity disclosed in every email / contact form (transparency).
 identity:

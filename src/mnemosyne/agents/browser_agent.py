@@ -79,7 +79,7 @@ class RememberParams(BaseModel):
 
 
 #: vault entries only the operator may set
-_RESERVED_VAULT_KEYS = frozenset({"github_token", "opencode_api_key"})
+_RESERVED_VAULT_KEYS = frozenset({"github_token", "opencode_api_key", "openrouter_api_key"})
 
 #: env vars never handed to the harness subprocess (secrets stay in our process)
 _SECRET_ENV_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.I)

@@ -313,6 +313,40 @@ class ResolverConfig(BaseModel):
     #: Maximum bytes fetched when inspecting a candidate image / preview size.
     inspect_max_bytes: int = 8_000_000
     inspect_preview_max: int = 1280
+    #: Maximum read-only previews per resolution (record_illustration excluded).
+    max_previews: int = 5
+    #: Perceptual duplicate threshold (dHash Hamming distance; 64-bit hash).
+    duplicate_hash_distance: int = 6
+    #: Keyword-presence judge (Perplexity Decider / OpenRouter Decisions API).
+    #: The judge reads descriptions only, never images; the resolver still
+    #: previews the top candidates visually.
+    judge_enabled: bool = True
+    #: Free slug; if the Decisions API rejects `:free`, use the base slug.
+    judge_model: str = "perplexity/pplx-decider-v1.3:free"
+    #: Live benchmark (18 candidates, 5 keywords): labels identical to batch 1,
+    #: probability MAE ~0.005. Batch 10 keeps quality and halves the calls.
+    judge_batch_size: int = 10
+    judge_max_candidates: int = 200
+    judge_top_k: int = 30
+    judge_present_threshold: float = 0.70
+    judge_absent_threshold: float = 0.30
+    #: Settle exact normalized keyword presence in code; only missing keywords
+    #: are sent to the decision model.
+    judge_lexical_guard: bool = True
+    judge_keyword_weight: float = 1.0
+    judge_date_weight: float = 2.0
+    judge_timeout_s: float = 60.0
+    #: TinyFish TinySearch/TinyFetch (free tiers) for source and context
+    #: retrieval; Bing RSS is the fallback when the key is absent or fails.
+    tinyfish_enabled: bool = True
+    tinyfish_timeout_s: float = 25.0
+    #: Decision-model triage of web leads (sources and context). Only a
+    #: high-confidence negative is dropped; uncertain leads are kept/marked.
+    triage_enabled: bool = True
+    triage_batch_size: int = 10
+    triage_present_threshold: float = 0.70
+    triage_absent_threshold: float = 0.30
+    triage_min_keep: int = 3
 
 
 class Config(BaseModel):
