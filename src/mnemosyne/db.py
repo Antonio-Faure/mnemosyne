@@ -749,7 +749,8 @@ class Database:
                  AND (t.id IS NULL OR t.status IN ({ph}))""",
             """SELECT DISTINCT s.task_id FROM email_sends s
                LEFT JOIN tasks t ON t.id = s.task_id
-               WHERE s.status IN ('draft', 'pending_approval', 'approved')
+               WHERE s.status IN
+                     ('draft', 'pending_approval', 'approved', 'sending')
                  AND (t.id IS NULL OR t.status IN ({ph}))""",
         )
         for query in queries:
@@ -779,8 +780,15 @@ class Database:
         kinds: tuple[str, ...],
         closed_by: str,
         now: str,
+        include_sending: bool = True,
     ) -> tuple[dict[str, int], list[dict[str, Any]]]:
-        """Close task children inside the caller's transaction (lock held)."""
+        """Close task children inside the caller's transaction (lock held).
+
+        ``include_sending`` is True for terminal-task closure/migration (the
+        task can never verify Gmail Sent again; the row is closed with proof and
+        unblocks `begin_send`) and False for `close_wait_children` on a running
+        task (the agent must check Gmail ``Envoyés`` before any resend).
+        """
         counts = {"asks": 0, "waits": 0, "sends": 0, "markers": 0}
         closed_asks: list[dict[str, Any]] = []
         cleaned_reason = str(reason or "").strip() or "fermeture tâche"
@@ -852,17 +860,36 @@ class Database:
                     )
                     counts["markers"] += int(mark.rowcount or 0)
         if "send" in kinds:
-            # A send already `sending` may have reached Gmail: never rewrite it
-            # as cancelled without checking Gmail Sent first (global rule).
+            statuses = ["draft", "pending_approval", "approved"]
+            if include_sending:
+                statuses.append("sending")
+            placeholders = ",".join("?" for _ in statuses)
             cur = self._conn.execute(
-                """UPDATE email_sends
-                   SET status = 'cancelled', closed_at = ?, closed_by = ?,
-                       close_reason = ?, updated_at = ?
-                   WHERE task_id = ? AND status IN
-                         ('draft', 'pending_approval', 'approved')""",
-                (now, closed_by, cleaned_reason, now, int(task_id)),
+                f"""UPDATE email_sends
+                    SET status = 'cancelled', closed_at = ?, closed_by = ?,
+                        close_reason = ?, updated_at = ?
+                    WHERE task_id = ? AND status IN ({placeholders})
+                      AND status != 'sending'""",
+                (now, closed_by, cleaned_reason, now, int(task_id), *statuses),
             )
             counts["sends"] += int(cur.rowcount or 0)
+            if include_sending:
+                # A terminal/missing task can never check Gmail Sent again:
+                # close the row with explicit proof so it cannot block every
+                # future `begin_send` system-wide, while preserving evidence
+                # that Gmail Sent must be checked before any resend.
+                sending_reason = (
+                    f"{cleaned_reason} — envoi en cours interrompu : vérifier "
+                    "Gmail « Envoyés » avant tout nouvel envoi"
+                )
+                cur = self._conn.execute(
+                    """UPDATE email_sends
+                       SET status = 'cancelled', closed_at = ?, closed_by = ?,
+                           close_reason = ?, updated_at = ?
+                       WHERE task_id = ? AND status = 'sending'""",
+                    (now, closed_by, sending_reason, now, int(task_id)),
+                )
+                counts["sends"] += int(cur.rowcount or 0)
         return counts, closed_asks
 
     def _emit_ask_closed(
@@ -2483,6 +2510,9 @@ class Database:
 
         Proof rows are kept (status/reason/closed_by/closing date) and marker
         messages are marked handled; already sent/failed history is untouched.
+        Terminal closure also closes a `sending` send (with proof that Gmail
+        ``Envoyés`` must be checked before any resend) so an orphan cannot block
+        `begin_send` system-wide.
         """
         valid = {"ask", "wait", "send"}
         unknown = set(kinds) - valid
@@ -2537,6 +2567,7 @@ class Database:
                     kinds=("ask", "wait", "send"),
                     closed_by=actor,
                     now=now,
+                    include_sending=False,
                 )
                 agent = str(task["start_agent"] or "")
                 activation = self._conn.execute(

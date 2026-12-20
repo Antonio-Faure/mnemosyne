@@ -10,9 +10,12 @@ import pytest
 from mnemosyne.agents.mailbox import OPERATOR
 from mnemosyne.db import Database
 from mnemosyne.email_store import (
+    apply_approval,
+    begin_send,
     create_draft,
     edit_draft,
     get_send,
+    set_pending_approval,
 )
 from mnemosyne.observatory import events
 from mnemosyne.operator import telegram
@@ -141,7 +144,9 @@ def test_terminal_task_closes_questions_waits_sends_and_markers(config, status):
         db.close()
 
 
-def test_terminal_task_preserves_in_flight_sending_evidence(config):
+def test_terminal_task_closes_in_flight_sending_with_proof_and_unblocks_begin_send(
+    config,
+):
     db = Database(config.db_file())
     try:
         task_id = _running_task(db)
@@ -155,11 +160,54 @@ def test_terminal_task_preserves_in_flight_sending_evidence(config):
 
         db.set_task_status(task_id, "cancelled", note="stop")
 
+        closed = get_send(db, send["id"])
+        assert closed["status"] == "cancelled"
+        assert closed["closed_by"] == "task"
+        assert closed["closed_at"] is not None
+        assert "Gmail" in (closed["close_reason"] or "")
+        assert "Envoyés" in (closed["close_reason"] or "")
+        assert closed["send_started_at"] is not None
+
+        # The dead task's sending row must not block another task forever.
+        other_task = _running_task(db)
+        other = _draft(db, other_task)
+        set_pending_approval(db, other["id"])
+        assert apply_approval(
+            db,
+            other["id"],
+            ask_id="ask-other",
+            expected_hash=other["message_hash"],
+            decision="approve",
+        )
+        started = begin_send(db, other["id"])
+        assert started["status"] == "sending"
+    finally:
+        db.close()
+
+
+def test_close_wait_children_preserves_in_flight_sending_on_running_task(config):
+    db = Database(config.db_file())
+    try:
+        task_id = _running_task(db)
+        send = _draft(db, task_id)
+        db._conn.execute(
+            "UPDATE email_sends SET status = 'sending', send_started_at = created_at "
+            "WHERE id = ?",
+            (send["id"],),
+        )
+        db._conn.commit()
+
+        result = db.close_wait_children(task_id, reason="attendre", via="operator")
+
+        assert result["sends"] == 0
+        assert db.get_task(task_id)["status"] == "running"
         kept = get_send(db, send["id"])
-        # A send already started may have reached Gmail: never rewrite it as
-        # cancelled without checking Gmail Sent first.
         assert kept["status"] == "sending"
         assert kept["send_started_at"] is not None
+        assert kept["close_reason"] is None
+        wake = db.pending_task_messages(task_id, "browser")
+        assert wake and wake[0]["sender"] == "system"
+        assert db.next_task()["id"] == task_id
     finally:
         db.close()
 
@@ -775,7 +823,13 @@ def test_startup_migration_closes_only_orphan_children(config):
         wait_running, _ = _wait_with_marker(db, running)
 
         send_terminal = _draft(db, terminal)
+        send_missing = _draft(db, 9999, subject="Envoi orphelin")
         send_running = _draft(db, running)
+        db._conn.execute(
+            "UPDATE email_sends SET status = 'sending', send_started_at = created_at "
+            "WHERE id IN (?, ?)",
+            (send_terminal["id"], send_missing["id"]),
+        )
         db._conn.execute(
             "DELETE FROM kv WHERE key = 'task_children_v1'"
         )
@@ -808,11 +862,26 @@ def test_startup_migration_closes_only_orphan_children(config):
             assert _message(db, marker)["status"] == "handled"
         assert _wait(db, wait_running)["status"] == "pending"
 
-        assert get_send(db, send_terminal["id"])["status"] == "cancelled"
-        assert "migration" in (
-            get_send(db, send_terminal["id"])["close_reason"] or ""
-        )
+        for send_id in (send_terminal["id"], send_missing["id"]):
+            closed = get_send(db, send_id)
+            assert closed["status"] == "cancelled"
+            assert closed["closed_by"] == "task"
+            assert closed["closed_at"] is not None
+            assert "migration" in (closed["close_reason"] or "")
+            assert "Gmail" in (closed["close_reason"] or "")
+            assert "Envoyés" in (closed["close_reason"] or "")
         assert get_send(db, send_running["id"])["status"] == "draft"
+
+        # the orphaned sending rows no longer block a legitimate send
+        set_pending_approval(db, send_running["id"])
+        assert apply_approval(
+            db,
+            send_running["id"],
+            ask_id="ask-migrated",
+            expected_hash=send_running["message_hash"],
+            decision="approve",
+        )
+        assert begin_send(db, send_running["id"])["status"] == "sending"
 
         marker = db.get_kv("task_children_v1")
         assert marker
