@@ -280,6 +280,62 @@ def test_pending_mailbox_message_is_waiting_not_running(config):
         db.close()
 
 
+def test_operator_email_approval_wait_is_structured_without_email_body(config):
+    db = _db(config)
+    try:
+        mission = _mission(db, "source_x")
+        db.set_task_status(mission, "running", agent="browser")
+        # Deliberately put email content in the question: the board must not
+        # display it (nor parse free-text notes) for an email approval.
+        db.create_ask(
+            "approval-1",
+            mission,
+            "browser",
+            "Approuver cet e-mail ?\n\nCorps secret personne@example.org",
+            [{"label": "Valide — envoyer"}, {"label": "Refuse"}],
+            kind="email_approval",
+            ref_type="email_send",
+            ref_id="12",
+            expected_hash="abc123",
+        )
+        db.create_email_wait(
+            mission,
+            "browser",
+            subject_contains="accès",
+            reason="attente accès",
+            marker_message_id=None,
+        )
+        db._conn.execute(
+            "UPDATE operator_asks SET created_at = '2026-12-20T10:00:00+00:00' "
+            "WHERE id = 'approval-1'"
+        )
+        db._conn.commit()
+
+        card = next(
+            card
+            for card in build_board(db, "atelier")["cards"]
+            if card["task_id"] == mission
+        )
+        assert card["waiting_on"] == "operator"
+        operator = next(item for item in card["waiting"] if item["type"] == "operator")
+        assert operator["kind"] == "email_approval"
+        assert operator["ask_id"] == "approval-1"
+        assert operator["status"] == "pending"
+        assert operator["approval"]["send_id"] == 12
+        assert "approbation" in operator["detail"].lower()
+        assert "secret" not in operator["detail"].lower()
+        assert "personne@example.org" not in operator["detail"]
+        assert isinstance(operator["age_s"], int) and operator["age_s"] >= 0
+
+        email_item = next(item for item in card["waiting"] if item["type"] == "email")
+        assert email_item["kind"] == "email_wait"
+        assert email_item["wait_id"] is not None
+        assert email_item["status"] == "pending"
+        assert isinstance(email_item["age_s"], int) and email_item["age_s"] >= 0
+    finally:
+        db.close()
+
+
 def test_legacy_text_heuristics_are_removed_from_source():
     repo = Path(__file__).resolve().parents[1]
     forbidden = (

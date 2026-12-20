@@ -10,6 +10,39 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+#: Imposed labels for the operator approval question of an outgoing email.
+EMAIL_APPROVAL_APPROVE_LABEL = "Valide — envoyer"
+EMAIL_APPROVAL_REJECT_LABEL = "Refuse"
+
+
+def email_approval_options(
+    options: list[dict] | None = None,
+) -> list[dict[str, str]]:
+    """Canonical approval options; caller descriptions may be kept, labels forced.
+
+    The labels are the operator contract: only `Valide — envoyer` approves a
+    draft, any other answer refuses it.  At most two options are kept in the
+    canonical order.
+    """
+    descriptions = [""] * 2
+    for index, option in enumerate(options or []):
+        if index >= 2 or not isinstance(option, dict):
+            continue
+        description = str(option.get("description") or "").strip()
+        if description:
+            descriptions[index] = description
+    result: list[dict[str, str]] = []
+    for label, description in zip(
+        (EMAIL_APPROVAL_APPROVE_LABEL, EMAIL_APPROVAL_REJECT_LABEL),
+        descriptions,
+        strict=True,
+    ):
+        item = {"label": label}
+        if description:
+            item["description"] = description
+        result.append(item)
+    return result
+
 
 class OperatorOption(BaseModel):
     label: str = Field(description="Short button label (2-40 chars)")

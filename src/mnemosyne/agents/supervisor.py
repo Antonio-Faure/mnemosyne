@@ -410,8 +410,6 @@ async def _activate_session(
             error = f"{error} — abandon après {attempts} tentatives transitoires"
         db.delete_kv(transient_key)
         drop_session_cache(config, task)
-        db.delete_task_messages(task_id)
-        db.delete_task_email_waits(task_id)
         _settle_discovery(config, db, task, getattr(outcome, "branch", None))
         close_status = _finalize_source_mission(
             config, db, task_id, close_status="failed", note=error
@@ -435,8 +433,6 @@ async def _activate_session(
         close_note = finish[:NOTE_MAX_CHARS] or None
         db.delete_kv(f"transient:{task_id}")
         drop_session_cache(config, task)
-        db.delete_task_messages(task_id)
-        db.delete_task_email_waits(task_id)
         _settle_discovery(config, db, task, getattr(outcome, "branch", None))
         status = _finalize_source_mission(
             config, db, task_id, close_status=status, note=finish

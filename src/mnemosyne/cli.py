@@ -371,6 +371,14 @@ def _cmd_queue_list(args: argparse.Namespace) -> int:
     db = Database(cfg.db_file())
     tasks = db.list_tasks(status=args.status)
     waiting = {t["id"] for t in tasks if db.task_waiting_on_operator(t["id"])}
+    approval_waiting = {
+        t["id"]
+        for t in tasks
+        if any(
+            ask.get("kind") == "email_approval"
+            for ask in db.pending_asks_for(t["id"])
+        )
+    }
     email_waiting = {t["id"] for t in tasks if db.task_waiting_on_email(t["id"])}
     sources_waiting = {t["id"] for t in tasks if db.task_waiting_on_sources(t["id"])}
     message_waiting = {t["id"] for t in tasks if db.task_message_count(t["id"])}
@@ -381,6 +389,8 @@ def _cmd_queue_list(args: argparse.Namespace) -> int:
         suffix = ""
         if task["id"] in waiting:
             suffix += "  ⏳ attend ta réponse"
+            if task["id"] in approval_waiting:
+                suffix += " (approbation e-mail)"
         if task["id"] in email_waiting:
             suffix += "  📧 attend un email"
         if task["id"] in sources_waiting:
@@ -401,8 +411,8 @@ def _cmd_queue_list(args: argparse.Namespace) -> int:
 def _cmd_answer(args: argparse.Namespace) -> int:
     """Answer an agent's pending question from the CLI (Telegram fallback)."""
     cfg = get_config()
-    from mnemosyne.agents.mailbox import OPERATOR, Mailbox
     from mnemosyne.db import Database
+    from mnemosyne.operator.telegram import deliver_operator_answer
 
     db = Database(cfg.db_file())
     asks = [a for a in db.list_asks(status="pending") if a["task_id"] == args.task_id]
@@ -411,12 +421,14 @@ def _cmd_answer(args: argparse.Namespace) -> int:
         print(f"aucune question en attente pour la tâche #{args.task_id}")
         return 1
     ask = asks[0]
-    mailbox = Mailbox(db)
-    mailbox.post(OPERATOR, ask["agent"], args.text, ask["task_id"])
-    if ask.get("message_id"):
-        mailbox.mark(ask["message_id"], "handled", note="répondu (CLI)")
-    db.answer_ask(ask["id"], args.text)
+    result = deliver_operator_answer(db, ask["id"], args.text, via="cli")
     db.close()
+    if result is None:
+        print(
+            f"question #{ask['id']} expirée ou tâche #{args.task_id} non active : "
+            "réponse refusée"
+        )
+        return 1
     print(
         f"réponse envoyée à {ask['agent']} (tâche #{args.task_id}) — "
         "reprise au prochain tick (~2 min)"
@@ -446,11 +458,33 @@ def _cmd_queue_cancel(args: argparse.Namespace) -> int:
     _finalize_source_mission(
         cfg, db, args.task_id, close_status="cancelled", note="annulée par l'opérateur"
     )
-    db.delete_task_messages(args.task_id)
-    db.delete_task_email_waits(args.task_id)
+    db.close_task_children(args.task_id, reason="annulée par l'opérateur")
     db.delete_task_resolver_requests(args.task_id)
     db.close()
-    print(f"tâche #{args.task_id} annulée (boîte et sessions jetées)")
+    print(f"tâche #{args.task_id} annulée (questions, attentes et envois fermés)")
+    return 0
+
+
+def _cmd_queue_cancel_wait(args: argparse.Namespace) -> int:
+    """Cancel pending questions/waits of a running task and wake it."""
+    cfg = get_config()
+    from mnemosyne.db import Database
+
+    db = Database(cfg.db_file())
+    try:
+        result = db.close_wait_children(
+            args.task_id, reason=args.reason, via="operator"
+        )
+    except ValueError as exc:
+        db.close()
+        print(str(exc))
+        return 1
+    db.close()
+    print(
+        f"tâche #{args.task_id} : {result['asks']} question(s), "
+        f"{result['waits']} attente(s), {result['sends']} envoi(s) annulés — "
+        f"reprise par message système pour {result.get('agent')}"
+    )
     return 0
 
 
@@ -952,9 +986,16 @@ def build_parser() -> argparse.ArgumentParser:
     ql = qsub.add_parser("list", help="list tasks (newest first)")
     ql.add_argument("--status", default=None, help="filter: pending/running/done/failed/review")
     ql.set_defaults(func=_cmd_queue_list)
-    qc = qsub.add_parser("cancel", help="cancel a task (sessions + mailbox dropped)")
+    qc = qsub.add_parser("cancel", help="cancel a task and close its waiting children")
     qc.add_argument("task_id", type=int)
     qc.set_defaults(func=_cmd_queue_cancel)
+    qcw = qsub.add_parser(
+        "cancel-wait",
+        help="cancel a running task's pending questions/waits without cancelling it",
+    )
+    qcw.add_argument("task_id", type=int)
+    qcw.add_argument("--reason", default="annulé par l'opérateur")
+    qcw.set_defaults(func=_cmd_queue_cancel_wait)
 
     pans = sub.add_parser("answer", help="answer an agent's pending question (CLI fallback)")
     pans.add_argument("task_id", type=int)

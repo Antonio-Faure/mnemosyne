@@ -33,6 +33,7 @@ def test_mailbox_allows_operator_both_ways(config):
 def test_callback_answer_delivers_and_marks(config):
     db = Database(config.db_file())
     db.enqueue_task("coder", "mission")
+    db.set_task_status(1, "running", agent="coder")
     mailbox = Mailbox(db)
     question_id = mailbox.post("coder", OPERATOR, "question ?", 1)
     db.create_ask(
@@ -54,6 +55,7 @@ def test_callback_answer_delivers_and_marks(config):
 def test_free_text_reply_routes_custom_answer(config):
     db = Database(config.db_file())
     db.enqueue_task("coder", "mission")
+    db.set_task_status(1, "running", agent="coder")
     db.create_ask("a2", 1, "coder", "question ?", [{"label": "Oui"}])
     db.set_ask_telegram("a2", "42", 100)
 
@@ -76,6 +78,7 @@ def test_random_message_without_reply_is_ignored(config):
     """A plain message is NOT an answer: it must not enter any task context."""
     db = Database(config.db_file())
     db.enqueue_task("coder", "mission")
+    db.set_task_status(1, "running", agent="coder")
     db.create_ask("a3", 1, "coder", "question ?", [{"label": "Oui"}])
     db.set_ask_telegram("a3", "42", 100)
 
@@ -97,6 +100,7 @@ def test_random_message_without_reply_is_ignored(config):
 def test_reply_to_a_non_question_message_is_ignored(config):
     db = Database(config.db_file())
     db.enqueue_task("coder", "mission")
+    db.set_task_status(1, "running", agent="coder")
     db.create_ask("a4", 1, "coder", "question ?", [{"label": "Oui"}])
     db.set_ask_telegram("a4", "42", 100)
 
@@ -115,6 +119,7 @@ def test_reply_to_a_non_question_message_is_ignored(config):
 def test_reply_to_an_answered_question_is_ignored(config):
     db = Database(config.db_file())
     db.enqueue_task("coder", "mission")
+    db.set_task_status(1, "running", agent="coder")
     db.create_ask("a5", 1, "coder", "question ?", [{"label": "Oui"}])
     db.set_ask_telegram("a5", "42", 100)
     db.answer_ask("a5", "Oui")
@@ -273,6 +278,8 @@ def test_two_tasks_of_the_same_agent_register_two_queued_questions(config):
     try:
         db.enqueue_task("resolver", "mission 1")
         db.enqueue_task("resolver", "mission 2")
+        db.set_task_status(1, "running", agent="resolver")
+        db.set_task_status(2, "running", agent="resolver")
         first = telegram.register_ask(
             db,
             agent="resolver",
@@ -383,6 +390,8 @@ def test_questions_are_delivered_one_at_a_time_per_agent(config):
         db.enqueue_task("coder", "mission 1")
         db.enqueue_task("coder", "mission 2")
         db.enqueue_task("browser", "mission 3")
+        for task_id, agent in ((1, "coder"), (2, "coder"), (3, "browser")):
+            db.set_task_status(task_id, "running", agent=agent)
         db.create_ask("c1", 1, "coder", "coder q1", [{"label": "Oui"}])
         db.create_ask("c2", 2, "coder", "coder q2", [{"label": "Oui"}])
         db.create_ask("b1", 3, "browser", "browser q1", [{"label": "Oui"}])
@@ -447,6 +456,8 @@ def test_failed_browser_delivery_does_not_block_resolver(config, monkeypatch):
     try:
         db.enqueue_task("browser", "mission")
         db.enqueue_task("resolver", "mission")
+        db.set_task_status(1, "running", agent="browser")
+        db.set_task_status(2, "running", agent="resolver")
         db.create_ask("b1", 1, "browser", "browser q", [{"label": "Oui"}])
         db.create_ask("r1", 2, "resolver", "resolver q", [{"label": "Oui"}])
 
@@ -466,6 +477,7 @@ def test_failed_delivery_backs_off_before_retrying(config):
     db = Database(config.db_file())
     try:
         db.enqueue_task("browser", "mission")
+        db.set_task_status(1, "running", agent="browser")
         db.create_ask("b1", 1, "browser", "browser q", [{"label": "Oui"}])
         db.record_ask_delivery_failure(
             "b1", "message is too long", "2999-01-01T00:00:00+00:00"
@@ -541,10 +553,8 @@ def test_register_ask_does_not_leave_orphan_message_on_create_failure(
                 options=[{"label": "Oui"}, {"label": "Non"}],
             )
         assert db.pending_task_messages(1, "operator") == []
-        assert any(
-            message["status"] == "failed"
-            for message in db.list_messages(limit=50)
-        )
+        assert db.list_messages(limit=50) == []
+        assert db.list_asks() == []
     finally:
         db.close()
 
@@ -590,6 +600,8 @@ def test_second_question_is_delivered_only_after_the_first_is_answered(
     try:
         db.enqueue_task("resolver", "mission 1")
         db.enqueue_task("resolver", "mission 2")
+        db.set_task_status(1, "running", agent="resolver")
+        db.set_task_status(2, "running", agent="resolver")
         first = telegram.register_ask(
             db,
             agent="resolver",
@@ -653,6 +665,8 @@ def test_reply_is_matched_within_the_right_bot(config):
     try:
         db.enqueue_task("coder", "mission 1")
         db.enqueue_task("browser", "mission 2")
+        db.set_task_status(1, "running", agent="coder")
+        db.set_task_status(2, "running", agent="browser")
         db.create_ask("a1", 1, "coder", "coder question", [{"label": "Oui"}])
         db.create_ask("a2", 2, "browser", "browser question", [{"label": "Oui"}])
         db.set_ask_telegram("a1", "42", 100)
@@ -678,12 +692,14 @@ def test_questions_from_before_the_channel_was_enabled_are_skipped(config):
     db = Database(config.db_file())
     try:
         db.enqueue_task("coder", "old mission")
+        db.set_task_status(1, "running", agent="coder")
         db.create_ask("old", 1, "coder", "old question", [{"label": "Oui"}])
         db._conn.execute(
             "UPDATE operator_asks SET created_at = '2000-01-01T00:00:00+00:00' WHERE id = 'old'"
         )
         db._conn.commit()
         db.enqueue_task("coder", "new mission")
+        db.set_task_status(2, "running", agent="coder")
         db.create_ask("new", 2, "coder", "new question", [{"label": "Oui"}])
 
         assert telegram.next_ask_to_send(db, since="2020-01-01T00:00:00+00:00")["id"] == "new"
@@ -782,6 +798,7 @@ async def test_route_update_wakes_the_task_before_editing_the_card(config, monke
     db = Database(config.db_file())
     try:
         db.enqueue_task("coder", "mission")
+        db.set_task_status(1, "running", agent="coder")
         db.create_ask("a1", 1, "coder", "Question ?", [{"label": "Oui"}])
         db.set_ask_telegram("a1", "42", 100)
         update = {
@@ -806,5 +823,74 @@ async def test_route_update_wakes_the_task_before_editing_the_card(config, monke
         assert handled is True
         assert calls == ["wake", "render"]
         assert db.get_ask("a1")["status"] == "answered"
+    finally:
+        db.close()
+
+
+def test_double_handle_update_on_same_tap_does_not_double_answer(config):
+    db = Database(config.db_file())
+    try:
+        db.enqueue_task("coder", "mission")
+        db.set_task_status(1, "running", agent="coder")
+        marker = Mailbox(db).post("coder", OPERATOR, "question ?", 1)
+        db.create_ask(
+            "a-double",
+            1,
+            "coder",
+            "question ?",
+            [{"label": "Oui"}, {"label": "Non"}],
+            message_id=marker,
+        )
+        update = {
+            "callback_query": {
+                "id": "cb-double",
+                "data": "q:a-double:0",
+                "message": {"chat": {"id": 42}},
+            }
+        }
+        first = telegram.handle_update(db, "coder", update)
+        second = telegram.handle_update(db, "coder", update)
+
+        assert first["kind"] == "answered"
+        assert second["kind"] == "stale"
+        answers = db.pending_task_messages(1, "coder")
+        assert [message["body"] for message in answers] == ["Oui"]
+        assert db.get_ask("a-double")["status"] == "answered"
+    finally:
+        db.close()
+
+
+def test_startup_migration_closes_terminal_task_landmarks_only(config):
+    path = config.db_file()
+    db = Database(path)
+    try:
+        running = db.enqueue_task("browser", "running")
+        db.set_task_status(running, "running", agent="browser")
+        terminal = db.enqueue_task("browser", "terminee")
+        db.set_task_status(terminal, "failed", agent="browser")
+        db.create_ask(
+            "legacy-terminal",
+            terminal,
+            "browser",
+            "question legacy",
+            [{"label": "Oui"}],
+        )
+        db.create_ask(
+            "legacy-running",
+            running,
+            "browser",
+            "question vive",
+            [{"label": "Oui"}],
+        )
+        db._conn.execute("DELETE FROM kv WHERE key = 'task_children_v1'")
+        db._conn.commit()
+    finally:
+        db.close()
+
+    db = Database(path)
+    try:
+        assert db.get_ask("legacy-terminal")["status"] == "cancelled"
+        assert db.get_ask("legacy-running")["status"] == "pending"
+        assert db.get_kv("task_children_v1")
     finally:
         db.close()
