@@ -16,7 +16,14 @@ import pytest
 pytest.importorskip("stirrup")
 pytest.importorskip("openai")
 
-from mnemosyne.agents.browser_agent import BrowserAgentToolProvider  # noqa: E402
+from mnemosyne.agents.browser_agent import (  # noqa: E402
+    BeginEmailSendParams,
+    BrowserAgentToolProvider,
+    DraftEmailParams,
+    MarkEmailSendFailedParams,
+    RecordEmailSentParams,
+    RequestEmailApprovalParams,
+)
 from mnemosyne.agents.mailbox import Mailbox  # noqa: E402
 from mnemosyne.agents.source_mission import (  # noqa: E402
     FinishSourceParams,
@@ -44,10 +51,19 @@ def test_browser_has_no_homemade_finish_tool(config):
         assert "task_done" not in names
         assert "ask_operator" not in names
         assert "wait_for_email" not in names
+        assert "request_email_approval" not in names
         assert "finish_source" not in names
         assert not hasattr(provider, "finish_tool")
         assert provider.ask_operator_tool().name == "ask_operator"
         assert provider.wait_for_email_tool().name == "wait_for_email"
+        approval_tool = provider.request_email_approval_tool()
+        assert approval_tool.name == "request_email_approval"
+        assert approval_tool.parameters is RequestEmailApprovalParams
+        tools = {t.name: t for t in provider._tools()}
+        assert tools["draft_email"].parameters is DraftEmailParams
+        assert tools["begin_email_send"].parameters is BeginEmailSendParams
+        assert tools["record_email_sent"].parameters is RecordEmailSentParams
+        assert tools["mark_email_send_failed"].parameters is MarkEmailSendFailedParams
     finally:
         db.close()
 
@@ -246,6 +262,7 @@ def test_browser_gets_finish_source_only_on_a_source_mission(config, monkeypatch
             "finish",
             "ask_operator",
             "wait_for_email",
+            "request_email_approval",
         ]
 
         asyncio.run(
@@ -258,9 +275,11 @@ def test_browser_gets_finish_source_only_on_a_source_mission(config, monkeypatch
             "finish",
             "ask_operator",
             "wait_for_email",
+            "request_email_approval",
             "finish_source",
         ]
-        assert tools[3].parameters is FinishSourceParams
+        assert tools[3].parameters is RequestEmailApprovalParams
+        assert tools[4].parameters is FinishSourceParams
     finally:
         db.close()
 

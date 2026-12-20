@@ -8,9 +8,11 @@ It cannot edit the product code; it reports to the coder through the mailbox.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -29,6 +31,7 @@ from stirrup.core.models import (
 )
 from stirrup.tools.finish import SIMPLE_FINISH_TOOL
 
+from mnemosyne import email_store
 from mnemosyne.agents.mailbox import Mailbox
 from mnemosyne.agents.outcome import AgentOutcome
 from mnemosyne.agents.progress import ProgressWatch, watch_provider
@@ -41,7 +44,13 @@ from mnemosyne.dev.worktree import add_worktree
 from mnemosyne.identity import disclosure
 from mnemosyne.journal import Journal
 from mnemosyne.logger import get_logger
-from mnemosyne.operator.models import AskOperatorParams, WaitForEmailParams
+from mnemosyne.operator.models import (
+    EMAIL_APPROVAL_APPROVE_LABEL,
+    EMAIL_APPROVAL_REJECT_LABEL,
+    AskOperatorParams,
+    WaitForEmailParams,
+    email_approval_options,
+)
 from mnemosyne.util import atomic_write_text, ensure_dir, finish_text, load_prompt
 from mnemosyne.vault import Vault
 
@@ -78,6 +87,93 @@ class SendMessageParams(BaseModel):
 class RememberParams(BaseModel):
     key: str = Field(description="Vault key, e.g. 'europeana_api_key'")
     value: str = Field(description="Secret value to store (never sent in a message)")
+
+
+class DraftEmailParams(BaseModel):
+    """Create or rewrite the task's single active outgoing email draft."""
+
+    send_id: int | None = Field(
+        default=None,
+        description=(
+            "Existing draft/send id to edit (draft, pending_approval or rejected); "
+            "omit to create the task's active draft."
+        ),
+    )
+    to: list[str] = Field(description="Recipient addresses (To)")
+    cc: list[str] = Field(default_factory=list, description="Carbon-copy addresses (Cc)")
+    subject: str = Field(description="Exact email subject")
+    body: str = Field(description="Exact full email body (plain text, complete)")
+
+
+class RequestEmailApprovalParams(BaseModel):
+    """Submit a draft to the operator for exact-draft approval."""
+
+    send_id: int = Field(description="Id of the draft email to submit")
+
+
+class BeginEmailSendParams(BaseModel):
+    """Mark an approved email as being sent, right before clicking Gmail send."""
+
+    send_id: int = Field(description="Id of the approved email")
+
+
+class RecordEmailSentParams(BaseModel):
+    """Attest that an email marked `sending` was actually sent from Gmail."""
+
+    send_id: int = Field(description="Id of the in-flight email")
+    message_id: str | None = Field(
+        default=None,
+        description="Optional Message-ID read from Gmail if available",
+    )
+
+
+class MarkEmailSendFailedParams(BaseModel):
+    """Mark an in-flight email as failed after checking Gmail Sent."""
+
+    send_id: int = Field(description="Id of the in-flight email")
+    reason: str = Field(description="Why the email was not sent (checked in Gmail Sent)")
+
+
+def _sending_hint(send_id: int) -> str:
+    return (
+        "vérifie d'abord l'onglet « Envoyés » de Gmail, puis appelle "
+        f"record_email_sent(send_id={send_id}) s'il y est, ou "
+        f"mark_email_send_failed(send_id={send_id}, reason=...) s'il est absent "
+        "— jamais de renvoi aveugle."
+    )
+
+
+def _active_send_refusal(send: dict) -> str:
+    if send["status"] == "sending":
+        return (
+            f"un envoi e-mail est déjà en cours (#{send['id']}, statut sending) : "
+            + _sending_hint(int(send["id"]))
+        )
+    return (
+        f"un envoi e-mail actif existe déjà (#{send['id']}, statut {send['status']}) : "
+        f"modifie-le avec draft_email(send_id={send['id']}) ou attends son issue "
+        "avant d'en créer un autre."
+    )
+
+
+def _email_approval_question(send: dict) -> str:
+    to_addresses = json.loads(send["to_addresses"])
+    cc_addresses = json.loads(send["cc_addresses"])
+    lines = [
+        f"Approbation de l'e-mail #{send['id']} (tâche #{send['task_id']}) — "
+        f"envoi depuis {send['account']}.",
+        f"À : {', '.join(to_addresses)}",
+        f"Cc : {', '.join(cc_addresses) if cc_addresses else '(aucun)'}",
+        f"Objet : {send['subject']}",
+        f"Empreinte du message : {send['message_hash']}",
+        "",
+        "Corps complet :",
+        str(send["body"]),
+        "",
+        f"Réponds « {EMAIL_APPROVAL_APPROVE_LABEL} » pour envoyer exactement ce "
+        f"brouillon, ou « {EMAIL_APPROVAL_REJECT_LABEL} » pour le refuser.",
+    ]
+    return "\n".join(lines)
 
 
 #: vault entries only the operator may set
@@ -436,6 +532,86 @@ class BrowserAgentToolProvider(ToolProvider):
             executor=wait_email_exec,
         )
 
+    def request_email_approval_tool(self) -> Tool:
+        """Finish tool submitting the exact draft to the operator for approval."""
+
+        async def request_exec(p: RequestEmailApprovalParams):
+            if self.task_id is None:
+                return _fail(
+                    "aucune tâche ouverte : impossible de demander l'approbation "
+                    "d'un e-mail"
+                )
+            from mnemosyne.mailwatch import effective_email_account, watcher_ready
+            from mnemosyne.operator.telegram import register_email_approval_ask
+
+            if not watcher_ready(self.config, self.vault_get):
+                account = (
+                    effective_email_account(self.config)
+                    or "(identity.agent_email non configurée)"
+                )
+                return _fail(
+                    "veille e-mail non prête : l'approbation d'un e-mail exige "
+                    "email.enabled, un hôte IMAP, les identifiants IMAP "
+                    "(env/vault) et un utilisateur IMAP égal à "
+                    f"identity.agent_email ({account}). Corrige la configuration "
+                    "avant de demander l'approbation."
+                )
+            send = email_store.get_send(self._db, int(p.send_id))
+            if send is None:
+                return _fail(f"envoi e-mail #{p.send_id} introuvable")
+            if int(send["task_id"]) != int(self.task_id):
+                return _fail(
+                    f"envoi e-mail #{p.send_id} n'appartient pas à la tâche "
+                    f"#{self.task_id}"
+                )
+            if send["status"] != "draft":
+                if send["status"] == "sending":
+                    return _fail(
+                        f"envoi e-mail #{p.send_id} déjà en cours d'envoi "
+                        "(statut sending) : " + _sending_hint(int(send["id"]))
+                    )
+                return _fail(
+                    f"envoi e-mail #{p.send_id} ne peut pas demander approbation "
+                    f"au statut {send['status']} : seul un brouillon (statut "
+                    "draft) peut être soumis."
+                )
+            try:
+                registered = register_email_approval_ask(
+                    self._db,
+                    send_id=int(send["id"]),
+                    task_id=int(self.task_id),
+                    agent="browser",
+                    question=_email_approval_question(send),
+                    options=email_approval_options(),
+                )
+            except ValueError as exc:
+                return _fail(str(exc))
+            except Exception as exc:  # noqa: BLE001 - never break the session
+                return _fail(f"approbation non enregistrée : {exc}")
+            note = (
+                f"approbation demandée pour l'envoi e-mail #{send['id']} "
+                f"(question #{registered['ask_id']}) — session en pause. La tâche "
+                "sera réveillée par la réponse de l'opérateur."
+            )
+            if registered.get("queued"):
+                note += (
+                    " Une autre question de cet agent est déjà ouverte : "
+                    "celle-ci sera envoyée ensuite."
+                )
+            return _ok(note)
+
+        return Tool(
+            name="request_email_approval",
+            description=(
+                "Submit the exact email draft to the human operator for approval. "
+                "The full To/Cc/Subject/Body is shown and the draft becomes "
+                "pending_approval until `Valide — envoyer` or `Refuse`. Ends "
+                "your turn and parks the task until the operator answers."
+            ),
+            parameters=RequestEmailApprovalParams,
+            executor=request_exec,
+        )
+
     async def __aenter__(self):
         return self._tools()
 
@@ -586,6 +762,199 @@ class BrowserAgentToolProvider(ToolProvider):
                 return _fail(f"vault write failed: {exc}")
             return _ok(f"stored '{p.key}' in the vault")
 
+        async def draft_email_exec(p: DraftEmailParams):
+            if self.task_id is None:
+                return _fail(
+                    "aucune tâche ouverte : impossible de rédiger un e-mail"
+                )
+            from mnemosyne.mailwatch import effective_email_account
+
+            account = effective_email_account(self.config)
+            if not account:
+                return _fail(
+                    "identité e-mail de l'agent non configurée "
+                    "(identity.agent_email) : impossible de créer un brouillon."
+                )
+            if p.send_id is not None:
+                send = email_store.get_send(self._db, int(p.send_id))
+                if send is None:
+                    return _fail(f"envoi e-mail #{p.send_id} introuvable")
+                if int(send["task_id"]) != int(self.task_id):
+                    return _fail(
+                        f"envoi e-mail #{p.send_id} n'appartient pas à la tâche "
+                        f"#{self.task_id}"
+                    )
+                if send["status"] == "sending":
+                    return _fail(
+                        f"envoi e-mail #{p.send_id} en cours d'envoi "
+                        "(statut sending) — non modifiable : "
+                        + _sending_hint(int(send["id"]))
+                    )
+                if send["status"] not in (
+                    "draft",
+                    "pending_approval",
+                    "rejected",
+                ):
+                    return _fail(
+                        f"envoi e-mail #{p.send_id} non modifiable au statut "
+                        f"{send['status']} : seuls draft, pending_approval et "
+                        "rejected acceptent une modification."
+                    )
+                try:
+                    updated = email_store.edit_draft(
+                        self._db,
+                        int(p.send_id),
+                        to=p.to,
+                        cc=p.cc,
+                        subject=p.subject,
+                        body=p.body,
+                    )
+                except ValueError as exc:
+                    return _fail(str(exc))
+                except Exception as exc:  # noqa: BLE001
+                    return _fail(f"brouillon non modifié : {exc}")
+                return _ok(
+                    f"brouillon e-mail #{updated['id']} modifié (statut draft, "
+                    f"hash {updated['message_hash']}) — toute approbation "
+                    "précédente est invalidée. Redemande l'approbation avec "
+                    f"request_email_approval(send_id={updated['id']}). "
+                    "Aucun envoi effectué."
+                )
+            active = email_store.active_send(self._db, int(self.task_id))
+            if active is not None:
+                return _fail(_active_send_refusal(active))
+            try:
+                send = email_store.create_draft(
+                    self._db,
+                    task_id=int(self.task_id),
+                    agent="browser",
+                    account=account,
+                    to=p.to,
+                    cc=p.cc,
+                    subject=p.subject,
+                    body=p.body,
+                )
+            except ValueError as exc:
+                return _fail(str(exc))
+            except sqlite3.IntegrityError:
+                active = email_store.active_send(self._db, int(self.task_id))
+                if active is not None:
+                    return _fail(_active_send_refusal(active))
+                return _fail("un envoi e-mail actif existe déjà pour cette tâche.")
+            except Exception as exc:  # noqa: BLE001
+                return _fail(f"brouillon non enregistré : {exc}")
+            return _ok(
+                f"brouillon e-mail #{send['id']} créé (statut draft, hash "
+                f"{send['message_hash']}) — aucun envoi effectué. Demande "
+                "l'approbation avec "
+                f"request_email_approval(send_id={send['id']})."
+            )
+
+        async def begin_email_send_exec(p: BeginEmailSendParams):
+            if self.task_id is None:
+                return _fail(
+                    "aucune tâche ouverte : impossible de démarrer un envoi"
+                )
+            send = email_store.get_send(self._db, int(p.send_id))
+            if send is None:
+                return _fail(f"envoi e-mail #{p.send_id} introuvable")
+            if int(send["task_id"]) != int(self.task_id):
+                return _fail(
+                    f"envoi e-mail #{p.send_id} n'appartient pas à la tâche "
+                    f"#{self.task_id}"
+                )
+            if send["status"] == "sending":
+                return _fail(
+                    f"envoi e-mail #{p.send_id} déjà en cours d'envoi "
+                    "(statut sending) : " + _sending_hint(int(send["id"]))
+                )
+            if send["status"] != "approved":
+                return _fail(
+                    f"envoi e-mail #{p.send_id} non approuvé (statut "
+                    f"{send['status']}) : demande d'abord l'approbation "
+                    "opérateur avec request_email_approval(send_id=...)."
+                )
+            try:
+                started = email_store.begin_send(self._db, int(p.send_id))
+            except ValueError as exc:
+                return _fail(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return _fail(f"envoi non démarré : {exc}")
+            return _ok(
+                f"envoi e-mail #{started['id']} marqué sending "
+                f"(send_started_at={started['send_started_at']}) — envoie "
+                "maintenant exactement ce message depuis Gmail via Chrome, puis "
+                f"appelle record_email_sent(send_id={started['id']}) (ou "
+                f"mark_email_send_failed(send_id={started['id']}, reason=...) "
+                "en cas d'échec)."
+            )
+
+        async def record_email_sent_exec(p: RecordEmailSentParams):
+            if self.task_id is None:
+                return _fail("aucune tâche ouverte : impossible d'attester un envoi")
+            send = email_store.get_send(self._db, int(p.send_id))
+            if send is None:
+                return _fail(f"envoi e-mail #{p.send_id} introuvable")
+            if int(send["task_id"]) != int(self.task_id):
+                return _fail(
+                    f"envoi e-mail #{p.send_id} n'appartient pas à la tâche "
+                    f"#{self.task_id}"
+                )
+            if send["status"] != "sending":
+                return _fail(
+                    f"envoi e-mail #{p.send_id} n'est pas en cours d'envoi "
+                    f"(statut {send['status']}) : seul un envoi sending peut "
+                    "être attesté par record_email_sent."
+                )
+            try:
+                sent = email_store.record_sent(
+                    self._db, int(p.send_id), message_id=p.message_id
+                )
+            except ValueError as exc:
+                return _fail(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return _fail(f"envoi non attesté : {exc}")
+            suffix = (
+                f", message_id={sent['message_id']}"
+                if sent.get("message_id")
+                else ""
+            )
+            return _ok(
+                f"envoi e-mail #{sent['id']} attesté sent{suffix} — tu peux "
+                f"attendre la réponse avec wait_for_email(send_id={sent['id']})."
+            )
+
+        async def mark_email_send_failed_exec(p: MarkEmailSendFailedParams):
+            if self.task_id is None:
+                return _fail("aucune tâche ouverte : impossible de clore un envoi")
+            send = email_store.get_send(self._db, int(p.send_id))
+            if send is None:
+                return _fail(f"envoi e-mail #{p.send_id} introuvable")
+            if int(send["task_id"]) != int(self.task_id):
+                return _fail(
+                    f"envoi e-mail #{p.send_id} n'appartient pas à la tâche "
+                    f"#{self.task_id}"
+                )
+            if send["status"] != "sending":
+                return _fail(
+                    f"envoi e-mail #{p.send_id} n'est pas en cours d'envoi "
+                    f"(statut {send['status']}) : seul un envoi sending peut "
+                    "être marqué en échec."
+                )
+            try:
+                failed = email_store.mark_send_failed(
+                    self._db, int(p.send_id), reason=p.reason
+                )
+            except ValueError as exc:
+                return _fail(str(exc))
+            except Exception as exc:  # noqa: BLE001
+                return _fail(f"échec d'envoi non enregistré : {exc}")
+            return _ok(
+                f"envoi e-mail #{failed['id']} marqué {failed['status']} — tu "
+                "peux créer un nouveau brouillon avec draft_email(...) et "
+                "redemander l'approbation."
+            )
+
         return [
             Tool(name="browser", description="Run Python against Chrome via browser-harness.",
                  parameters=BrowserCodeParams, executor=browser_exec),
@@ -601,6 +970,44 @@ class BrowserAgentToolProvider(ToolProvider):
                  parameters=RememberParams, executor=remember_exec),
             Tool(name="send_message", description="Message the coder agent.",
                  parameters=SendMessageParams, executor=send_exec),
+            Tool(
+                name="draft_email",
+                description=(
+                    "Create or edit the task's single active outgoing email "
+                    "draft with the agent identity as account. Never sends; "
+                    "returns send_id and message_hash."
+                ),
+                parameters=DraftEmailParams,
+                executor=draft_email_exec,
+            ),
+            Tool(
+                name="begin_email_send",
+                description=(
+                    "Mark an operator-approved email as sending right before "
+                    "clicking send in Gmail. Refuses without a matching "
+                    "approval; never resends blindly after a crash."
+                ),
+                parameters=BeginEmailSendParams,
+                executor=begin_email_send_exec,
+            ),
+            Tool(
+                name="record_email_sent",
+                description=(
+                    "Attest that an email marked sending was actually sent "
+                    "from Gmail (optional Message-ID), moving it to sent."
+                ),
+                parameters=RecordEmailSentParams,
+                executor=record_email_sent_exec,
+            ),
+            Tool(
+                name="mark_email_send_failed",
+                description=(
+                    "Mark an in-flight sending email as failed after checking "
+                    "Gmail Sent; then a new draft and approval are allowed."
+                ),
+                parameters=MarkEmailSendFailedParams,
+                executor=mark_email_send_failed_exec,
+            ),
         ]
 
 async def run_browser_agent(
@@ -630,6 +1037,7 @@ async def run_browser_agent(
         SIMPLE_FINISH_TOOL,
         provider.ask_operator_tool(),
         provider.wait_for_email_tool(),
+        provider.request_email_approval_tool(),
     ]
     if source_finish is not None:
         finish_tools.extend(
