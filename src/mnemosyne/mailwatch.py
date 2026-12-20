@@ -349,6 +349,130 @@ def _raw_lower(msg: Message, limit: int = 200_000) -> str:
     return raw[:limit].decode("utf-8", "replace").lower()
 
 
+_EMAIL_RE = re.compile(
+    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+)
+
+
+def _ids_from_field(value: str) -> set[str]:
+    text = str(value or "").strip()
+    ids = {
+        _normalize_message_id(token)
+        for token in re.findall(r"<([^<>]+)>", text)
+        if _normalize_message_id(token)
+    }
+    if ids:
+        return ids
+    if text:
+        token = text.split()[0].strip(",;")
+        norm = _normalize_message_id(token)
+        if norm:
+            ids.add(norm)
+    return ids
+
+
+def _emails_from_text(value: str) -> set[str]:
+    return {match.group(0).strip().lower() for match in _EMAIL_RE.finditer(str(value or ""))}
+
+
+def _part_text(part: Message) -> str:
+    try:
+        payload = part.get_payload(decode=True)
+    except (LookupError, UnicodeError, ValueError):
+        payload = None
+    if isinstance(payload, bytes):
+        return payload.decode(part.get_content_charset() or "utf-8", "replace")
+    raw_payload = part.get_payload()
+    if isinstance(raw_payload, str):
+        return raw_payload
+    if isinstance(raw_payload, list):
+        chunks: list[str] = []
+        for item in raw_payload:
+            if hasattr(item, "as_string"):
+                chunks.append(str(item.as_string()))
+            elif hasattr(item, "items"):
+                chunks.append(str(item))
+            elif isinstance(item, bytes):
+                chunks.append(item.decode("utf-8", "replace"))
+            else:
+                chunks.append(str(item))
+        return "\n".join(chunks)
+    return ""
+
+
+def _dsn_evidence(msg: Message) -> tuple[set[str], set[str]]:
+    """Original Message-IDs and failed recipients carried by a DSN.
+
+    Only structured DSN fields (``Original-Message-ID``, ``Original-Recipient``,
+    ``Final-Recipient``) and attached original headers count; quoted body text
+    is deliberately ignored.
+    """
+    ids: set[str] = set()
+    recipients: set[str] = set()
+
+    header_mid = _header(msg, "Original-Message-ID")
+    if header_mid:
+        ids |= _ids_from_field(header_mid)
+    failed_header = _header(msg, "X-Failed-Recipients")
+    if failed_header:
+        recipients |= _emails_from_text(failed_header)
+
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        if ctype in ("message/rfc822", "text/rfc822-headers"):
+            payload = part.get_payload()
+            attached: list[Message] = []
+            if isinstance(payload, list):
+                attached.extend(item for item in payload if hasattr(item, "items"))
+            if not attached:
+                raw = part.get_payload(decode=True)
+                if isinstance(raw, bytes):
+                    attached.append(email.message_from_bytes(raw, policy=default))
+            for original in attached:
+                mid = _normalize_message_id(_header(original, "Message-ID"))
+                if mid:
+                    ids.add(mid)
+                for field_name in ("To", "Cc"):
+                    for _name, addr in getaddresses(
+                        [_header(original, field_name)]
+                    ):
+                        if addr and addr.strip():
+                            recipients.add(addr.strip().lower())
+            continue
+        if part.is_multipart():
+            continue
+        if ctype not in (
+            "text/plain",
+            "text/html",
+            "message/delivery-status",
+        ):
+            continue
+        text = _part_text(part)
+        for match in re.finditer(
+            r"(?im)^\s*(original-message-id|final-recipient|"
+            r"original-recipient)\s*:\s*(.+)$",
+            text,
+        ):
+            field_name = match.group(1).strip().lower()
+            value = match.group(2).strip()
+            if field_name == "original-message-id":
+                ids |= _ids_from_field(value)
+            else:
+                recipients |= _emails_from_text(value)
+    return ids, recipients
+
+
+def _link_matches_send(msg: Message, send: dict) -> bool:
+    dsn_ids, dsn_recipients = _dsn_evidence(msg)
+    send_message_id = _normalize_message_id(send.get("message_id"))
+    if send_message_id and dsn_ids:
+        return send_message_id in dsn_ids
+    recipients = {addr.lower() for addr in _send_recipients(send)}
+    if recipients and dsn_recipients:
+        return bool(recipients & dsn_recipients)
+    return False
+
+
 def _is_linked_bounce(msg: Message, send: dict | None) -> bool:
     if send is None:
         return False
@@ -357,11 +481,11 @@ def _is_linked_bounce(msg: Message, send: dict | None) -> bool:
     if not _is_system_sender(_from_addresses(msg)):
         return False
     if _is_dsn(msg):
-        return True
+        return _link_matches_send(msg, send)
     send_message_id = _normalize_message_id(send.get("message_id"))
     if not send_message_id:
         return False
-    return send_message_id in _raw_lower(msg)
+    return send_message_id in _referenced_ids(msg)
 
 
 def body_text(msg: Message, limit: int) -> str:
@@ -732,32 +856,35 @@ def _poll_sync(
 
 
 async def poll_once(config: Config, db: Database, vault_get) -> int:
-    """Heartbeat entry point: returns the number of waits handled this tick."""
+    """Heartbeat entry point: returns the number of waits handled this tick.
+
+    When the watcher is ready, matching happens before timeouts so a reply
+    already in the mailbox is delivered even if the wait's deadline passed
+    during downtime.  Timeouts are still evaluated when IMAP is unavailable
+    or disabled (timeout-first path when no scan can run).
+    """
     waits = db.pending_email_waits()
     if not waits:
         return 0
     now = datetime.now(UTC)
     handled = 0
-    active: list[dict] = []
+    credentials = (
+        resolve_credentials(config, vault_get) if watcher_ready(config, vault_get) else None
+    )
+    if credentials is not None:
+        handled += await asyncio.to_thread(
+            _poll_sync, config, db, credentials, waits
+        )
+        waits = db.pending_email_waits()
     for wait in waits:
         timeout_s = int(wait.get("timeout_s") or 0)
-        if timeout_s > 0:
-            created = _parse_iso(wait.get("created_at"))
-            if created is not None and now - created >= timedelta(seconds=timeout_s):
-                if timeout_wait(db, wait):
-                    handled += 1
-                continue
-        active.append(wait)
-    if not active:
-        return handled
-    if not watcher_ready(config, vault_get):
-        return handled
-    credentials = resolve_credentials(config, vault_get)
-    if credentials is None:
-        return handled
-    handled += await asyncio.to_thread(
-        _poll_sync, config, db, credentials, active
-    )
+        if timeout_s <= 0:
+            continue
+        created = _parse_iso(wait.get("created_at"))
+        if created is None or now - created < timedelta(seconds=timeout_s):
+            continue
+        if timeout_wait(db, wait):
+            handled += 1
     return handled
 
 

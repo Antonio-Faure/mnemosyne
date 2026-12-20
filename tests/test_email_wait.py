@@ -1027,6 +1027,182 @@ def test_subject_word_bounce_alone_never_marks_send_bounced(config, monkeypatch)
         db.close()
 
 
+def test_dsn_bounce_for_send_b_does_not_bounce_pending_send_a(config, monkeypatch):
+    _ready_config(config, monkeypatch)
+    state = _install_imap(
+        monkeypatch,
+        {
+            "10": _bounce_message(
+                send_message_id="<send-b@example.org>",
+                recipient="person-b@example.org",
+            ).as_bytes(policy=default)
+        },
+        uidvalidity="3",
+    )
+    db = _db(config)
+    task_a = _running_task(db, objective="mission A")
+    task_b = _running_task(db, objective="mission B")
+    mailbox = Mailbox(db)
+    try:
+        send_a = _sent_send(
+            db,
+            task_a,
+            message_id="<send-a@example.org>",
+            to=["person-a@example.org"],
+        )
+        send_b = _sent_send(
+            db,
+            task_b,
+            message_id="<send-b@example.org>",
+            to=["person-b@example.org"],
+        )
+        wait_a = register_email_wait(
+            config,
+            db,
+            mailbox,
+            agent="browser",
+            task_id=task_a,
+            params=WaitForEmailParams(send_id=send_a["id"]),
+            vault_get=None,
+        )
+        wait_b = register_email_wait(
+            config,
+            db,
+            mailbox,
+            agent="browser",
+            task_id=task_b,
+            params=WaitForEmailParams(send_id=send_b["id"]),
+            vault_get=None,
+        )
+        assert asyncio.run(poll_once(config, db, None)) == 1
+        assert email_store.get_send(db, send_a["id"])["status"] == "sent"
+        assert email_store.get_send(db, send_b["id"])["status"] == "bounced"
+        row_a = db._conn.execute(
+            "SELECT status FROM email_waits WHERE id = ?", (wait_a,)
+        ).fetchone()
+        row_b = db._conn.execute(
+            "SELECT status FROM email_waits WHERE id = ?", (wait_b,)
+        ).fetchone()
+        assert row_a["status"] == "pending"
+        assert row_b["status"] == "failed"
+        assert db.pending_task_messages(task_a, "browser") == []
+        bounce = db.pending_task_messages(task_b, "browser")
+        assert len(bounce) == 1 and bounce[0]["body"].startswith("[EMAIL BOUNCE]")
+        assert state["messages"]
+    finally:
+        db.close()
+
+
+def test_postmaster_reply_quoting_original_does_not_bounce(config, monkeypatch):
+    _ready_config(config, monkeypatch)
+    quoted = _message(
+        sender="Postmaster <postmaster@example.org>",
+        subject="Re: your message",
+        in_reply_to=None,
+        body=(
+            "Quoted original:\n"
+            "Message-ID: <outgoing@example.org>\n"
+            "Final-Recipient: rfc822; person@example.org\n"
+        ),
+    )
+    state = _install_imap(
+        monkeypatch, {"10": quoted.as_bytes(policy=default)}, uidvalidity="3"
+    )
+    db = _db(config)
+    task_id = _running_task(db)
+    mailbox = Mailbox(db)
+    try:
+        send = _sent_send(db, task_id, message_id="<outgoing@example.org>")
+        wait_id = register_email_wait(
+            config,
+            db,
+            mailbox,
+            agent="browser",
+            task_id=task_id,
+            params=WaitForEmailParams(send_id=send["id"]),
+            vault_get=None,
+        )
+        assert asyncio.run(poll_once(config, db, None)) == 0
+        assert email_store.get_send(db, send["id"])["status"] == "sent"
+        wait = db._conn.execute(
+            "SELECT status FROM email_waits WHERE id = ?", (wait_id,)
+        ).fetchone()
+        assert wait["status"] == "pending"
+        assert db.pending_task_messages(task_id, "browser") == []
+        assert state["messages"]
+    finally:
+        db.close()
+
+
+def test_poll_matches_due_wait_before_timing_it_out(config, monkeypatch):
+    _ready_config(config, monkeypatch)
+    reply = _message(
+        sender="person@example.org",
+        subject="Re: Asking for permission",
+        in_reply_to="<outgoing@example.org>",
+    )
+    state = _install_imap(
+        monkeypatch, {"1": reply.as_bytes(policy=default)}, uidvalidity="1"
+    )
+    db = _db(config)
+    task_id = _running_task(db)
+    mailbox = Mailbox(db)
+    try:
+        wait_id = register_email_wait(
+            config,
+            db,
+            mailbox,
+            agent="browser",
+            task_id=task_id,
+            params=WaitForEmailParams(
+                from_address="person@example.org", timeout_s=1
+            ),
+            vault_get=None,
+        )
+        db._conn.execute(
+            "UPDATE email_waits SET created_at = ? WHERE id = ?",
+            ((datetime.now(UTC) - timedelta(seconds=10)).isoformat(), wait_id),
+        )
+        db._conn.commit()
+        assert asyncio.run(poll_once(config, db, None)) == 1
+        wait = db._conn.execute(
+            "SELECT status FROM email_waits WHERE id = ?", (wait_id,)
+        ).fetchone()
+        assert wait["status"] == "matched"
+        messages = db.pending_task_messages(task_id, "browser")
+        assert len(messages) == 1
+        assert "EMAIL RECEIVED" in messages[0]["body"]
+        assert "TIMEOUT" not in messages[0]["body"]
+        assert state["messages"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_arms_email_watch_for_pending_wait_when_disabled(config):
+    from mnemosyne.heartbeat.scheduler import Heartbeat
+
+    config.email.enabled = False
+    hb = Heartbeat(config)
+    try:
+        hb.bootstrap()
+        assert hb.engine.db.has_open_job("email_watch") is False
+
+        db = hb.engine.db
+        task_id = _running_task(db)
+        marker = db.post_message("browser", "email", "marker", task_id)
+        db.create_email_wait(
+            task_id,
+            "browser",
+            from_address="person@example.org",
+            marker_message_id=marker,
+        )
+        hb.bootstrap()
+        assert hb.engine.db.has_open_job("email_watch") is True
+    finally:
+        await hb.aclose()
+
+
 def test_cancel_cleanup_removes_email_wait(config):
     wait = _wait(config)
     db = Database(config.db_file())
