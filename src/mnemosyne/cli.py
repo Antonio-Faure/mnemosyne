@@ -370,24 +370,25 @@ def _cmd_queue_list(args: argparse.Namespace) -> int:
 
     db = Database(cfg.db_file())
     tasks = db.list_tasks(status=args.status)
-    waiting = {t["id"] for t in tasks if db.task_waiting_on_operator(t["id"])}
+    # Wait badges describe a parked *active* task; a terminal task with a
+    # leftover pending child/message (never consumed by next_task) must not
+    # look active. Mirrors the board's non-running filter.
+    running = [t for t in tasks if str(t.get("status") or "") == "running"]
+    waiting = {t["id"] for t in running if db.task_waiting_on_operator(t["id"])}
     approval_waiting = {
         t["id"]
-        for t in tasks
+        for t in running
         if any(
             ask.get("kind") == "email_approval"
             for ask in db.pending_asks_for(t["id"])
         )
     }
-    email_waiting = {t["id"] for t in tasks if db.task_waiting_on_email(t["id"])}
-    sources_waiting = {t["id"] for t in tasks if db.task_waiting_on_sources(t["id"])}
+    email_waiting = {t["id"] for t in running if db.task_waiting_on_email(t["id"])}
+    sources_waiting = {
+        t["id"] for t in running if db.task_waiting_on_sources(t["id"])
+    }
     message_waiting = {
-        t["id"]
-        for t in tasks
-        if any(
-            recipient not in ("operator", "email")
-            for recipient in db.pending_task_recipients(t["id"])
-        )
+        t["id"] for t in running if db.task_has_agent_message(t["id"])
     }
     db.close()
     for task in tasks:

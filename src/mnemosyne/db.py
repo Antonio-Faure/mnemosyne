@@ -3611,6 +3611,18 @@ class Database:
             ).fetchall()
         return [r["recipient"] for r in rows]
 
+    def task_has_agent_message(self, task_id: int) -> bool:
+        """True when a pending mailbox message awaits an agent (not a marker).
+
+        Operator questions (`recipient = operator`) and e-mail wait markers
+        (`recipient = email`) are parked states of their own, not a resume
+        message.
+        """
+        return any(
+            recipient not in ("operator", "email")
+            for recipient in self.pending_task_recipients(task_id)
+        )
+
     def pending_task_messages(self, task_id: int, recipient: str) -> list[dict]:
         """Unconsumed messages of the task addressed to one agent (id order)."""
         with self._lock:

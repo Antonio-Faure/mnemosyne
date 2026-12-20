@@ -155,6 +155,9 @@ def test_stale_contradictory_statements_removed():
         "attend la réponse dans le même tour",
         "Le tool **attend la réponse** dans le même tour",
         "l'opérateur answers inside the synchronous tool call",
+        "bloque le worker",
+        "worker est bloqué",
+        "bloque #505",
         "src/mnemosyne/browser/cookies.py",
         "from mnemosyne.browser.cookies import",
     )

@@ -257,19 +257,6 @@ def _request_summary(request: dict) -> dict:
     }
 
 
-def _has_agent_message(db: Database, task_id: int) -> bool:
-    """True when a message is waiting for an agent, not an operator/email marker.
-
-    Questions (`agent -> operator`) and e-mail wait markers (`agent -> email`)
-    are parked states of their own; counting them as ``Reprise`` would show a
-    spurious second wait on the board and in ``queue list``.
-    """
-    return any(
-        recipient not in ("operator", "email")
-        for recipient in db.pending_task_recipients(task_id)
-    )
-
-
 def _mission_waiting(db: Database, task: dict) -> tuple[list[dict], str | None]:
     waiting: list[dict] = []
     now = datetime.now(UTC)
@@ -281,7 +268,7 @@ def _mission_waiting(db: Database, task: dict) -> tuple[list[dict], str | None]:
     email_wait = db.task_email_wait(int(task["id"]))
     if email_wait is not None:
         waiting.append(_email_wait_item(email_wait, now))
-    if _has_agent_message(db, int(task["id"])):
+    if db.task_has_agent_message(int(task["id"])):
         waiting.append(
             {
                 "type": "message",
@@ -357,7 +344,7 @@ def _mission_resolutions(
         if status == "running" and (
             db.pending_asks_for(int(task_id))
             or db.pending_resolver_requests(int(task_id))
-            or _has_agent_message(db, int(task_id))
+            or db.task_has_agent_message(int(task_id))
         ):
             status = "waiting"
         out.append(
@@ -518,7 +505,7 @@ def _resolver_card(
             item["pr_state"] = pr_states[0] if pr_states else None
             item["badge"] = "PR en revue"
         waiting.append(item)
-    if status == "running" and _has_agent_message(db, int(task["id"])):
+    if status == "running" and db.task_has_agent_message(int(task["id"])):
         waiting.append(
             {
                 "type": "message",

@@ -919,6 +919,62 @@ def test_queue_list_labels_question_email_approval_and_email_wait(
     assert "📧 attend un email" in line_for(waiting_email)
 
 
+def test_queue_list_hides_wait_badges_on_terminal_tasks_leftover_children(
+    config, monkeypatch, capsys
+):
+    from mnemosyne.cli import main
+
+    db = Database(config.db_file())
+    try:
+        failed = db.enqueue_task("browser", "échec avec message résiduel")
+        db.set_task_status(failed, "running", agent="browser")
+        db.post_message("system", "browser", "reprise jamais consommée", failed)
+        # Simulate a legacy/inconsistent leftover after terminal closure.
+        db._conn.execute("UPDATE tasks SET status = 'failed' WHERE id = ?", (failed,))
+
+        cancelled = db.enqueue_task("browser", "annulée avec question et attente")
+        db.set_task_status(cancelled, "running", agent="browser")
+        msg = db.post_message("browser", "operator", "Question ?", cancelled)
+        db.create_ask(
+            "term-ask",
+            cancelled,
+            "browser",
+            "Question ?",
+            [{"label": "Oui"}],
+            message_id=msg,
+        )
+        db.create_email_wait(
+            cancelled,
+            "browser",
+            from_address="person@example.org",
+            reason="attente résiduelle",
+        )
+        db._conn.execute(
+            "UPDATE tasks SET status = 'cancelled' WHERE id = ?", (cancelled,)
+        )
+        db._conn.commit()
+
+        running = db.enqueue_task("browser", "tâche active avec reprise")
+        db.set_task_status(running, "running", agent="browser")
+        db.post_message("system", "browser", "réponse en attente", running)
+    finally:
+        db.close()
+
+    monkeypatch.setattr("mnemosyne.cli.get_config", lambda: config)
+    assert main(["queue", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+
+    def line_for(task_id: int) -> str:
+        return next(line for line in lines if line.startswith(f"#{task_id} "))
+
+    for task_id in (failed, cancelled):
+        line = line_for(task_id)
+        assert "attend" not in line.lower()
+        assert "⏳" not in line and "📧" not in line and "↻" not in line
+        assert "reprise en attente" not in line
+    assert "↻ reprise en attente" in line_for(running)
+
+
 def test_startup_migration_closes_terminal_task_landmarks_only(config):
     path = config.db_file()
     db = Database(path)
