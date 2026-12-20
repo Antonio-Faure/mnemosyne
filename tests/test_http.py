@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from mnemosyne.browser.cookies import BrowserSession
+from mnemosyne.browser.session import BrowserCookieSession
 from mnemosyne.http import HttpClient
 
 
@@ -63,15 +63,15 @@ async def test_403_on_gallica_retries_with_the_browser_session(monkeypatch):
             return httpx.Response(403, request=request)
         return httpx.Response(200, json={"ok": True}, request=request)
 
-    async def fake_session(_url, force=False):
-        return BrowserSession(
+    async def fake_session(_url, *, force=False, lease_timeout_s=0.5):
+        return BrowserCookieSession(
             host="gallica.bnf.fr",
             user_agent="Chrome-test",
             cookies={"cf_clearance": "token"},
             fetched_at=0.0,
         )
 
-    monkeypatch.setattr("mnemosyne.http.session_for", fake_session)
+    monkeypatch.setattr("mnemosyne.browser.session.cookies_for", fake_session)
     client = _client(handler)
     try:
         payload = await client.get_json("https://gallica.bnf.fr/SRU?operation=searchRetrieve")
@@ -80,6 +80,42 @@ async def test_403_on_gallica_retries_with_the_browser_session(monkeypatch):
 
     assert payload == {"ok": True}
     assert calls == [None, "cf_clearance=token"]
+
+
+@pytest.mark.asyncio
+async def test_403_with_browser_session_retries_once_then_gives_up_and_invalidates(
+    monkeypatch,
+):
+    calls: list[str | None] = []
+    invalidated: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.headers.get("cookie"))
+        return httpx.Response(403, request=request)
+
+    async def fake_session(_url, *, force=False, lease_timeout_s=0.5):
+        return BrowserCookieSession(
+            host="gallica.bnf.fr",
+            user_agent="Chrome-test",
+            cookies={"cf_clearance": "token"},
+            fetched_at=0.0,
+        )
+
+    monkeypatch.setattr("mnemosyne.browser.session.cookies_for", fake_session)
+    monkeypatch.setattr(
+        "mnemosyne.browser.session.invalidate",
+        lambda url_or_host: invalidated.append(url_or_host),
+    )
+    client = _client(handler)
+    url = "https://gallica.bnf.fr/SRU?operation=searchRetrieve"
+    try:
+        with pytest.raises(httpx.HTTPStatusError):
+            await client.get_json(url)
+    finally:
+        await client.aclose()
+
+    assert calls == [None, "cf_clearance=token"]
+    assert invalidated == [url]
 
 
 @pytest.mark.asyncio

@@ -30,6 +30,7 @@ from mnemosyne.agents.mailbox import Mailbox
 from mnemosyne.agents.outcome import AgentOutcome
 from mnemosyne.agents.progress import ProgressWatch, watch_provider
 from mnemosyne.agents.session_cache import cache_base_dir, persist_session
+from mnemosyne.browser.session import with_cookie_retry
 from mnemosyne.browser.stirrup_client import build_agent_client
 from mnemosyne.config import Config
 from mnemosyne.db import Database
@@ -254,16 +255,14 @@ async def _fetch_page_text(url: str, max_chars: int = 1200) -> str:
     }
     try:
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            response = await client.get(url, headers=headers)
-            if response.status_code == 403:
-                from mnemosyne.browser.cookies import host_allowed, session_for
 
-                if host_allowed(url):
-                    session = await session_for(url)
-                    if session is not None:
-                        response = await client.get(
-                            url, headers={**headers, **session.headers()}
-                        )
+            async def _request(session):
+                request_headers = dict(headers)
+                if session is not None:
+                    request_headers.update(session.headers())
+                return await client.get(url, headers=request_headers)
+
+            response = await with_cookie_retry(url, _request)
             response.raise_for_status()
     except Exception:  # noqa: BLE001 - context is best-effort
         return ""

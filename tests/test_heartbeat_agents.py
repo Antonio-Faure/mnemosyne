@@ -173,6 +173,83 @@ async def test_coder_and_warmup_workers_run_together(config, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_browser_activation_is_skipped_when_cdp_is_unavailable(config, monkeypatch):
+    from mnemosyne.agents.supervisor import run_pending_once
+    from mnemosyne.browser import session as browser_session
+
+    calls: list[str] = []
+
+    async def fake_browser(
+        cfg, task, mailbox, journal, vault_get, task_id=None, max_turns=None, **kwargs
+    ):
+        calls.append(task)
+        return AgentOutcome(finish="ok")
+
+    async def cdp_down(timeout_s: float = 3.0) -> bool:
+        return False
+
+    monkeypatch.setattr(browser_session, "cdp_ready", cdp_down)
+    monkeypatch.setitem(supervisor._RUNNERS, "browser", fake_browser)
+    ctx = _ctx(config)
+    try:
+        ctx.engine.db.enqueue_task("browser", "mission navigateur atelier")
+        result = await run_pending_once(
+            config,
+            agents=("coder", "browser"),
+            lease="agency",
+            warmup_only=False,
+        )
+        assert result is None
+        assert calls == []
+        task = ctx.engine.db.get_task(1)
+        assert task["status"] == "pending", "CDP down must not consume the task"
+    finally:
+        await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_browser_activation_holds_then_releases_cdp_lock(config, monkeypatch):
+    from mnemosyne.agents.supervisor import run_pending_once
+    from mnemosyne.browser import session as browser_session
+    from mnemosyne.browser.session import cdp_activation_lock
+
+    async def cdp_up(timeout_s: float = 3.0) -> bool:
+        return True
+
+    monkeypatch.setattr(browser_session, "cdp_ready", cdp_up)
+    lock_state = {"busy_inside": False}
+
+    async def fake_browser(
+        cfg, task, mailbox, journal, vault_get, task_id=None, max_turns=None, **kwargs
+    ):
+        try:
+            async with cdp_activation_lock(cfg.data_path, timeout_s=0.05):
+                lock_state["busy_inside"] = False
+        except TimeoutError:
+            lock_state["busy_inside"] = True
+        return AgentOutcome(finish="rapport ok")
+
+    monkeypatch.setitem(supervisor._RUNNERS, "browser", fake_browser)
+    ctx = _ctx(config)
+    try:
+        ctx.engine.db.enqueue_task("browser", "mission navigateur atelier")
+        result = await run_pending_once(
+            config,
+            agents=("coder", "browser"),
+            lease="agency",
+            warmup_only=False,
+        )
+        assert result is not None and result["agent"] == "browser"
+        assert lock_state["busy_inside"] is True, "activation must hold the CDP lock"
+        # released after the activation
+        async with cdp_activation_lock(config.data_path, timeout_s=0.05):
+            pass
+        assert ctx.engine.db.get_task(1)["status"] == "done"
+    finally:
+        await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
 async def test_a_second_browser_session_is_refused(config):
     from mnemosyne.agents.supervisor import run_pending_once
 

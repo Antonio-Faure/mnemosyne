@@ -18,27 +18,15 @@ for _ in $(seq 1 40); do
     sleep 0.25
 done
 
-echo "[app] launching Google Chrome (sandbox enabled, CDP 127.0.0.1:9222)"
-google-chrome \
-    --user-data-dir="$PROFILE_DIR" \
-    --profile-directory=Default \
-    --password-store=basic \
-    --remote-debugging-address=127.0.0.1 \
-    --remote-debugging-port=9222 \
-    --no-first-run \
-    --no-default-browser-check \
-    --noerrdialogs \
-    --test-type \
-    --hide-crash-restore-bubble \
-    --disable-session-crashed-bubble \
-    --disable-dev-shm-usage \
-    --disable-gpu \
-    --disable-features=IsolateOrigins,site-per-process,Translate \
-    --disable-blink-features=AutomationControlled \
-    --window-size=1280,900 \
-    --lang=fr-FR \
-    about:blank >/tmp/chrome.log 2>&1 &
-CHROME_PID=$!
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHROME_SUPERVISOR="${CHROME_SUPERVISOR:-$SCRIPT_DIR/chrome-supervisor.sh}"
+if [ ! -x "$CHROME_SUPERVISOR" ]; then
+    CHROME_SUPERVISOR="/usr/local/bin/chrome-supervisor.sh"
+fi
+
+echo "[app] launching supervised Chrome (sandbox enabled, CDP 127.0.0.1:9222)"
+"$CHROME_SUPERVISOR" &
+CHROME_SUPERVISOR_PID=$!
 
 echo "[app] starting x11vnc on 5900 and noVNC on 6080"
 x11vnc -display "$DISPLAY" -forever -shared -nopw -rfbport 5900 >/dev/null 2>&1 &

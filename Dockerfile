@@ -82,7 +82,8 @@ else:
 PY
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+COPY docker/chrome-supervisor.sh /usr/local/bin/chrome-supervisor.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/chrome-supervisor.sh
 
 EXPOSE 6080 9222 8080
 

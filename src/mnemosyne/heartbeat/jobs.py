@@ -31,16 +31,9 @@ def _vault_get(ctx: JobContext):
 
 async def _browser_ready(ctx: JobContext) -> bool:
     """True when the dedicated Chrome CDP endpoint responds."""
-    import httpx
+    from mnemosyne.browser.session import cdp_ready
 
-    from mnemosyne.browser import cdp_url
-
-    try:
-        async with httpx.AsyncClient(timeout=5) as client:
-            resp = await client.get(cdp_url().rstrip("/") + "/json/version")
-        return resp.status_code == 200
-    except Exception:  # noqa: BLE001
-        return False
+    return await cdp_ready()
 
 
 @dataclass
