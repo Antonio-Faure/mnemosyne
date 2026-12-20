@@ -111,7 +111,9 @@ class Engine:
         self.catalog = Catalog(config.sources_path, self.db)
         export_vault_secrets(config.vault_file, self.catalog.list())
         self.governor = Governor(config.reputation, self.db)
-        self.http = HttpClient(governor=self.governor, contact=None)
+        self.http = HttpClient(
+            governor=self.governor, contact=None, data_path=config.data_path
+        )
 
     async def aclose(self) -> None:
         await self.http.aclose()

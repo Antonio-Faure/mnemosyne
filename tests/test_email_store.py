@@ -15,7 +15,6 @@ from mnemosyne.email_store import (
     apply_approval,
     begin_send,
     canonical_message_hash,
-    close_active_sends_for_task,
     create_draft,
     edit_draft,
     get_send,
@@ -347,7 +346,9 @@ def test_edit_draft_refused_once_approved_sending_sent_or_closed(config):
         # cancelled is terminal too
         task3 = _task(db, "mission 3")
         send3 = _draft(db, task3)
-        assert close_active_sends_for_task(db, task3, reason="annulée") == 1
+        assert db.close_task_children(
+            task3, reason="annulée", kinds=("send",)
+        )["sends"] == 1
         assert get_send(db, send3["id"])["status"] == "cancelled"
         with pytest.raises(ValueError):
             edit_draft(db, send3["id"], body="Trop tard")
@@ -609,6 +610,35 @@ def test_mark_send_bounced_only_from_sent_and_idempotent(config):
         db.close()
 
 
+def test_send_lifecycle_events_are_recorded_outside_activation_context(config):
+    db = _db(config)
+    try:
+        task_id = _task(db)
+        send = _draft(db, task_id)
+        set_pending_approval(db, send["id"])
+        apply_approval(
+            db,
+            send["id"],
+            ask_id="ask-ok",
+            expected_hash=send["message_hash"],
+            decision="approve",
+        )
+        begin_send(db, send["id"])
+        record_sent(db, send["id"])
+        assert mark_send_bounced(db, send["id"], info={"code": "550"}) is True
+        rows = db._conn.execute(
+            "SELECT kind FROM events WHERE kind LIKE 'email.%' ORDER BY id"
+        ).fetchall()
+        kinds = [row["kind"] for row in rows]
+        assert "email.draft" in kinds
+        assert "email.submitted" in kinds
+        assert "email.approved" in kinds
+        assert "email.sent" in kinds
+        assert "email.bounced" in kinds
+    finally:
+        db.close()
+
+
 def test_close_active_sends_keeps_history_and_records_proof(config):
     db = _db(config)
     try:
@@ -627,10 +657,13 @@ def test_close_active_sends_keeps_history_and_records_proof(config):
         second = _draft(db, task_id, subject="Brouillon suivant")
         assert active_send(db, task_id)["id"] == second["id"]
 
-        closed = close_active_sends_for_task(
-            db, task_id, reason="tâche terminée", closed_by="operator"
+        closed = db.close_task_children(
+            task_id,
+            reason="tâche terminée",
+            kinds=("send",),
+            closed_by="operator",
         )
-        assert closed == 1
+        assert closed["sends"] == 1
         done = get_send(db, second["id"])
         assert done["status"] == "cancelled"
         assert done["close_reason"] == "tâche terminée"
@@ -641,7 +674,9 @@ def test_close_active_sends_keeps_history_and_records_proof(config):
         kept = get_send(db, first["id"])
         assert kept["status"] == "sent"
         assert kept["message_id"] == "<first@example.org>"
-        assert close_active_sends_for_task(db, task_id, reason="encore") == 0
+        assert db.close_task_children(
+            task_id, reason="encore", kinds=("send",), closed_by="operator"
+        )["sends"] == 0
     finally:
         db.close()
 

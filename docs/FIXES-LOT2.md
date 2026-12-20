@@ -64,8 +64,9 @@ Chaque correctif est couvert par un test ; **344 tests verts, ruff OK**.
     harness tourne en **processus neuf par snippet** : la liste des clics
     récents était réinitialisée à chaque appel, donc un re-clic au même endroit
     « au pas suivant » passait. L'état est désormais aussi écrit dans
-    `data/agent-workspace/clicks.json` (`MNEMOSYNE_CLICK_STATE`), avec repli
-    mémoire pour les clics d'un même snippet.
+    `data/agent-workspace/clicks-<task_id>.json` (`MNEMOSYNE_CLICK_STATE`, à
+    l'origine `clicks.json`), avec repli mémoire pour les clics d'un même
+    snippet.
 
 ## B. Code mort supprimé
 

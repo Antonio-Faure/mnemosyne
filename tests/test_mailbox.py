@@ -1,7 +1,7 @@
 """The per-task temporary mailbox.
 
 A message exists only INSIDE a task: it is written by one agent to the other,
-and the mailbox dies with the task. There is no global inbox to intervene in —
+and each task's mailbox is separate. There is no global inbox to intervene in —
 the operator posts TASKS to the queue, never messages.
 """
 

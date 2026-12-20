@@ -188,10 +188,7 @@ def _email_wait_item(wait: dict, now: datetime) -> dict:
     item: dict[str, Any] = {
         "type": "email",
         "label": WAITING_LABELS["email"],
-        "detail": _short(
-            wait.get("reason") or wait.get("subject_contains") or "",
-            140,
-        ),
+        "detail": _short(wait.get("reason") or "", 140),
         "kind": "email_wait",
         "wait_id": wait.get("id"),
         "status": wait.get("status"),
@@ -465,7 +462,7 @@ def _resolver_card(
         asks = db.pending_asks_for(int(task["id"]))
         if asks:
             waiting.append(_ask_waiting_item(asks[-1], now))
-    if active_requests:
+    if status == "running" and active_requests:
         detail_parts: list[str] = []
         pr_urls: list[str] = []
         pr_states: list[str] = []

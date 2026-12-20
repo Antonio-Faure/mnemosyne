@@ -677,3 +677,145 @@ def test_crash_while_sending_refuses_blind_restart_tools(config, monkeypatch):
         assert email_store.get_send(db, send["id"])["status"] == "sent"
     finally:
         db.close()
+
+
+def test_active_send_refusals_and_begin_hints_are_status_specific(config, monkeypatch):
+    db, task_id, provider, tools = _setup(config, monkeypatch)
+    try:
+        send, _ = _draft(tools, db, task_id)
+        second = _run(
+            tools["draft_email"],
+            DraftEmailParams(
+                to=["other@example.org"],
+                cc=[],
+                subject="Autre",
+                body="Corps",
+            ),
+        )
+        assert second.success is False
+        assert "draft_email" in second.content
+        assert "request_email_approval" in second.content
+
+        early_begin = _run(
+            tools["begin_email_send"], BeginEmailSendParams(send_id=send["id"])
+        )
+        assert early_begin.success is False
+        assert "request_email_approval" in early_begin.content
+
+        email_store.set_pending_approval(db, send["id"])
+        pending_begin = _run(
+            tools["begin_email_send"], BeginEmailSendParams(send_id=send["id"])
+        )
+        assert pending_begin.success is False
+        assert "opérateur" in pending_begin.content
+        assert "attends" in pending_begin.content.lower()
+
+        pending_draft = _run(
+            tools["draft_email"],
+            DraftEmailParams(
+                to=["other@example.org"],
+                cc=[],
+                subject="Autre",
+                body="Corps",
+            ),
+        )
+        assert pending_draft.success is False
+        assert "opérateur" in pending_draft.content
+
+        rejected_begin = None
+        assert email_store.apply_approval(
+            db,
+            send["id"],
+            ask_id="ask-reject",
+            expected_hash=send["message_hash"],
+            decision=EMAIL_APPROVAL_REJECT_LABEL,
+        )
+        rejected_begin = _run(
+            tools["begin_email_send"], BeginEmailSendParams(send_id=send["id"])
+        )
+        assert rejected_begin.success is False
+        assert "draft_email" in rejected_begin.content
+        assert "request_email_approval" in rejected_begin.content
+    finally:
+        db.close()
+
+    db, task_id, provider, tools = _setup(config, monkeypatch)
+    try:
+        send, _ = _draft(tools, db, task_id)
+        _approve(db, task_id, provider, send)
+        approved_draft = _run(
+            tools["draft_email"],
+            DraftEmailParams(
+                to=["other@example.org"],
+                cc=[],
+                subject="Autre",
+                body="Corps",
+            ),
+        )
+        assert approved_draft.success is False
+        assert "begin_email_send" in approved_draft.content
+        assert "draft_email(send_id" not in approved_draft.content
+    finally:
+        db.close()
+
+
+def test_request_email_approval_rechecks_send_account_against_identity(
+    config, monkeypatch
+):
+    db, task_id, provider, tools = _setup(config, monkeypatch)
+    try:
+        send, _ = _draft(tools, db, task_id)
+        db._conn.execute(
+            "UPDATE email_sends SET account = 'other@example.org' WHERE id = ?",
+            (send["id"],),
+        )
+        db._conn.commit()
+        result = _run(
+            provider.request_email_approval_tool(),
+            RequestEmailApprovalParams(send_id=send["id"]),
+        )
+        assert result.success is False
+        assert "compte" in result.content.lower()
+        assert email_store.get_send(db, send["id"])["status"] == "draft"
+        assert db.pending_asks_for(task_id) == []
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("reason", ["", "   "])
+def test_mark_email_send_failed_params_requires_non_blank_reason(reason):
+    with pytest.raises(ValueError):
+        MarkEmailSendFailedParams(send_id=1, reason=reason)
+
+
+def test_edit_rejected_draft_while_another_active_send_refuses_cleanly(
+    config, monkeypatch
+):
+    db, task_id, provider, tools = _setup(config, monkeypatch)
+    try:
+        rejected, _ = _draft(tools, db, task_id)
+        email_store.set_pending_approval(db, rejected["id"])
+        assert email_store.apply_approval(
+            db,
+            rejected["id"],
+            ask_id="ask-reject",
+            expected_hash=rejected["message_hash"],
+            decision=EMAIL_APPROVAL_REJECT_LABEL,
+        )
+        active, _ = _draft(tools, db, task_id, subject="Nouveau brouillon")
+        result = _run(
+            tools["draft_email"],
+            DraftEmailParams(
+                send_id=rejected["id"],
+                to=["other@example.org"],
+                cc=[],
+                subject="Tentative",
+                body="Corps",
+            ),
+        )
+        assert result.success is False
+        assert "UNIQUE constraint" not in result.content
+        assert str(active["id"]) in result.content
+        assert email_store.get_send(db, rejected["id"])["status"] == "rejected"
+    finally:
+        db.close()

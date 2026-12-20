@@ -565,3 +565,43 @@ def test_board_prefers_failed_request_outcome_over_added_task(config):
         assert resolver_card["missions"][0]["outcome_label"] == "Échec"
     finally:
         db.close()
+
+
+def test_terminal_resolver_hides_active_source_request_wait(config):
+    db = _db(config)
+    try:
+        resolver = _resolver_task(db, "Une phrase terminée.", "yt_term")
+        db.set_task_status(resolver, "running", agent="resolver")
+        _source_mission(db, resolver, "source_term")
+        db.set_task_status(resolver, "done", agent="resolver")
+        card = next(
+            card
+            for card in build_board(db, "resolver")["cards"]
+            if card["task_id"] == resolver
+        )
+        assert card["status"] == "done"
+        assert card["waiting"] == []
+        assert card["waiting_on"] is None
+    finally:
+        db.close()
+
+
+def test_email_wait_item_without_reason_never_exposes_subject(config):
+    db = _db(config)
+    try:
+        mission = _mission(db, "source_secret")
+        db.set_task_status(mission, "running", agent="browser")
+        db.create_email_wait(
+            mission, "browser", subject_contains="SECRET_SUBJECT_CONTENT"
+        )
+        card = next(
+            card
+            for card in build_board(db, "atelier")["cards"]
+            if card["task_id"] == mission
+        )
+        assert card["waiting_on"] == "email"
+        assert "SECRET_SUBJECT_CONTENT" not in json.dumps(card, ensure_ascii=False)
+        item = next(item for item in card["waiting"] if item["type"] == "email")
+        assert "SECRET_SUBJECT_CONTENT" not in item["detail"]
+    finally:
+        db.close()

@@ -444,3 +444,110 @@ async def test_coder_runs_while_a_warmup_holds_the_browser(config, monkeypatch):
         assert len(calls) == 1
     finally:
         await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_browser_activation_rechecks_cdp_after_lock(config, monkeypatch):
+    from mnemosyne.agents.supervisor import run_pending_once
+    from mnemosyne.browser import session as browser_session
+
+    checks = iter([True, False])
+
+    async def flaky_cdp(timeout_s: float = 3.0) -> bool:
+        return next(checks)
+
+    async def fake_browser(cfg, task, mailbox, journal, vault_get, **kwargs):
+        raise AssertionError("must not activate when CDP dies before lock")
+
+    monkeypatch.setattr(browser_session, "cdp_ready", flaky_cdp)
+    monkeypatch.setitem(supervisor._RUNNERS, "browser", fake_browser)
+    ctx = _ctx(config)
+    try:
+        task_id = ctx.engine.db.enqueue_task("browser", "mission navigateur")
+        result = await run_pending_once(
+            config,
+            agents=("browser",),
+            lease="agency",
+            warmup_only=False,
+        )
+        assert result is None
+        assert ctx.engine.db.get_task(task_id)["status"] == "pending"
+    finally:
+        await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_coder_runs_when_browser_head_task_is_blocked(config, monkeypatch):
+    from mnemosyne.agents.supervisor import run_pending_once
+    from mnemosyne.browser import session as browser_session
+
+    calls: list[tuple[int, str]] = []
+
+    async def fake_coder(cfg, task, mailbox, journal, vault_get, **kwargs):
+        calls.append((kwargs.get("task_id"), task))
+        return AgentOutcome(finish="coder ok")
+
+    async def fake_browser(cfg, task, mailbox, journal, vault_get, **kwargs):
+        calls.append((kwargs.get("task_id"), task))
+        return AgentOutcome(finish="browser ok")
+
+    async def cdp_down(timeout_s: float = 3.0) -> bool:
+        return False
+
+    monkeypatch.setattr(browser_session, "cdp_ready", cdp_down)
+    monkeypatch.setitem(supervisor._RUNNERS, "coder", fake_coder)
+    monkeypatch.setitem(supervisor._RUNNERS, "browser", fake_browser)
+    ctx = _ctx(config)
+    try:
+        browser_id = ctx.engine.db.enqueue_task("browser", "mission navigateur")
+        coder_id = ctx.engine.db.enqueue_task("coder", "corrige le connecteur")
+        result = await run_pending_once(
+            config,
+            agents=("coder", "browser"),
+            lease="agency",
+            warmup_only=False,
+        )
+        assert result is not None and result["agent"] == "coder"
+        assert [task_id for task_id, _ in calls] == [coder_id]
+        assert ctx.engine.db.get_task(browser_id)["status"] == "pending"
+        assert ctx.engine.db.get_task(coder_id)["status"] == "done"
+    finally:
+        await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_coder_runs_when_browser_head_task_hits_busy_cdp_lock(
+    config, monkeypatch
+):
+    from mnemosyne.agents.supervisor import run_pending_once
+    from mnemosyne.browser.session import cdp_activation_lock
+
+    calls: list[str] = []
+
+    async def fake_coder(cfg, task, mailbox, journal, vault_get, **kwargs):
+        calls.append("coder")
+        return AgentOutcome(finish="coder ok")
+
+    async def fake_browser(cfg, task, mailbox, journal, vault_get, **kwargs):
+        calls.append("browser")
+        return AgentOutcome(finish="browser ok")
+
+    monkeypatch.setitem(supervisor._RUNNERS, "coder", fake_coder)
+    monkeypatch.setitem(supervisor._RUNNERS, "browser", fake_browser)
+    ctx = _ctx(config)
+    try:
+        browser_id = ctx.engine.db.enqueue_task("browser", "mission navigateur")
+        coder_id = ctx.engine.db.enqueue_task("coder", "corrige le connecteur")
+        async with cdp_activation_lock(config.data_path, timeout_s=0.05):
+            result = await run_pending_once(
+                config,
+                agents=("coder", "browser"),
+                lease="agency",
+                warmup_only=False,
+            )
+        assert result is not None and result["agent"] == "coder"
+        assert calls == ["coder"]
+        assert ctx.engine.db.get_task(browser_id)["status"] == "pending"
+        assert ctx.engine.db.get_task(coder_id)["status"] == "done"
+    finally:
+        await ctx.engine.aclose()

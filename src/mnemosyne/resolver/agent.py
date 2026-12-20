@@ -11,6 +11,7 @@ import html as html_lib
 import json
 import re
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -246,7 +247,9 @@ def _normalise_source_results(rows: list[dict[str, str]]) -> list[dict[str, str]
     )
 
 
-async def _fetch_page_text(url: str, max_chars: int = 1200) -> str:
+async def _fetch_page_text(
+    url: str, max_chars: int = 1200, *, data_path: str | Path | None = None
+) -> str:
     """Fetch the visible text of one public page (bounded, no images)."""
     headers = {
         "User-Agent": _BROWSER_UA,
@@ -262,7 +265,12 @@ async def _fetch_page_text(url: str, max_chars: int = 1200) -> str:
                     request_headers.update(session.headers())
                 return await client.get(url, headers=request_headers)
 
-            response = await with_cookie_retry(url, _request)
+            if data_path is None:
+                response = await with_cookie_retry(url, _request)
+            else:
+                response = await with_cookie_retry(
+                    url, _request, data_path=data_path
+                )
             response.raise_for_status()
     except Exception:  # noqa: BLE001 - context is best-effort
         return ""
@@ -1062,6 +1070,7 @@ class ResolverToolProvider(ToolProvider):
                 max_fetch_bytes=self.config.resolver.inspect_max_bytes,
                 preview=True,
                 referer=referer,
+                data_path=self.config.data_path,
             )
             if checked.get("ok"):
                 self._image_cache[requested] = checked
@@ -1085,6 +1094,7 @@ class ResolverToolProvider(ToolProvider):
                     max_fetch_bytes=self.config.resolver.inspect_max_bytes,
                     preview=True,
                     referer=referer,
+                    data_path=self.config.data_path,
                 )
                 if thumb_checked.get("ok"):
                     self._image_cache[thumb] = thumb_checked
@@ -1611,7 +1621,9 @@ class ResolverToolProvider(ToolProvider):
             attempt_number = self._source_probe_calls + 1
             attempt = f"vérification de source {attempt_number}/{MAX_SOURCE_PROBES}"
             try:
-                async with HttpClient(timeout=20.0) as client:
+                async with HttpClient(
+                    timeout=20.0, data_path=self.config.data_path
+                ) as client:
                     resp = await client.get(
                         url,
                         accept=(
@@ -1760,7 +1772,10 @@ class ResolverToolProvider(ToolProvider):
                     if page is not None:
                         snippet = page.text
                     else:
-                        fetched = await _fetch_page_text(str(row.get("url") or ""))
+                        fetched = await _fetch_page_text(
+                            str(row.get("url") or ""),
+                            data_path=self.config.data_path,
+                        )
                         if fetched:
                             snippet = fetched
                 if snippet:

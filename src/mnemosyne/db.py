@@ -525,8 +525,12 @@ class Database:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._migrate_legacy_names()
             self._conn.executescript(SCHEMA)
-            self._migrate()
-            self._conn.commit()
+            try:
+                self._migrate()
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def _migrate_legacy_names(self) -> None:
         """Rename columns/indexes that predate the Archivist naming (idempotent)."""
@@ -684,45 +688,59 @@ class Database:
             row["name"]: row
             for row in self._conn.execute("PRAGMA table_info(email_deliveries)")
         }
-        assert "uidvalidity" in cols and "uid" in cols
+        if "uidvalidity" not in cols or "uid" not in cols:
+            raise RuntimeError(
+                "migration email_deliveries : colonnes uidvalidity/uid absentes"
+            )
         if cols["uidvalidity"]["notnull"] and cols["uid"]["notnull"]:
             return
-        self._conn.execute(
-            "ALTER TABLE email_deliveries RENAME TO email_deliveries_legacy"
-        )
-        self._conn.execute("DROP INDEX IF EXISTS idx_email_deliveries_uid_unique")
-        self._conn.execute(
-            "DROP INDEX IF EXISTS idx_email_deliveries_message_unique"
-        )
-        self._conn.execute(
-            """CREATE TABLE email_deliveries (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                wait_id      INTEGER NOT NULL,
-                uidvalidity  TEXT NOT NULL,
-                uid          TEXT NOT NULL,
-                message_id   TEXT,
-                delivered_at TEXT NOT NULL
-            )"""
-        )
-        self._conn.execute(
-            """INSERT INTO email_deliveries
-               (id, wait_id, uidvalidity, uid, message_id, delivered_at)
-               SELECT id, wait_id,
-                      COALESCE(uidvalidity, 'legacy'),
-                      COALESCE(uid, 'legacy-' || id),
-                      message_id, delivered_at
-               FROM email_deliveries_legacy"""
-        )
-        self._conn.execute("DROP TABLE email_deliveries_legacy")
-        self._conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_uid_unique "
-            "ON email_deliveries(wait_id, uidvalidity, uid)"
-        )
-        self._conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_message_unique "
-            "ON email_deliveries(wait_id, message_id) "
-            "WHERE message_id IS NOT NULL"
-        )
+        own_tx = not self._conn.in_transaction
+        if own_tx:
+            self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                "ALTER TABLE email_deliveries RENAME TO email_deliveries_legacy"
+            )
+            self._conn.execute("DROP INDEX IF EXISTS idx_email_deliveries_uid_unique")
+            self._conn.execute(
+                "DROP INDEX IF EXISTS idx_email_deliveries_message_unique"
+            )
+            self._conn.execute(
+                """CREATE TABLE email_deliveries (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    wait_id      INTEGER NOT NULL,
+                    uidvalidity  TEXT NOT NULL,
+                    uid          TEXT NOT NULL,
+                    message_id   TEXT,
+                    delivered_at TEXT NOT NULL
+                )"""
+            )
+            self._conn.execute(
+                """INSERT INTO email_deliveries
+                   (id, wait_id, uidvalidity, uid, message_id, delivered_at)
+                   SELECT id, wait_id,
+                          COALESCE(uidvalidity, 'legacy'),
+                          COALESCE(uid, 'legacy-' || id),
+                          message_id, delivered_at
+                   FROM email_deliveries_legacy"""
+            )
+            self._conn.execute("DROP TABLE email_deliveries_legacy")
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_uid_unique "
+                "ON email_deliveries(wait_id, uidvalidity, uid)"
+            )
+            self._conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_message_unique "
+                "ON email_deliveries(wait_id, message_id) "
+                "WHERE message_id IS NOT NULL"
+            )
+        except Exception:
+            if own_tx:
+                self._conn.rollback()
+            raise
+        else:
+            if own_tx:
+                self._conn.commit()
 
     def _migrate_task_children_v1(self) -> None:
         """Close orphan/terminal task children once (marker ``task_children_v1``).
@@ -793,9 +811,10 @@ class Database:
                WHERE status = 'pending'
                  AND from_address IS NOT NULL
                  AND TRIM(from_address) != ''
-                 AND INSTR(from_address, '@') = 0
                ORDER BY id ASC"""
         ).fetchall()
+        from mnemosyne.mailwatch import _valid_from_criterion
+
         now = utcnow_iso()
         cleared_note = (
             "migration email_wait_legacy_v1 : critère from_address legacy "
@@ -806,13 +825,25 @@ class Database:
             "invalide (sans @) et aucun autre critère valide"
         )
         for row in rows:
+            from_text = str(row["from_address"] or "").strip()
+            if _valid_from_criterion(from_text):
+                continue
             task = self._conn.execute(
                 "SELECT status FROM tasks WHERE id = ?", (int(row["task_id"]),)
             ).fetchone()
             active_task = task is not None and str(task["status"]) not in TASK_TERMINAL
-            other_valid = bool(str(row["in_reply_to"] or "").strip()) or (
-                row["send_id"] is not None
-            )
+            send_valid = False
+            if row["send_id"] is not None:
+                send_row = self._conn.execute(
+                    "SELECT task_id, status FROM email_sends WHERE id = ?",
+                    (int(row["send_id"]),),
+                ).fetchone()
+                send_valid = (
+                    send_row is not None
+                    and int(send_row["task_id"]) == int(row["task_id"])
+                    and str(send_row["status"]) == "sent"
+                )
+            other_valid = bool(str(row["in_reply_to"] or "").strip()) or send_valid
             if other_valid and active_task:
                 note = (
                     f"{row['note']} — {cleared_note}"
@@ -2334,6 +2365,7 @@ class Database:
         agents: tuple[str, ...] | None = None,
         *,
         warmup: bool | None = None,
+        exclude_ids: set[int] | None = None,
     ) -> dict | None:
         """The task to work on.
 
@@ -2361,11 +2393,17 @@ class Database:
             "AND m.recipient IN ('coder', 'browser', 'resolver'))))"
         )
         agent_clause = ""
-        params: list[str] = []
+        params: list[object] = []
         if agents:
             placeholders = ",".join("?" for _ in agents)
             agent_clause = f"AND t.start_agent IN ({placeholders})"
             params = list(agents)
+        exclude_clause = ""
+        if exclude_ids:
+            excluded = sorted(int(task_id) for task_id in exclude_ids)
+            placeholders = ",".join("?" for _ in excluded)
+            exclude_clause = f"AND t.id NOT IN ({placeholders})"
+            params.extend(excluded)
         warmup_clause = ""
         if warmup is True:
             warmup_clause = (
@@ -2383,6 +2421,7 @@ class Database:
                     AND NOT ({parked})
                     {agent_clause}
                     {warmup_clause}
+                    {exclude_clause}
                     ORDER BY COALESCE(t.last_activation_at, t.created_at) DESC,
                              t.id ASC
                     LIMIT 1""",
@@ -2393,6 +2432,7 @@ class Database:
                     f"""SELECT * FROM tasks t WHERE t.status = 'pending'
                         {agent_clause}
                         {warmup_clause}
+                        {exclude_clause}
                         ORDER BY t.id ASC LIMIT 1""",
                     params,
                 ).fetchone()
@@ -3391,7 +3431,9 @@ class Database:
     def email_wait_for_send(self, send_id: int) -> dict | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM email_waits WHERE send_id = ? ORDER BY id ASC LIMIT 1",
+                """SELECT * FROM email_waits
+                   WHERE send_id = ? AND status IN ('pending', 'matched')
+                   ORDER BY id ASC LIMIT 1""",
                 (int(send_id),),
             ).fetchone()
         return dict(row) if row else None
@@ -3560,66 +3602,19 @@ class Database:
                            WHERE id = ? AND status = 'pending'""",
                         (now, "délai email expiré", int(row["marker_message_id"])),
                     )
-                self._conn.execute(
+                cur = self._conn.execute(
                     """UPDATE email_waits
-                       SET status = 'timed_out', timeout_at = ?,
-                           matched_at = ?, note = ?
+                       SET status = 'timed_out', timeout_at = ?, note = ?
                        WHERE id = ? AND status = 'pending'""",
                     (
-                        now,
                         now,
                         note if note is not None else row["note"],
                         int(wait_id),
                     ),
                 )
-                self._conn.commit()
-                return True
-            except Exception:
-                self._conn.rollback()
-                raise
-
-    def cancel_email_wait(
-        self,
-        wait_id: int,
-        *,
-        reason: str | None = None,
-        closed_by: str = "operator",
-        note: str | None = None,
-    ) -> bool:
-        """Atomically cancel a pending wait and release its marker."""
-        now = utcnow_iso()
-        cleaned_reason = str(reason or "").strip() or "attente annulée"
-        with self._lock:
-            try:
-                row = self._conn.execute(
-                    "SELECT * FROM email_waits WHERE id = ?", (int(wait_id),)
-                ).fetchone()
-                if row is None or str(row["status"]) != "pending":
+                if cur.rowcount != 1:
+                    self._conn.rollback()
                     return False
-                self._conn.execute(
-                    """UPDATE email_waits
-                       SET status = 'cancelled', closed_by = ?, closed_at = ?,
-                           close_reason = ?, note = ?
-                       WHERE id = ? AND status = 'pending'""",
-                    (
-                        str(closed_by or "operator"),
-                        now,
-                        cleaned_reason,
-                        note if note is not None else cleaned_reason,
-                        int(wait_id),
-                    ),
-                )
-                if row["marker_message_id"] is not None:
-                    self._conn.execute(
-                        """UPDATE messages
-                           SET status = 'handled', handled_at = ?, note = ?
-                           WHERE id = ? AND status = 'pending'""",
-                        (
-                            now,
-                            f"attente e-mail fermée — {cleaned_reason}",
-                            int(row["marker_message_id"]),
-                        ),
-                    )
                 self._conn.commit()
                 return True
             except Exception:
@@ -3647,6 +3642,8 @@ class Database:
                 info, ensure_ascii=False, sort_keys=True, default=str
             )[:2000]
         now = utcnow_iso()
+        from mnemosyne import email_store
+
         with self._lock:
             try:
                 wait = self._conn.execute(
@@ -3663,17 +3660,15 @@ class Database:
                     return False
                 if int(send["task_id"]) != int(wait["task_id"]):
                     return False
-                cur = self._conn.execute(
-                    """UPDATE email_sends
-                       SET status = 'bounced', bounce_at = ?, bounce_info = ?,
-                           updated_at = ?
-                       WHERE id = ? AND status = 'sent'""",
-                    (now, info_text, now, int(send_id)),
-                )
-                if cur.rowcount != 1:
+                if not email_store.mark_send_bounced(
+                    self, int(send_id), info=info_text, commit=False
+                ):
                     self._conn.rollback()
                     return False
-                summary = (note or info_text or "").strip().replace("\n", " ")[:300]
+                note_text = (str(note).strip() if note is not None else "")
+                detail = (
+                    (info_text or note_text or "").strip().replace("\n", " ")[:300]
+                )
                 body = (
                     "[EMAIL BOUNCE]\n"
                     f"L'envoi e-mail #{int(send_id)} a rebondi "
@@ -3682,8 +3677,8 @@ class Database:
                     "Vérifie l'onglet Gmail « Envoyés » avant toute nouvelle "
                     "tentative d'envoi."
                 )
-                if summary:
-                    body += f"\nDétail : {summary}"
+                if detail:
+                    body += f"\nDétail : {detail}"
                 self.post_message(
                     "system",
                     str(wait["agent"]),
@@ -3698,7 +3693,7 @@ class Database:
                            WHERE id = ? AND status = 'pending'""",
                         (now, "rebond e-mail", int(wait["marker_message_id"])),
                     )
-                self._conn.execute(
+                cur = self._conn.execute(
                     """UPDATE email_waits
                        SET status = 'failed', closed_by = 'mailwatch',
                            closed_at = ?, close_reason = 'bounce',
@@ -3713,10 +3708,13 @@ class Database:
                         (str(message_id).strip() or None)
                         if message_id is not None
                         else None,
-                        summary or "rebond e-mail",
+                        note_text or detail or "rebond e-mail",
                         int(wait_id),
                     ),
                 )
+                if cur.rowcount != 1:
+                    self._conn.rollback()
+                    return False
                 self._conn.commit()
                 return True
             except Exception:
@@ -3724,6 +3722,7 @@ class Database:
                 raise
 
     def delete_task_email_waits(self, task_id: int) -> int:
+        """Explicit retention cleanup; task closure keeps proof rows instead."""
         with self._lock:
             cur = self._conn.execute("DELETE FROM email_waits WHERE task_id = ?", (task_id,))
             self._conn.commit()
@@ -3788,7 +3787,7 @@ class Database:
         return int(row["n"]) if row else 0
 
     def delete_task_messages(self, task_id: int) -> int:
-        """The temporary mailbox dies with the task (the journal keeps the trace)."""
+        """Explicit retention cleanup; terminal closure keeps mailbox proof."""
         with self._lock:
             cur = self._conn.execute("DELETE FROM messages WHERE task_id = ?", (task_id,))
             self._conn.commit()

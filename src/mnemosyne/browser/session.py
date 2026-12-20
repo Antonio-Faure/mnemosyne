@@ -297,6 +297,7 @@ async def cookies_for(
     *,
     force: bool = False,
     lease_timeout_s: float = 0.5,
+    data_path: str | Path | None = None,
 ) -> BrowserCookieSession | None:
     """Return a cached or freshly harvested Chrome session for this URL's host.
 
@@ -315,7 +316,7 @@ async def cookies_for(
         return cached[1]
 
     try:
-        async with cdp_activation_lock(_default_data_path(), timeout_s=lease_timeout_s):
+        async with cdp_activation_lock(data_path, timeout_s=lease_timeout_s):
             now = time.monotonic()
             cached = _CACHE.get(host)
             if cached and not force and cached[0] > now:
@@ -340,6 +341,9 @@ async def cookies_for(
     except TimeoutError:
         log.debug("browser cookie harvest for %s skipped: CDP lock busy", host)
         return None
+    except OSError as exc:
+        log.debug("browser cookie harvest for %s skipped: lock unavailable (%s)", host, exc)
+        return None
 
 
 def _is_403_response(response: Any) -> bool:
@@ -352,6 +356,7 @@ async def with_cookie_retry(
     *,
     is_403: Callable[[T], bool] | None = None,
     retry_without_cookie: bool = False,
+    data_path: str | Path | None = None,
 ) -> T:
     """Run ``request_fn(None)``, retrying once with a Chrome session on 403.
 
@@ -364,10 +369,13 @@ async def with_cookie_retry(
     response = await request_fn(None)
     if not check_403(response):
         return response
-    session = await cookies_for(url)
+    if data_path is None:
+        session = await cookies_for(url)
+    else:
+        session = await cookies_for(url, data_path=data_path)
     if session is None and not retry_without_cookie:
         return response
     retry = await request_fn(session)
-    if check_403(retry):
+    if session is not None and check_403(retry):
         invalidate(url)
     return retry

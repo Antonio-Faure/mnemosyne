@@ -58,8 +58,9 @@ def test_browser_prompt_and_email_skill_document_the_durable_email_flow():
             f"{rel} must require the Gmail/identity preflight"
         )
         # the old manual ask_operator approval flow must be gone
-        assert "tu appelles `ask_operator` avec : **destinataire" not in text
-        assert "via\n`ask_operator`" not in text
+        normalized = " ".join(text.split()).lower()
+        assert "tu appelles `ask_operator` avec : **destinataire" not in normalized
+        assert "via `ask_operator`" not in normalized
 
 
 def test_email_docs_state_the_exact_approval_policy_without_contradiction():
@@ -168,14 +169,16 @@ def test_stale_contradictory_statements_removed():
         *sorted((ROOT / "harness").rglob("*.md")),
     ]
     hits: list[str] = []
+    def normalized(value: str) -> str:
+        return " ".join(value.split()).lower()
+
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
         if "/superpowers/" in rel or rel.startswith("docs/superpowers/"):
             continue
-        text = path.read_text(encoding="utf-8")
-        lowered = text.lower()
+        lowered = normalized(path.read_text(encoding="utf-8"))
         for phrase in stale:
-            if phrase.lower() in lowered:
+            if normalized(phrase) in lowered:
                 hits.append(f"{rel}: {phrase}")
     assert hits == [], "Contradictions ou chemins obsolètes restants :\n" + "\n".join(hits)
 
@@ -188,7 +191,7 @@ def test_old_browser_cookies_import_and_fresh_screenshot_are_gone():
         assert "def _fresh_screenshot" not in text
     agent_source = _read("src/mnemosyne/agents/browser_agent.py")
     assert "def _fresh_screenshot" not in agent_source
-    assert "mtime" not in agent_source
+    assert "_fresh_screenshot" not in agent_source
 
 
 def test_wait_for_email_and_request_email_approval_are_finish_tools(config):

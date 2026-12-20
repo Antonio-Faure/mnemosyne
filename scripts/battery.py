@@ -108,7 +108,7 @@ def scenario_turn_cap_field() -> None:
 
 
 def scenario_task_pingpong_unlimited() -> None:
-    """A task's mailbox: agent-to-agent, task-scoped, dies with the task."""
+    """A task's mailbox: agent-to-agent and task-scoped (explicit cleanup)."""
     from mnemosyne.agents.mailbox import Mailbox
 
     database = db()

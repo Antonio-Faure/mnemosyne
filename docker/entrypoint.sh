@@ -26,7 +26,6 @@ fi
 
 echo "[app] launching supervised Chrome (sandbox enabled, CDP 127.0.0.1:9222)"
 "$CHROME_SUPERVISOR" &
-CHROME_SUPERVISOR_PID=$!
 
 echo "[app] starting x11vnc on 5900 and noVNC on 6080"
 x11vnc -display "$DISPLAY" -forever -shared -nopw -rfbport 5900 >/dev/null 2>&1 &

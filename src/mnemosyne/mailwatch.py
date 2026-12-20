@@ -211,15 +211,21 @@ def _wait_floor(wait: dict) -> datetime:
 
 
 def _send_recipients(send: dict) -> list[str]:
-    raw = send.get("to_addresses")
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            raw = [raw]
-    if not isinstance(raw, list):
-        return []
-    return [str(item).strip().lower() for item in raw if str(item).strip()]
+    recipients: list[str] = []
+    for field in ("to_addresses", "cc_addresses"):
+        raw = send.get(field)
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                raw = [raw]
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            address = str(item).strip().lower()
+            if address and address not in recipients:
+                recipients.append(address)
+    return recipients
 
 
 def _subject_core(value: str) -> str:
@@ -341,14 +347,6 @@ def _is_dsn(msg: Message) -> bool:
     return False
 
 
-def _raw_lower(msg: Message, limit: int = 200_000) -> str:
-    try:
-        raw = msg.as_bytes(policy=default)
-    except Exception:  # noqa: BLE001 - malformed messages must not break polling
-        raw = str(msg).encode("utf-8", "replace")
-    return raw[:limit].decode("utf-8", "replace").lower()
-
-
 _EMAIL_RE = re.compile(
     r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
 )
@@ -439,13 +437,7 @@ def _dsn_evidence(msg: Message) -> tuple[set[str], set[str]]:
                         if addr and addr.strip():
                             recipients.add(addr.strip().lower())
             continue
-        if part.is_multipart():
-            continue
-        if ctype not in (
-            "text/plain",
-            "text/html",
-            "message/delivery-status",
-        ):
+        if ctype != "message/delivery-status":
             continue
         text = _part_text(part)
         for match in re.finditer(
@@ -644,20 +636,6 @@ def deliver_match(
     return delivered
 
 
-def _deliver(
-    config: Config,
-    db: Database,
-    wait: dict,
-    uid: bytes | str,
-    msg: Message,
-    *,
-    uidvalidity: str | None = None,
-) -> bool:
-    return deliver_match(
-        config, db, wait, uid, msg, uidvalidity=uidvalidity
-    )
-
-
 def timeout_wait(db: Database, wait: dict) -> bool:
     """Atomically time out one pending wait and wake the agent."""
     timeout_s = int(wait.get("timeout_s") or 0)
@@ -672,10 +650,6 @@ def timeout_wait(db: Database, wait: dict) -> bool:
             payload={"wait_id": wait["id"], "timeout_s": timeout_s},
         )
     return timed_out
-
-
-def _timeout(db: Database, wait: dict) -> bool:
-    return timeout_wait(db, wait)
 
 
 def deliver_bounce(
@@ -742,7 +716,7 @@ def _poll_sync(
     delivered = 0
     conn: imaplib.IMAP4 | None = None
     account = effective_email_account(config)
-    watermark_key = f"email_watermark:{account}:{cfg.folder}"
+    validity_key = f"email_uidvalidity:{account}:{cfg.folder}"
     try:
         if cfg.imap_ssl:
             conn = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port, timeout=30)
@@ -754,7 +728,7 @@ def _poll_sync(
             log.warning("email watch: cannot select folder %s", cfg.folder)
             return 0
         uidvalidity = _uidvalidity(conn, cfg.folder)
-        stored = db.get_kv(watermark_key)
+        stored = db.get_kv(validity_key)
         same_validity = isinstance(stored, dict) and str(
             stored.get("uidvalidity", "")
         ) == uidvalidity
@@ -767,10 +741,18 @@ def _poll_sync(
                 stored.get("uidvalidity"),
                 uidvalidity,
             )
-        global_last = int(stored.get("last_uid") or 0) if same_validity else 0
 
         for wait in waits:
             wait_id = int(wait["id"])
+            wait_account = str(wait.get("account") or "").strip().lower()
+            if wait_account and wait_account != account:
+                log.debug(
+                    "email watch: wait #%s ignored (compte %s != %s)",
+                    wait_id,
+                    wait_account,
+                    account,
+                )
+                continue
             send = None
             if wait.get("send_id") is not None:
                 send = email_store.get_send(db, int(wait["send_id"]))
@@ -784,8 +766,6 @@ def _poll_sync(
             if status != "OK":
                 continue
             uids = _parse_search_uids(data)
-            if uids:
-                global_last = max(global_last, max(uids))
             cursor = int(wait.get("last_checked_uid") or 0)
             candidates = sorted(uid for uid in uids if uid > cursor)
             if len(candidates) > _MAX_UIDS_PER_POLL:
@@ -836,12 +816,11 @@ def _poll_sync(
             if max_done > cursor:
                 db.advance_email_wait_cursor(wait_id, max_done)
         db.set_kv(
-            watermark_key,
+            validity_key,
             {
                 "account": account,
                 "folder": cfg.folder,
                 "uidvalidity": uidvalidity,
-                "last_uid": global_last,
             },
         )
     except (imaplib.IMAP4.error, OSError, TimeoutError, EOFError) as exc:
@@ -911,11 +890,6 @@ def register_email_wait(
     send_id = getattr(params, "send_id", None)
     if send_id is not None:
         send_id = int(send_id)
-        if from_address or in_reply_to:
-            raise ValueError(
-                "critères ambigus : utiliser send_id ou des critères explicites, "
-                "pas les deux"
-            )
         send = email_store.send_for_wait(db, send_id, task_id=task_id)
         if db.email_wait_for_send(send_id) is not None:
             raise ValueError(f"envoi e-mail #{send_id} déjà associé à une attente")
@@ -954,7 +928,9 @@ def register_email_wait(
         account=effective_email_account(config),
         scan_since=scan_since.isoformat(),
     )
-    events.record(
+    events.record_for(
+        db,
+        events.task_session_id(int(task_id)),
         "email.wait",
         {
             "wait_id": wait_id,
@@ -965,5 +941,6 @@ def register_email_wait(
             "timeout_s": timeout_s,
             "reason": events.preview(reason, 200),
         },
+        actor=str(agent),
     )
     return wait_id

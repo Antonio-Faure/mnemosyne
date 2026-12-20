@@ -250,6 +250,207 @@ async def test_with_cookie_retry_returns_success_and_respects_custom_predicate(
     assert len(seen) == 2 and seen[0] is None and seen[1] is not None
 
 
+
+@pytest.mark.asyncio
+async def test_cookies_for_uses_explicit_data_path_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_BROWSER_COOKIES", "1")
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", str(other))
+    configured = tmp_path / "configured"
+    configured.mkdir()
+    harvested: list[str] = []
+
+    async def fake_harvest(host: str) -> BrowserCookieSession:
+        harvested.append(host)
+        return _session()
+
+    monkeypatch.setattr(browser_session, "_harvest", fake_harvest)
+    url = "https://gallica.bnf.fr/page"
+    async with cdp_activation_lock(configured, timeout_s=0.1):
+        assert (
+            await cookies_for(url, lease_timeout_s=0.05, data_path=configured)
+            is None
+        )
+        assert harvested == []
+    assert await cookies_for(url, data_path=configured) is not None
+    assert harvested == ["gallica.bnf.fr"]
+
+
+@pytest.mark.asyncio
+async def test_cookies_for_degrades_when_lock_path_is_unwritable(monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_BROWSER_COOKIES", "1")
+    monkeypatch.setenv("MNEMOSYNE_DATA_DIR", "/tmp/mnemosyne-unused")
+    monkeypatch.setattr(
+        browser_session.os,
+        "open",
+        lambda *args, **kwargs: (_ for _ in ()).throw(PermissionError("ro")),
+    )
+    assert await cookies_for("https://gallica.bnf.fr/page") is None
+
+
+@pytest.mark.asyncio
+async def test_cookies_for_negative_caches_cdp_down(monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_BROWSER_COOKIES", "1")
+    calls = {"cdp": 0, "harvest": 0}
+
+    async def cdp_down(timeout_s: float = 3.0) -> bool:
+        calls["cdp"] += 1
+        return False
+
+    async def fake_harvest(host: str) -> BrowserCookieSession:
+        calls["harvest"] += 1
+        return _session()
+
+    monkeypatch.setattr(browser_session, "cdp_ready", cdp_down)
+    monkeypatch.setattr(browser_session, "_harvest", fake_harvest)
+    url = "https://gallica.bnf.fr/page"
+    assert await cookies_for(url) is None
+    assert calls == {"cdp": 1, "harvest": 0}
+    # Negative hit: CDP is not polled again until the TTL expires.
+    assert await cookies_for(url) is None
+    assert calls == {"cdp": 1, "harvest": 0}
+
+
+@pytest.mark.asyncio
+async def test_retry_without_cookie_does_not_invalidate_other_session(monkeypatch):
+    calls: list[str] = []
+
+    async def no_session(url, **kwargs):
+        return None
+
+    monkeypatch.setattr(browser_session, "cookies_for", no_session)
+    monkeypatch.setattr(
+        browser_session,
+        "invalidate",
+        lambda url: calls.append(url),
+    )
+    seen: list[BrowserCookieSession | None] = []
+
+    async def request_fn(session):
+        seen.append(session)
+        return _Response(403)
+
+    result = await with_cookie_retry(
+        "https://gallica.bnf.fr/page", request_fn, retry_without_cookie=True
+    )
+    assert result.status_code == 403
+    assert len(seen) == 2 and seen[0] is None and seen[1] is None
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_with_cookie_retry_threads_data_path_to_cookies_for(tmp_path, monkeypatch):
+    seen: dict = {}
+
+    async def fake_cookies(url, **kwargs):
+        seen.update(kwargs)
+        return _session()
+
+    monkeypatch.setattr(browser_session, "cookies_for", fake_cookies)
+    calls = {"n": 0}
+
+    async def request_fn(session):
+        calls["n"] += 1
+        return _Response(403 if calls["n"] == 1 else 200)
+
+    result = await with_cookie_retry(
+        "https://gallica.bnf.fr/page", request_fn, data_path=tmp_path
+    )
+    assert result.status_code == 200
+    assert seen.get("data_path") == tmp_path
+
+
+@pytest.mark.asyncio
+async def test_cdp_activation_lock_releases_on_exception_and_cancellation(tmp_path):
+    with pytest.raises(RuntimeError, match="boom"):
+        async with cdp_activation_lock(tmp_path, timeout_s=0.05):
+            raise RuntimeError("boom")
+    async with cdp_activation_lock(tmp_path, timeout_s=0.05):
+        pass
+
+    import asyncio
+
+    acquired = False
+
+    async def waiter():
+        nonlocal acquired
+        async with cdp_activation_lock(tmp_path, timeout_s=None):
+            acquired = True
+
+    async with cdp_activation_lock(tmp_path, timeout_s=0.05):
+        task = asyncio.create_task(waiter())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    async with cdp_activation_lock(tmp_path, timeout_s=0.05):
+        pass
+    assert acquired is False
+
+
+def _run_supervisor_script(script: str, env: dict, until, timeout_s: float = 5.0):
+    proc = subprocess.Popen(
+        ["bash", str(script)],
+        env={**os.environ, **env},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if until():
+                break
+            time.sleep(0.05)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    return proc
+
+
+def test_chrome_supervisor_rotates_log_while_chrome_runs(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    supervisor = root / "docker" / "chrome-supervisor.sh"
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    fake_chrome = tmp_path / "fake-chrome"
+    fake_chrome.write_text(
+        "#!/usr/bin/env bash\n"
+        "while true; do\n"
+        "  printf '%0500d' 1\n"
+        "  sleep 0.02\n"
+        "done\n",
+        encoding="utf-8",
+    )
+    fake_chrome.chmod(fake_chrome.stat().st_mode | stat.S_IXUSR)
+    log_file = tmp_path / "chrome.log"
+    env = {
+        "CHROME_BIN": str(fake_chrome),
+        "CHROME_PROFILE_DIR": str(profile),
+        "CHROME_LOG": str(log_file),
+        "CHROME_LOG_MAX_BYTES": "300",
+        "CHROME_LOG_ROTATE_INTERVAL": "0.05",
+        "CHROME_RESTART_DELAY": "0.05",
+    }
+    _run_supervisor_script(
+        supervisor,
+        env,
+        lambda: log_file.exists() and log_file.stat().st_size >= 4000,
+        timeout_s=2.0,
+    )
+    assert log_file.exists()
+    assert log_file.stat().st_size <= 2500
+
+
+def test_entrypoint_does_not_keep_unused_supervisor_pid():
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+    assert "CHROME_SUPERVISOR_PID" not in text
+
 def test_chrome_supervisor_script_restarts_and_cleans_locks(tmp_path):
     root = Path(__file__).resolve().parents[1]
     supervisor = root / "docker" / "chrome-supervisor.sh"

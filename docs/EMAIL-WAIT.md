@@ -97,8 +97,9 @@ wait_for_email(
 Règles d'enregistrement :
 
 - avec `send_id` : l'envoi doit appartenir à la tâche, être au statut `sent` et
-  ne pas déjà être associé à une attente ; les critères explicites ne se
-  combinent pas avec `send_id` ;
+  ne pas déjà être associé à une attente `pending` ou `matched` (une attente
+  annulée/expirée/vaincue peut être refaite) ; `from_address`, `in_reply_to` et
+  `subject_contains` optionnels peuvent préciser/narrower le matching ;
 - sans `send_id` : au moins un de `from_address` / `in_reply_to` est requis
   (`subject_contains` seul est trop large) ; `from_address` doit être une
   adresse exacte ou un suffixe `@domaine` (sous-chaîne sans `@` refusée) ;
@@ -119,7 +120,7 @@ Un message correspond quand :
 
 - il arrive dans le dossier configuré après le plancher de scan de l'attente
   (tolérance d'horloge 1 h) ;
-- avec `send_id` : l'expéditeur est l'un des destinataires de l'envoi ; si le
+- avec `send_id` : l'expéditeur est l'un des destinataires de l'envoi (À ou Cc) ; si le
   Message-ID de l'envoi est connu, `In-Reply-To`/`References` doit le contenir ;
   sinon le sujet de réponse (préfixes `Re:`/`Fwd:` retirés) correspond à l'objet
   envoyé et la date est postérieure à l'envoi (tolérance 1 h) ;
@@ -134,11 +135,12 @@ Un message correspond quand :
 Chaque attente a son propre plancher `scan_since` (`sent_at - 1 h` pour un
 `send_id`, `created_at - 1 h` sinon) et son curseur `last_checked_uid` (initial
 0). Cela retrouve une réponse arrivée **avant** l'enregistrement de l'attente.
-Le filigrane global `(account, folder, UIDVALIDITY, last_uid)` n'est qu'une
-optimisation de lecture et ne masque jamais une attente neuve ; si `UIDVALIDITY`
-change, les curseurs des attentes sont remis à zéro. La livraison est
-idempotente par `(wait_id, UIDVALIDITY, UID)` plus le Message-ID lorsqu'il est
-connu : un crash avant/après ne double pas l'e-mail ni ne perd le réveil.
+Un marqueur `(account, folder, UIDVALIDITY)` par compte/dossier permet de
+remettre les curseurs à zéro si `UIDVALIDITY` change ; une attente enregistrée
+pour un autre compte que `identity.agent_email` courant est ignorée. La
+livraison est idempotente par `(wait_id, UIDVALIDITY, UID)` plus le Message-ID
+lorsqu'il est connu : un crash avant/après ne double pas l'e-mail ni ne perd le
+réveil.
 
 Un rebond DSN/expéditeur système lié de façon fiable à un envoi passe l'envoi en
 `bounced`, l'attente en `failed`, et poste un message système ; un simple mot du
@@ -188,7 +190,11 @@ ou une annulation par l'opérateur.
 - Si IMAP est temporairement indisponible, l'attente reste `pending` et le job
   réessaie à l'intervalle suivant ; les timeouts continuent de fonctionner.
 - Une attente survit à un redémarrage (SQLite) ; le job `email_watch` est
-  recréé au démarrage quand `email.enabled` est vrai.
+  recréé au démarrage quand `email.enabled` est vrai ou que des attentes
+  `pending` existent (pour continuer d'évaluer leurs timeouts).
+- Au démarrage, une migration unique (`email_wait_legacy_v1`) efface un ancien
+  critère `from_address` invalide s'il reste un critère valide, sinon ferme
+  l'attente avec preuve et réveille la tâche.
 
 ## Limites
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -37,10 +38,12 @@ class HttpClient:
         governor: Governor | None = None,
         timeout: float = 30.0,
         retries: int = 3,
+        data_path: str | Path | None = None,
     ):
         self.contact = contact or default_contact()
         self.governor = governor
         self.retries = retries
+        self.data_path = data_path
         self._client = httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=True,
@@ -87,7 +90,12 @@ class HttpClient:
             # plain client even from the same IP. Retry once with the local
             # Chrome's cookies before treating the 403 as a real denial.
             try:
-                resp = await with_cookie_retry(url, _request)
+                if self.data_path is None:
+                    resp = await with_cookie_retry(url, _request)
+                else:
+                    resp = await with_cookie_retry(
+                        url, _request, data_path=self.data_path
+                    )
             except httpx.HTTPError as exc:  # network error
                 last_exc = exc
                 await self._backoff(attempt)

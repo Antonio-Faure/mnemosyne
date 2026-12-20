@@ -15,10 +15,11 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from stirrup import Agent
 from stirrup.core.models import (
     EmptyParams,
@@ -57,6 +58,9 @@ log = get_logger("browser_agent")
 
 _MAX_OUTPUT = 4000
 _SKILLS_MAX_CHARS = 12000
+_MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024
+_MARKER_MAX_BYTES = 4096
+_STATE_RETENTION_S = 7 * 86400
 
 _FALLBACK = "You are {name}, the browser agent of the Mnemosyne project. {disclosure} {skills}"
 
@@ -132,6 +136,14 @@ class MarkEmailSendFailedParams(BaseModel):
     send_id: int = Field(description="Id of the in-flight email")
     reason: str = Field(description="Why the email was not sent (checked in Gmail Sent)")
 
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("raison requise")
+        return cleaned
+
 
 def _sending_hint(send_id: int) -> str:
     return (
@@ -143,15 +155,31 @@ def _sending_hint(send_id: int) -> str:
 
 
 def _active_send_refusal(send: dict) -> str:
-    if send["status"] == "sending":
+    status = str(send["status"])
+    send_id = int(send["id"])
+    if status == "sending":
         return (
-            f"un envoi e-mail est déjà en cours (#{send['id']}, statut sending) : "
-            + _sending_hint(int(send["id"]))
+            f"un envoi e-mail est déjà en cours (#{send_id}, statut sending) : "
+            + _sending_hint(send_id)
+        )
+    if status == "approved":
+        return (
+            f"un envoi e-mail est déjà approuvé (#{send_id}, statut approved) : "
+            f"appelle begin_email_send(send_id={send_id}) pour l'envoyer, "
+            "ou attends son issue avant d'en créer un autre."
+        )
+    if status == "pending_approval":
+        return (
+            f"un envoi e-mail est déjà en attente d'approbation (#{send_id}, "
+            "statut pending_approval) : attends la réponse de l'opérateur, ou "
+            f"modifie-le avec draft_email(send_id={send_id}) pour retirer la "
+            "demande avant d'en créer un autre."
         )
     return (
-        f"un envoi e-mail actif existe déjà (#{send['id']}, statut {send['status']}) : "
-        f"modifie-le avec draft_email(send_id={send['id']}) ou attends son issue "
-        "avant d'en créer un autre."
+        f"un envoi e-mail actif existe déjà (#{send_id}, statut {status}) : "
+        f"modifie-le avec draft_email(send_id={send_id}) ou demande son "
+        f"approbation avec request_email_approval(send_id={send_id}) avant "
+        "d'en créer un autre."
     )
 
 
@@ -238,7 +266,10 @@ _mn_required_helpers = (
     "goto_url",
     "wait_for_load",
 )
-_mn_missing_helpers = [name for name in _mn_required_helpers if name not in globals()]
+_mn_scope = set(globals()) | set(locals())
+_mn_missing_helpers = [
+    name for name in _mn_required_helpers if name not in _mn_scope
+]
 if _mn_missing_helpers:
     raise RuntimeError(
         "mnemosyne: harness guard fail-closed — helpers requis absents: "
@@ -282,8 +313,10 @@ def click_at_xy(x, y, button="left", clicks=1):
     _mn_recent_clicks.append(entry)
     if _mn_click_state:
         try:
-            with open(_mn_click_state, "w", encoding="utf-8") as _mn_fh:
+            _mn_temp_state = _mn_click_state + ".tmp"
+            with open(_mn_temp_state, "w", encoding="utf-8") as _mn_fh:
                 _mn_json.dump((recent + [entry])[-20:], _mn_fh)
+            _mn_os.replace(_mn_temp_state, _mn_click_state)
         except Exception:
             pass
     return _mn_real_click(x, y, button=button, clicks=clicks)
@@ -427,6 +460,8 @@ class BrowserAgentToolProvider(ToolProvider):
         ensure_dir(workspace)
         self.click_state = workspace / f"clicks-{task_key}.json"
         self.screenshot_state = workspace / f"screenshots-{task_key}.txt"
+        self._active_screenshot_state: Path | None = None
+        self._prune_state_files()
         self.helpers_dir = self.worktree / "harness" / "helpers"
         ensure_dir(self.helpers_dir)
         self.token = token
@@ -439,6 +474,28 @@ class BrowserAgentToolProvider(ToolProvider):
             stall_after_s=config.agents.stall_after_s,
             stall_repeat=config.agents.stall_repeat,
         )
+
+    def _prune_state_files(self) -> None:
+        """Drop old per-task click/screenshot marker files (scratch state)."""
+        try:
+            workspace = self.click_state.parent
+            if not workspace.is_dir():
+                return
+            cutoff = time.time() - _STATE_RETENTION_S
+            for pattern in (
+                "clicks-*.json",
+                "clicks-*.json.tmp",
+                "screenshots-*.txt",
+                "screenshots-*.txt.tmp",
+            ):
+                for path in workspace.glob(pattern):
+                    try:
+                        if path.stat().st_mtime < cutoff:
+                            path.unlink()
+                    except OSError:
+                        continue
+        except Exception as exc:  # noqa: BLE001 - housekeeping must never block a run
+            log.debug("prune state files failed (%s)", exc)
 
     def _prune_recordings(self) -> None:
         """Bound the disk: the harness never deletes its own recordings."""
@@ -650,6 +707,15 @@ class BrowserAgentToolProvider(ToolProvider):
                     f"envoi e-mail #{p.send_id} n'appartient pas à la tâche "
                     f"#{self.task_id}"
                 )
+            expected_account = effective_email_account(self.config)
+            actual_account = str(send.get("account") or "").strip().lower()
+            if expected_account and actual_account != expected_account:
+                return _fail(
+                    f"compte de l'envoi e-mail #{p.send_id} ({actual_account or '(vide)'}) "
+                    f"différent de identity.agent_email actuelle ({expected_account}) : "
+                    "recrée ou modifie le brouillon avec le compte courant avant "
+                    "de demander l'approbation."
+                )
             if send["status"] != "draft":
                 if send["status"] == "sending":
                     return _fail(
@@ -714,13 +780,19 @@ class BrowserAgentToolProvider(ToolProvider):
         exe = shutil.which("browser-harness")
         cmd = [exe] if exe else [sys.executable, "-m", "browser_harness.run"]
         ensure_dir(self.screenshot_state.parent)
-        try:
-            self.screenshot_state.unlink(missing_ok=True)
-        except OSError:
-            pass
+        marker = self.screenshot_state.with_name(
+            f"{self.screenshot_state.stem}-{os.getpid()}-"
+            f"{os.urandom(4).hex()}{self.screenshot_state.suffix}"
+        )
+        self._active_screenshot_state = marker
+        for stale in (self.screenshot_state, marker):
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
         env = _harness_env()
         env["MNEMOSYNE_CLICK_STATE"] = str(self.click_state)
-        env["MNEMOSYNE_SCREENSHOT_STATE"] = str(self.screenshot_state)
+        env["MNEMOSYNE_SCREENSHOT_STATE"] = str(marker)
         try:
             res = subprocess.run(
                 cmd, input=code, capture_output=True, text=True, timeout=300,
@@ -732,24 +804,57 @@ class BrowserAgentToolProvider(ToolProvider):
         return out[-_MAX_OUTPUT:] or "(no output)"
 
     def _consume_screenshot(self) -> Path | None:
-        """Read, validate and consume the path recorded by the guard marker."""
-        marker = self.screenshot_state
+        """Read, validate and consume the path recorded by the guard marker.
+
+        The marker is untrusted tool output: bounded read, strict UTF-8, one
+        path per line, bounded existing PNG only (magic checked).
+        """
+        marker = self._active_screenshot_state or self.screenshot_state
+        self._active_screenshot_state = None
+        raw_bytes = b""
         try:
-            raw = marker.read_text(encoding="utf-8").strip()
+            with marker.open("rb") as fh:
+                raw_bytes = fh.read(_MARKER_MAX_BYTES + 1)
         except OSError:
-            return None
+            raw_bytes = b""
         finally:
             try:
                 marker.unlink(missing_ok=True)
             except OSError:
                 pass
-        if not raw:
+        if not raw_bytes or len(raw_bytes) > _MARKER_MAX_BYTES:
+            return None
+        try:
+            raw = raw_bytes.decode("utf-8").strip()
+        except UnicodeError:
+            log.warning("screenshot marker rejected: invalid UTF-8")
+            return None
+        if not raw or "\n" in raw or "\r" in raw:
             return None
         path = Path(raw)
         if not path.is_absolute():
             path = (self.helpers_dir / path).resolve()
-        if not path.is_file():
-            log.warning("screenshot marker points to missing file: %s", raw)
+        try:
+            if not path.is_file():
+                log.warning(
+                    "screenshot marker points to missing file: %s", raw[:200]
+                )
+                return None
+            size = path.stat().st_size
+            if size <= 0 or size > _MAX_SCREENSHOT_BYTES:
+                log.warning(
+                    "screenshot marker rejected (size %s): %s", size, raw[:200]
+                )
+                return None
+            with path.open("rb") as fh:
+                magic = fh.read(8)
+            if magic != b"\x89PNG\r\n\x1a\n":
+                log.warning("screenshot marker rejected (not PNG): %s", raw[:200])
+                return None
+        except OSError as exc:
+            log.warning(
+                "screenshot marker unreadable (%s): %s", exc, raw[:200]
+            )
             return None
         return path
 
@@ -903,6 +1008,9 @@ class BrowserAgentToolProvider(ToolProvider):
                         f"{send['status']} : seuls draft, pending_approval et "
                         "rejected acceptent une modification."
                     )
+                active = email_store.active_send(self._db, int(self.task_id))
+                if active is not None and int(active["id"]) != int(p.send_id):
+                    return _fail(_active_send_refusal(active))
                 try:
                     updated = email_store.edit_draft(
                         self._db,
@@ -972,10 +1080,24 @@ class BrowserAgentToolProvider(ToolProvider):
                     "(statut sending) : " + _sending_hint(int(send["id"]))
                 )
             if send["status"] != "approved":
+                if send["status"] == "pending_approval":
+                    return _fail(
+                        f"envoi e-mail #{p.send_id} en attente d'approbation "
+                        "(statut pending_approval) : attends la réponse de "
+                        "l'opérateur, ou modifie le brouillon avec "
+                        f"draft_email(send_id={send['id']}) pour retirer la demande."
+                    )
+                if send["status"] == "rejected":
+                    return _fail(
+                        f"envoi e-mail #{p.send_id} refusé (statut rejected) : "
+                        f"modifie-le avec draft_email(send_id={send['id']}) puis "
+                        "redemande l'approbation avec "
+                        f"request_email_approval(send_id={send['id']})."
+                    )
                 return _fail(
                     f"envoi e-mail #{p.send_id} non approuvé (statut "
                     f"{send['status']}) : demande d'abord l'approbation "
-                    "opérateur avec request_email_approval(send_id=...)."
+                    f"opérateur avec request_email_approval(send_id={send['id']})."
                 )
             try:
                 started = email_store.begin_send(self._db, int(p.send_id))

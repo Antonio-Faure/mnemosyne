@@ -149,7 +149,10 @@ def test_run_harness_uses_allowlist_and_clears_screenshot_marker(config, monkeyp
     assert "OPENCODE_API_KEY" not in env
     assert "MNEMOSYNE_VAULT_KEY" not in env
     assert env["MNEMOSYNE_CLICK_STATE"] == str(provider.click_state)
-    assert env["MNEMOSYNE_SCREENSHOT_STATE"] == str(provider.screenshot_state)
+    marker = Path(env["MNEMOSYNE_SCREENSHOT_STATE"])
+    assert marker.parent == provider.screenshot_state.parent
+    assert marker != provider.screenshot_state
+    assert marker.name.startswith("screenshots-") and marker.suffix == ".txt"
     assert set(env) <= set(_HARNESS_ENV_ALLOWED)
     assert seen["marker_existed"] is False
 
@@ -288,3 +291,80 @@ def test_battery_guard_scenario_runs_with_fail_closed_guard(capsys):
     source = path.read_text(encoding="utf-8")
     assert "_fresh_screenshot" not in source
     assert "screenshot_state" in source or "_consume_screenshot" in source
+
+
+def test_screenshot_marker_rejects_bad_encoding_non_png_and_oversized(
+    config, monkeypatch, tmp_path
+):
+    db = Database(config.db_file())
+    try:
+        provider = _provider(config, db)
+        provider.screenshot_state.write_bytes(b"\xff\xfe\x00")
+        assert provider._consume_screenshot() is None
+        assert not provider.screenshot_state.exists()
+
+        bad = tmp_path / "bad.png"
+        bad.write_bytes(b"not a png")
+        provider.screenshot_state.write_text(str(bad), encoding="utf-8")
+        assert provider._consume_screenshot() is None
+        assert not provider.screenshot_state.exists()
+
+        monkeypatch.setattr(browser_agent, "_MAX_SCREENSHOT_BYTES", 16)
+        big = tmp_path / "big.png"
+        big.write_bytes(_PNG + b"padding")
+        provider.screenshot_state.write_text(str(big), encoding="utf-8")
+        assert provider._consume_screenshot() is None
+        monkeypatch.setattr(browser_agent, "_MAX_SCREENSHOT_BYTES", 1024)
+
+        ok = tmp_path / "ok.png"
+        ok.write_bytes(_PNG)
+        provider.screenshot_state.write_text(str(ok), encoding="utf-8")
+        assert provider._consume_screenshot() == ok.resolve()
+    finally:
+        db.close()
+
+
+def test_provider_prunes_old_click_and_screenshot_state(config):
+    workspace = Path(config.data_path) / "agent-workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    old_click = workspace / "clicks-1.json"
+    old_shot = workspace / "screenshots-1.txt"
+    recent = workspace / "clicks-2.json"
+    for path in (old_click, old_shot, recent):
+        path.write_text("[]", encoding="utf-8")
+    old_ts = time.time() - 8 * 86400
+    os.utime(old_click, (old_ts, old_ts))
+    os.utime(old_shot, (old_ts, old_ts))
+    db = Database(config.db_file())
+    try:
+        _provider(config, db, task_id=3)
+        assert not old_click.exists()
+        assert not old_shot.exists()
+        assert recent.exists()
+    finally:
+        db.close()
+
+
+def test_run_harness_uses_unique_screenshot_marker_per_run(config, monkeypatch):
+    db = Database(config.db_file())
+    try:
+        provider = _provider(config, db)
+        seen: list[str] = []
+
+        class _Result:
+            stdout = "ok"
+            stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            seen.append(kwargs["env"]["MNEMOSYNE_SCREENSHOT_STATE"])
+            return _Result()
+
+        monkeypatch.setattr(browser_agent.subprocess, "run", fake_run)
+        assert provider._run_harness("print(1)") == "ok"
+        assert provider._run_harness("print(2)") == "ok"
+        assert len(seen) == 2
+        assert seen[0] != seen[1]
+        assert all(Path(path).name.startswith("screenshots-") for path in seen)
+        assert all(Path(path) != provider.screenshot_state for path in seen)
+    finally:
+        db.close()

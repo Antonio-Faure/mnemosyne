@@ -24,12 +24,22 @@ rotate_log() {
         keep=$(( LOG_MAX_BYTES / 2 ))
         [ "$keep" -lt 1 ] && keep=1
         tail -c "$keep" "$LOG_FILE" > "$LOG_FILE.tmp" 2>/dev/null || : > "$LOG_FILE.tmp"
-        mv -f "$LOG_FILE.tmp" "$LOG_FILE" 2>/dev/null || true
+        # Copy-truncate the same inode: a running Chrome writes to this file
+        # with O_APPEND, whereas renaming would leave it logging to an
+        # unlinked/stale inode.
+        cat "$LOG_FILE.tmp" > "$LOG_FILE" 2>/dev/null || true
+        rm -f "$LOG_FILE.tmp" 2>/dev/null || true
     fi
 }
 
 CHROME_PID=""
+ROTATE_PID=""
+ROTATE_INTERVAL="${CHROME_LOG_ROTATE_INTERVAL:-2}"
 terminate() {
+    if [ -n "$ROTATE_PID" ]; then
+        kill "$ROTATE_PID" 2>/dev/null || true
+        wait "$ROTATE_PID" 2>/dev/null || true
+    fi
     if [ -n "$CHROME_PID" ] && kill -0 "$CHROME_PID" 2>/dev/null; then
         kill "$CHROME_PID" 2>/dev/null || true
         wait "$CHROME_PID" 2>/dev/null || true
@@ -37,6 +47,16 @@ terminate() {
     exit 0
 }
 trap terminate TERM INT
+
+if [ "$ROTATE_INTERVAL" != "0" ]; then
+    (
+        while true; do
+            sleep "$ROTATE_INTERVAL"
+            rotate_log
+        done
+    ) &
+    ROTATE_PID=$!
+fi
 
 while true; do
     rotate_log

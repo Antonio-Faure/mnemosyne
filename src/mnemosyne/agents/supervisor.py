@@ -651,59 +651,89 @@ async def run_pending_once(
     renew: asyncio.Task | None = None
     activation_lock = contextlib.AsyncExitStack()
     try:
-        task = db.next_task(agents=agents, warmup=warmup_only)
-        if task is None:
-            return None
-        if task["status"] == "pending":
-            agent = task["start_agent"]
-            recipients = [r for r in mailbox.recipients(task["id"]) if r in WORKERS]
-            agent = recipients[0] if recipients else agent
-            messages = mailbox.pending_for(task["id"], agent)
-        else:
-            recipients = [r for r in mailbox.recipients(task["id"]) if r in WORKERS]
-            if not recipients:
-                # no reply waiting: either the last activation ended cleanly and
-                # is about to close, or the process died mid-activation — either
-                # way, RESUME the starting agent's session (stirrup cache
-                # restores the exact state; the agent closes or continues).
-                agent = task["start_agent"]
-                messages = []
-            else:
-                agent = recipients[0]
-                messages = mailbox.pending_for(task["id"], agent)
-        held_agent = _acquire_agent_lease(db, agent)
-        if held_agent is None:
-            return None
-        if agent == "coder" and not config.dev.enabled:
-            # safety switch: the coder stays parked (the task keeps its place)
-            log.warning(
-                "tâche #%s : codeur désactivé (dev.enabled=false) — activation reportée",
-                task["id"],
+        skipped: set[int] = set()
+        while True:
+            task = db.next_task(
+                agents=agents, warmup=warmup_only, exclude_ids=skipped
             )
-            return None
-        if config.dev.sources_freeze and _onboarding_task(task):
-            # master switch: a source-onboarding task stays parked, whoever
-            # posted it (queue, connexion leg leftovers, old `connect-next`)
-            log.warning(
-                "tâche #%s : onboarding gelé (dev.sources_freeze) — activation reportée",
-                task["id"],
-            )
-            return None
-        if agent == "browser":
-            if not await _browser_cdp_ready(db, journal, task["id"]):
+            if task is None:
                 return None
-            try:
-                await activation_lock.enter_async_context(
-                    browser_session.cdp_activation_lock(
-                        config.data_path, timeout_s=0.0
-                    )
-                )
-            except TimeoutError:
+            if task["status"] == "pending":
+                agent = task["start_agent"]
+                recipients = [r for r in mailbox.recipients(task["id"]) if r in WORKERS]
+                agent = recipients[0] if recipients else agent
+                messages = mailbox.pending_for(task["id"], agent)
+            else:
+                recipients = [r for r in mailbox.recipients(task["id"]) if r in WORKERS]
+                if not recipients:
+                    # no reply waiting: either the last activation ended cleanly and
+                    # is about to close, or the process died mid-activation — either
+                    # way, RESUME the starting agent's session (stirrup cache
+                    # restores the exact state; the agent closes or continues).
+                    agent = task["start_agent"]
+                    messages = []
+                else:
+                    agent = recipients[0]
+                    messages = mailbox.pending_for(task["id"], agent)
+            held_agent = _acquire_agent_lease(db, agent)
+            if held_agent is None:
+                skipped.add(int(task["id"]))
+                continue
+            if agent == "coder" and not config.dev.enabled:
+                # safety switch: the coder stays parked (the task keeps its place)
                 log.warning(
-                    "tâche #%s : verrou CDP déjà tenu — activation navigateur reportée",
+                    "tâche #%s : codeur désactivé (dev.enabled=false) — activation reportée",
                     task["id"],
                 )
-                return None
+                skipped.add(int(task["id"]))
+                if held_agent:
+                    db.release_own_lease(agent)
+                    held_agent = False
+                continue
+            if config.dev.sources_freeze and _onboarding_task(task):
+                # master switch: a source-onboarding task stays parked, whoever
+                # posted it (queue, connexion leg leftovers, old `connect-next`)
+                log.warning(
+                    "tâche #%s : onboarding gelé (dev.sources_freeze) — activation reportée",
+                    task["id"],
+                )
+                skipped.add(int(task["id"]))
+                if held_agent:
+                    db.release_own_lease(agent)
+                    held_agent = False
+                continue
+            if agent == "browser":
+                if not await _browser_cdp_ready(db, journal, task["id"]):
+                    skipped.add(int(task["id"]))
+                    if held_agent:
+                        db.release_own_lease(agent)
+                        held_agent = False
+                    continue
+                try:
+                    await activation_lock.enter_async_context(
+                        browser_session.cdp_activation_lock(
+                            config.data_path, timeout_s=0.0
+                        )
+                    )
+                except TimeoutError:
+                    log.warning(
+                        "tâche #%s : verrou CDP déjà tenu — activation navigateur reportée",
+                        task["id"],
+                    )
+                    skipped.add(int(task["id"]))
+                    if held_agent:
+                        db.release_own_lease(agent)
+                        held_agent = False
+                    continue
+                if not await _browser_cdp_ready(db, journal, task["id"]):
+                    await activation_lock.aclose()
+                    activation_lock = contextlib.AsyncExitStack()
+                    skipped.add(int(task["id"]))
+                    if held_agent:
+                        db.release_own_lease(agent)
+                        held_agent = False
+                    continue
+            break
         if task["status"] == "pending":
             # only now is the task really being worked on: a refused lease must
             # not leave a lying 'running' status behind

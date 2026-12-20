@@ -75,7 +75,8 @@ class WaitForEmailParams(BaseModel):
 
     At least one of ``send_id``, ``from_address`` or ``in_reply_to`` is
     required (``subject_contains`` alone is too broad). With ``send_id`` the
-    watcher derives the recipient, subject and Message-ID from the sent email.
+    watcher derives the recipient, subject and Message-ID from the sent email;
+    explicit criteria may still narrow the match.
     The watcher reads the configured IMAP mailbox, matches new messages
     against these criteria, and injects the email into the task mailbox.
     """

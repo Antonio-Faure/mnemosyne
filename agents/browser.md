@@ -155,7 +155,10 @@ prompt, un e-mail ou une chaîne UI ; un concept = un terme.
   **Vision à la demande** : aucune capture n'est attachée automatiquement à tes
   pas — appelle `capture_screenshot()` quand tu as besoin de voir la page
   (avant un clic, pour vérifier un état). C'est ta seule fenêtre sur le rendu :
-  ne clique jamais à l'aveugle.
+  ne clique jamais à l'aveugle. Appelle toujours le helper pré-importé
+  `capture_screenshot(...)` (ne fais pas `from browser_harness.helpers import
+  capture_screenshot`) pour que le marqueur de capture soit écrit et l'image
+  attachée.
 - `list_helpers()` / `read_helper(name)` / `write_helper(name, code)` : ta boîte à
   outils, versionnée dans le repo sous `harness/helpers/` (mets-y les fonctions
   réutilisables pour qu'elles persistent entre les runs).

@@ -1414,7 +1414,7 @@ def test_web_research_is_context_only_and_budgeted(config, monkeypatch):
             }
         ]
 
-    async def fake_page(url, max_chars=1200):
+    async def fake_page(url, max_chars=1200, *, data_path=None):
         return "Texte de contexte sur les munitionnettes."
 
     monkeypatch.setattr("mnemosyne.resolver.agent._bing_search", fake_bing)
@@ -2193,7 +2193,7 @@ def test_web_research_uses_tinyfetch_markdown(config, monkeypatch):
             )
         }
 
-    async def forbidden(url, max_chars=1200):
+    async def forbidden(url, max_chars=1200, *, data_path=None):
         raise AssertionError("plain fetch must not be called when TinyFetch works")
 
     monkeypatch.setenv("TINYFISH_API_KEY", "test-key")

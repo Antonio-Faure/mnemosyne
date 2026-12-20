@@ -134,7 +134,7 @@ def _require_send(db: Database, send_id: int):
     return row
 
 
-def _emit(kind: str, send: dict, **extra: Any) -> None:
+def _emit(db: Database, kind: str, send: dict, **extra: Any) -> None:
     payload = {
         "send_id": int(send["id"]),
         "task_id": int(send["task_id"]),
@@ -142,7 +142,13 @@ def _emit(kind: str, send: dict, **extra: Any) -> None:
         "message_hash": send["message_hash"],
     }
     payload.update(extra)
-    events.record(kind, payload, actor=send.get("agent"))
+    events.record_for(
+        db,
+        events.task_session_id(int(send["task_id"])),
+        kind,
+        payload,
+        actor=str(send.get("agent") or "system"),
+    )
 
 
 def _close_email_approval_asks(
@@ -227,7 +233,7 @@ def create_draft(
         )
         send = dict(_require_send(db, int(cur.lastrowid)))
     if commit:
-        _emit("email.draft", send)
+        _emit(db, "email.draft", send)
     return send
 
 
@@ -272,6 +278,20 @@ def edit_draft(
                 f"envoi #{send_id} non modifiable au statut {status}"
             )
         send = dict(row)
+        statuses = sorted(EMAIL_ACTIVE_STATUSES)
+        placeholders = ",".join("?" for _ in statuses)
+        other = db._conn.execute(
+            f"""SELECT id, status FROM email_sends
+                WHERE task_id = ? AND id != ? AND status IN ({placeholders})
+                LIMIT 1""",
+            (int(send["task_id"]), int(send_id), *statuses),
+        ).fetchone()
+        if other is not None:
+            raise ValueError(
+                f"envoi e-mail #{int(other['id'])} encore actif "
+                f"(statut {other['status']}) : le fermer ou l'envoyer avant "
+                f"de modifier l'envoi #{send_id}."
+            )
         if status in ("pending_approval", "rejected"):
             closed_asks = _close_email_approval_asks(
                 db, send, now=now, reason="draft_modified"
@@ -304,7 +324,7 @@ def edit_draft(
         )
         send = dict(_require_send(db, send_id))
     if commit:
-        _emit("email.draft", send, edited=True)
+        _emit(db, "email.draft", send, edited=True)
         for closed_ask in closed_asks:
             events.record_for(
                 db,
@@ -346,7 +366,7 @@ def set_pending_approval(
         )
         send = dict(_require_send(db, send_id))
     if commit:
-        _emit("email.submitted", send)
+        _emit(db, "email.submitted", send)
     return send
 
 
@@ -417,6 +437,7 @@ def apply_approval(
         send = dict(_require_send(db, send_id))
     if commit and send is not None:
         _emit(
+            db,
             "email.approved" if outcome == "approve" else "email.rejected",
             send,
             ask_id=ask,
@@ -494,7 +515,7 @@ def record_sent(
             )
         send = dict(_require_send(db, send_id))
     if commit:
-        _emit("email.sent", send, has_message_id=cleaned_id is not None)
+        _emit(db, "email.sent", send, has_message_id=cleaned_id is not None)
     return send
 
 
@@ -555,16 +576,18 @@ def mark_send_bounced(
         row = _fetch_send(db, send_id)
         if row is None or row["status"] != "sent":
             return False
-        db._conn.execute(
+        cur = db._conn.execute(
             """UPDATE email_sends
                SET status = 'bounced', bounce_at = ?, bounce_info = ?,
                    updated_at = ?
                WHERE id = ? AND status = 'sent'""",
             (now, info_text, now, int(send_id)),
         )
+        if cur.rowcount != 1:
+            return False
         send = dict(_require_send(db, send_id))
     if commit and send is not None:
-        _emit("email.bounced", send)
+        _emit(db, "email.bounced", send)
         return True
     return send is not None
 
@@ -611,35 +634,3 @@ def send_for_wait(
             f"envoi e-mail #{send_id} pas encore envoyé (statut {send['status']})"
         )
     return send
-
-
-def close_active_sends_for_task(
-    db: Database,
-    task_id: int,
-    *,
-    reason: str,
-    closed_by: str = "task",
-    commit: bool = True,
-) -> int:
-    """Cancel every active send of a task, keeping sent/failed history."""
-    statuses = sorted(EMAIL_ACTIVE_STATUSES)
-    placeholders = ",".join("?" for _ in statuses)
-    now = utcnow_iso()
-    cleaned_reason = str(reason or "").strip() or None
-    with _transaction(db, commit):
-        cur = db._conn.execute(
-            f"""UPDATE email_sends
-                SET status = 'cancelled', closed_at = ?, closed_by = ?,
-                    close_reason = ?, updated_at = ?
-                WHERE task_id = ? AND status IN ({placeholders})""",
-            (
-                now,
-                str(closed_by or "task"),
-                cleaned_reason,
-                now,
-                int(task_id),
-                *statuses,
-            ),
-        )
-        closed = int(cur.rowcount or 0)
-    return closed

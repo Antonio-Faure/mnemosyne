@@ -13,6 +13,7 @@ import io
 import ipaddress
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -164,6 +165,7 @@ async def inspect_image(
     preview: bool = True,
     referer: str | None = None,
     client: httpx.AsyncClient | None = None,
+    data_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Fetch and inspect an image URL; return metadata, quality flags and preview.
 
@@ -262,12 +264,21 @@ async def inspect_image(
                 ) -> _FetchOutcome:
                     return await attempt_request(_candidate, session)
 
-                outcome = await with_cookie_retry(
-                    candidate,
-                    request,
-                    is_403=lambda item: item.status_code == 403,
-                    retry_without_cookie=True,
-                )
+                if data_path is None:
+                    outcome = await with_cookie_retry(
+                        candidate,
+                        request,
+                        is_403=lambda item: item.status_code == 403,
+                        retry_without_cookie=True,
+                    )
+                else:
+                    outcome = await with_cookie_retry(
+                        candidate,
+                        request,
+                        is_403=lambda item: item.status_code == 403,
+                        retry_without_cookie=True,
+                        data_path=data_path,
+                    )
                 if outcome.final_url is not None:
                     result["final_url"] = outcome.final_url
                 if outcome.content_type is not None:
@@ -393,6 +404,7 @@ async def inspect_image(
                 preview=True,
                 referer=referer,
                 client=client,
+                data_path=data_path,
             )
             if reduced.get("preview"):
                 result["preview"] = reduced["preview"]
