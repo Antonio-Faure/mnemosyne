@@ -147,25 +147,31 @@ def _emit(kind: str, send: dict, **extra: Any) -> None:
 
 def _close_email_approval_asks(
     db: Database, send: dict, *, now: str, reason: str
-) -> None:
-    """Close the pending `email_approval` ask of a send and mark its marker.
+) -> list[dict[str, Any]]:
+    """Close pending `email_approval` asks of a send and mark their markers.
 
     Runs inside the caller's transaction so editing a draft can never leave an
-    open approval question (or its agent -> operator marker) behind.
+    open approval question (or its agent -> operator marker) behind. Returns
+    the closed rows so the caller can emit ``ask.closed`` after commit.
     """
     rows = db._conn.execute(
-        """SELECT id, message_id FROM operator_asks
+        """SELECT id, message_id, agent, kind, ref_type, ref_id
+           FROM operator_asks
            WHERE kind = 'email_approval' AND status = 'pending'
              AND (CAST(ref_id AS TEXT) = ? OR id = ?)""",
         (str(send["id"]), str(send["approval_ask_id"] or "")),
     ).fetchall()
+    closed: list[dict[str, Any]] = []
     for ask in rows:
-        db._conn.execute(
+        cur = db._conn.execute(
             """UPDATE operator_asks
-               SET status = 'cancelled', closed_at = ?, close_reason = ?
+               SET status = 'cancelled', closed_at = ?, closed_by = ?,
+                   close_reason = ?
                WHERE id = ? AND status = 'pending'""",
-            (now, reason, ask["id"]),
+            (now, "draft", reason, ask["id"]),
         )
+        if not cur.rowcount:
+            continue
         marker_id = ask["message_id"]
         if marker_id is not None:
             db._conn.execute(
@@ -174,6 +180,8 @@ def _close_email_approval_asks(
                    WHERE id = ? AND status = 'pending'""",
                 (now, "question fermée — brouillon modifié", int(marker_id)),
             )
+        closed.append(dict(ask))
+    return closed
 
 
 def create_draft(
@@ -255,6 +263,7 @@ def edit_draft(
     )
     new_body = _normalize_line_endings(body) if body is not None else None
     now = utcnow_iso()
+    closed_asks: list[dict[str, Any]] = []
     with _transaction(db, commit):
         row = _require_send(db, send_id)
         status = str(row["status"])
@@ -264,7 +273,7 @@ def edit_draft(
             )
         send = dict(row)
         if status in ("pending_approval", "rejected"):
-            _close_email_approval_asks(
+            closed_asks = _close_email_approval_asks(
                 db, send, now=now, reason="draft_modified"
             )
         to_norm = new_to if new_to is not None else json.loads(row["to_addresses"])
@@ -296,6 +305,24 @@ def edit_draft(
         send = dict(_require_send(db, send_id))
     if commit:
         _emit("email.draft", send, edited=True)
+        for closed_ask in closed_asks:
+            events.record_for(
+                db,
+                events.task_session_id(int(send["task_id"])),
+                "ask.closed",
+                {
+                    "ask_id": closed_ask["id"],
+                    "task_id": int(send["task_id"]),
+                    "agent": closed_ask.get("agent"),
+                    "kind": closed_ask.get("kind"),
+                    "status": "cancelled",
+                    "reason": "draft_modified",
+                    "closed_by": "draft",
+                    "ref_type": closed_ask.get("ref_type"),
+                    "ref_id": closed_ask.get("ref_id"),
+                },
+                actor="draft",
+            )
     return send
 
 
@@ -420,12 +447,17 @@ def begin_send(
             raise ValueError(
                 f"un autre envoi e-mail est déjà en cours (#{other['id']})"
             )
-        db._conn.execute(
+        cur = db._conn.execute(
             """UPDATE email_sends
                SET status = 'sending', send_started_at = ?, updated_at = ?
                WHERE id = ? AND status = 'approved'""",
             (now, now, int(send_id)),
         )
+        if cur.rowcount != 1:
+            raise ValueError(
+                f"envoi #{send_id} : transition approved → sending impossible "
+                "(statut modifié concurremment)"
+            )
         send = dict(_require_send(db, send_id))
     return send
 
@@ -449,12 +481,17 @@ def record_sent(
                 f"envoi #{send_id} n'est pas en cours d'envoi "
                 f"(statut {row['status']})"
             )
-        db._conn.execute(
+        cur = db._conn.execute(
             """UPDATE email_sends
                SET status = 'sent', message_id = ?, sent_at = ?, updated_at = ?
                WHERE id = ? AND status = 'sending'""",
             (cleaned_id, now, now, int(send_id)),
         )
+        if cur.rowcount != 1:
+            raise ValueError(
+                f"envoi #{send_id} : attestation impossible "
+                "(statut modifié concurremment)"
+            )
         send = dict(_require_send(db, send_id))
     if commit:
         _emit("email.sent", send, has_message_id=cleaned_id is not None)
@@ -481,12 +518,17 @@ def mark_send_failed(
                 f"envoi #{send_id} n'est pas en cours d'envoi "
                 f"(statut {row['status']})"
             )
-        db._conn.execute(
+        cur = db._conn.execute(
             """UPDATE email_sends
                SET status = ?, failure_reason = ?, updated_at = ?
                WHERE id = ? AND status = 'sending'""",
             (status, cleaned_reason, now, int(send_id)),
         )
+        if cur.rowcount != 1:
+            raise ValueError(
+                f"envoi #{send_id} : échec non enregistré "
+                "(statut modifié concurremment)"
+            )
         send = dict(_require_send(db, send_id))
     return send
 

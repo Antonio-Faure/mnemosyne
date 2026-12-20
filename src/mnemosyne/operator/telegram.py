@@ -298,6 +298,7 @@ async def send_ask(config: Config, agent: str, ask: dict, vault_get) -> tuple[st
 
 
 def _record_mailbox_event(
+    db: Database,
     sender: str,
     recipient: str,
     body: str,
@@ -306,7 +307,12 @@ def _record_mailbox_event(
     *,
     redacted: bool = False,
 ) -> None:
-    """Best-effort mailbox event; approval markers never log their body."""
+    """Best-effort mailbox event; approval markers never log their body.
+
+    Operator actions (Telegram listener, ``mnemosyne answer``) run outside an
+    agent activation context, so this records explicitly against the task
+    session instead of relying on ``events.record``.
+    """
     payload: dict[str, Any] = {
         "from": sender,
         "to": recipient,
@@ -318,7 +324,13 @@ def _record_mailbox_event(
     else:
         payload["preview"] = events.preview(body.strip(), 400)
         payload["body"] = body.strip()[:2000]
-    events.record("mailbox.message", payload, actor=sender)
+    events.record_for(
+        db,
+        events.task_session_id(int(task_id)),
+        "mailbox.message",
+        payload,
+        actor=sender,
+    )
     log.info(
         "mail #%s (tâche #%s) %s → %s: %s",
         message_id,
@@ -330,9 +342,18 @@ def _record_mailbox_event(
 
 
 def _emit_email_event(
-    kind: str, send: dict[str, Any], *, ask_id: str, actor: str | None = None
+    db: Database,
+    kind: str,
+    send: dict[str, Any],
+    *,
+    ask_id: str,
+    actor: str | None = None,
 ) -> None:
-    """Emit an email lifecycle event after the outer transaction committed."""
+    """Emit an email lifecycle event after the outer transaction committed.
+
+    Uses ``record_for`` because the operator listener and CLI are not inside
+    an activation context (where ``events.record`` is a no-op).
+    """
     payload = {
         "send_id": int(send["id"]),
         "task_id": int(send["task_id"]),
@@ -340,7 +361,13 @@ def _emit_email_event(
         "message_hash": send["message_hash"],
         "ask_id": ask_id,
     }
-    events.record(kind, payload, actor=actor or send.get("agent"))
+    events.record_for(
+        db,
+        events.task_session_id(int(send["task_id"])),
+        kind,
+        payload,
+        actor=actor or send.get("agent") or "system",
+    )
 
 
 def _open_task_for_ask(db: Database, task_id: int) -> dict:
@@ -441,7 +468,7 @@ def register_ask(
         except Exception:
             db._conn.rollback()
             raise
-    _record_mailbox_event(agent, OPERATOR, body, message_id, int(task_id))
+    _record_mailbox_event(db, agent, OPERATOR, body, message_id, int(task_id))
     queued = bool(
         [ask for ask in pending if str(ask.get("agent") or "") == agent]
     )
@@ -536,9 +563,11 @@ def register_email_approval_ask(
         except Exception:
             db._conn.rollback()
             raise
-    _emit_email_event("email.submitted", updated, ask_id=ask_id, actor=agent)
+    _emit_email_event(
+        db, "email.submitted", updated, ask_id=ask_id, actor=agent
+    )
     _record_mailbox_event(
-        agent, OPERATOR, body, message_id, int(task_id), redacted=True
+        db, agent, OPERATOR, body, message_id, int(task_id), redacted=True
     )
     queued = bool(
         [ask for ask in pending if str(ask.get("agent") or "") == agent]
@@ -787,13 +816,19 @@ def deliver_operator_answer(
             result["email_status"] = approval_send["status"]
     if email_event_kind is not None and approval_send is not None:
         _emit_email_event(
+            db,
             email_event_kind,
             approval_send,
             ask_id=str(ask_id),
             actor=str(ask["agent"]),
         )
     _record_mailbox_event(
-        "operator", str(ask["agent"]), cleaned, message_id, int(ask["task_id"])
+        db,
+        "operator",
+        str(ask["agent"]),
+        cleaned,
+        message_id,
+        int(ask["task_id"]),
     )
     log.info(
         "operator: réponse à la question %s (tâche #%s, via %s)",

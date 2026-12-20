@@ -253,12 +253,27 @@ def test_edit_draft_on_pending_approval_closes_ask_and_marker_in_same_tx(config)
         ask = db.get_ask(ask_id)
         assert ask["status"] == "cancelled"
         assert ask["closed_at"] is not None
-        assert ask["close_reason"]
+        assert ask["closed_by"] == "draft"
+        assert ask["close_reason"] == "draft_modified"
         message = db._conn.execute(
             "SELECT * FROM messages WHERE id = ?", (marker_id,)
         ).fetchone()
         assert message["status"] == "handled"
         assert message["handled_at"] is not None
+
+        events_rows = db._conn.execute(
+            "SELECT payload FROM events WHERE session_id = ? AND kind = 'ask.closed'",
+            (f"task:{task_id}",),
+        ).fetchall()
+        assert events_rows
+        payload = json.loads(events_rows[-1]["payload"])
+        assert payload["ask_id"] == ask_id
+        assert payload["status"] == "cancelled"
+        assert payload["reason"] == "draft_modified"
+        assert payload["closed_by"] == "draft"
+        blob = json.dumps(payload)
+        assert "Corps modifié" not in blob
+        assert "person@example.org" not in blob
     finally:
         db.close()
 
@@ -760,5 +775,87 @@ def test_send_for_wait_requires_sent_send_of_same_task(config):
         record_sent(db, send["id"])
         ready = send_for_wait(db, send["id"], task_id=task_id)
         assert ready["id"] == send["id"] and ready["status"] == "sent"
+    finally:
+        db.close()
+
+
+def _ignore_status_update(db: Database, status: str) -> None:
+    db._conn.execute(
+        f"""CREATE TRIGGER ignore_{status}_update
+            BEFORE UPDATE OF status ON email_sends
+            WHEN NEW.status = '{status}'
+            BEGIN SELECT RAISE(IGNORE); END"""
+    )
+    db._conn.commit()
+
+
+def test_begin_send_guard_rejects_stale_update_rowcount(config):
+    db = _db(config)
+    try:
+        task_id = _task(db)
+        send = _draft(db, task_id)
+        set_pending_approval(db, send["id"])
+        apply_approval(
+            db,
+            send["id"],
+            ask_id="ask-ok",
+            expected_hash=send["message_hash"],
+            decision="approve",
+        )
+        _ignore_status_update(db, "sending")
+        with pytest.raises(ValueError, match="approved"):
+            begin_send(db, send["id"])
+        current = get_send(db, send["id"])
+        assert current["status"] == "approved"
+        assert current["send_started_at"] is None
+    finally:
+        db.close()
+
+
+def test_record_sent_guard_rejects_stale_update_rowcount(config):
+    db = _db(config)
+    try:
+        task_id = _task(db)
+        send = _draft(db, task_id)
+        set_pending_approval(db, send["id"])
+        apply_approval(
+            db,
+            send["id"],
+            ask_id="ask-ok",
+            expected_hash=send["message_hash"],
+            decision="approve",
+        )
+        begin_send(db, send["id"])
+        _ignore_status_update(db, "sent")
+        with pytest.raises(ValueError, match="attestation"):
+            record_sent(db, send["id"], message_id="<sent@example.org>")
+        current = get_send(db, send["id"])
+        assert current["status"] == "sending"
+        assert current["sent_at"] is None
+        assert current["message_id"] is None
+    finally:
+        db.close()
+
+
+def test_mark_send_failed_guard_rejects_stale_update_rowcount(config):
+    db = _db(config)
+    try:
+        task_id = _task(db)
+        send = _draft(db, task_id)
+        set_pending_approval(db, send["id"])
+        apply_approval(
+            db,
+            send["id"],
+            ask_id="ask-ok",
+            expected_hash=send["message_hash"],
+            decision="approve",
+        )
+        begin_send(db, send["id"])
+        _ignore_status_update(db, "failed")
+        with pytest.raises(ValueError, match="échec"):
+            mark_send_failed(db, send["id"], reason="échec")
+        current = get_send(db, send["id"])
+        assert current["status"] == "sending"
+        assert current["failure_reason"] is None
     finally:
         db.close()

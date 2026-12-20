@@ -175,11 +175,14 @@ ou une annulation par l'opérateur.
 
 - `mnemosyne queue list` distingue `⏳ attend ta réponse`,
   `⏳ attend approbation e-mail` et `📧 attend un email`.
-- `mnemosyne queue cancel-wait <task_id> [--reason ...]` annule les questions et
-  attentes (et envois actifs) d'une tâche `running`, la garde `running` et la
-  réveille par un message système.
+- `mnemosyne queue cancel-wait <task_id> [--reason ...]` annule les questions
+  en attente, les attentes e-mail et les envois actifs (`draft`,
+  `pending_approval`, `approved`) d'une tâche `running`, la garde `running` et
+  la réveille par un message système. Un envoi `sending` en cours est préservé
+  pour vérifier Gmail « Envoyés » avant tout renvoi.
 - `mnemosyne queue cancel <task_id>` annule la tâche et ferme avec preuve ses
-  questions, attentes et envois actifs ; les marqueurs sont traités.
+  questions, attentes et envois actifs, y compris un envoi `sending` ; les
+  marqueurs sont traités.
 - L'Observatoire montre les événements `email.wait`, `email.received`,
   `email.timeout` et `email.bounced` (aperçus bornés, jamais le corps complet).
 - Si IMAP est temporairement indisponible, l'attente reste `pending` et le job

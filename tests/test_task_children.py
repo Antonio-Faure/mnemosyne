@@ -934,3 +934,152 @@ def test_legacy_operator_asks_table_gains_closed_by(config):
         assert "kind" in cols
     finally:
         db.close()
+
+
+def test_telegram_listener_emits_email_and_mailbox_events_without_context(config):
+    db = Database(config.db_file())
+    try:
+        task_id = _running_task(db)
+        send = _draft(
+            db,
+            task_id,
+            subject="Objet secret interne",
+            body="Corps secret interne à ne pas journaliser",
+        )
+        registered = telegram.register_email_approval_ask(
+            db,
+            send_id=send["id"],
+            task_id=task_id,
+            agent="browser",
+            question=(
+                "Approuver cet envoi ?\n\n"
+                "Corps secret interne à ne pas journaliser"
+            ),
+            options=[{"label": "Oui"}, {"label": "Non"}],
+        )
+        update = {
+            "callback_query": {
+                "id": "cb-approve",
+                "data": f"q:{registered['ask_id']}:0",
+                "message": {"chat": {"id": 42}},
+            }
+        }
+        order = telegram.handle_update(db, "browser", update)
+        assert order is not None and order["kind"] == "answered"
+        assert get_send(db, send["id"])["status"] == "approved"
+
+        rows = db._conn.execute(
+            "SELECT kind, payload FROM events WHERE session_id = ?",
+            (f"task:{task_id}",),
+        ).fetchall()
+        kinds = {row["kind"] for row in rows}
+        assert "email.submitted" in kinds
+        assert "email.approved" in kinds
+        assert "mailbox.message" in kinds
+        blob = " ".join((row["payload"] or "") for row in rows)
+        assert "Corps secret interne" not in blob
+        assert "Objet secret interne" not in blob
+        assert "person@example.org" not in blob
+        assert "agent@example.org" not in blob
+    finally:
+        db.close()
+
+
+def test_cli_answer_emits_rejected_event_without_context(config, monkeypatch):
+    from mnemosyne.cli import main
+
+    db = Database(config.db_file())
+    try:
+        task_id = _running_task(db)
+        send = _draft(
+            db,
+            task_id,
+            body="Corps secret CLI à ne pas journaliser",
+        )
+        telegram.register_email_approval_ask(
+            db,
+            send_id=send["id"],
+            task_id=task_id,
+            agent="browser",
+            question=(
+                "Approuver ?\n\nCorps secret CLI à ne pas journaliser"
+            ),
+            options=[{"label": "Oui"}, {"label": "Non"}],
+        )
+    finally:
+        db.close()
+
+    monkeypatch.setattr("mnemosyne.cli.get_config", lambda: config)
+    assert main(["answer", str(task_id), EMAIL_APPROVAL_REJECT_LABEL]) == 0
+
+    db = Database(config.db_file())
+    try:
+        assert get_send(db, send["id"])["status"] == "rejected"
+        rows = db._conn.execute(
+            "SELECT kind, payload FROM events WHERE session_id = ?",
+            (f"task:{task_id}",),
+        ).fetchall()
+        kinds = {row["kind"] for row in rows}
+        assert "email.submitted" in kinds
+        assert "email.rejected" in kinds
+        assert "mailbox.message" in kinds
+        blob = " ".join((row["payload"] or "") for row in rows)
+        assert "Corps secret CLI" not in blob
+        assert "person@example.org" not in blob
+        assert "agent@example.org" not in blob
+    finally:
+        db.close()
+
+
+def test_delivery_failed_email_approval_rolls_send_back_to_draft(config):
+    db = Database(config.db_file())
+    try:
+        task_id = _running_task(db)
+        send = _draft(
+            db,
+            task_id,
+            body="Corps secret non envoyé",
+        )
+        registered = telegram.register_email_approval_ask(
+            db,
+            send_id=send["id"],
+            task_id=task_id,
+            agent="browser",
+            question="Approuver ?\n\nCorps secret non envoyé",
+            options=[{"label": "Oui"}, {"label": "Non"}],
+        )
+        assert get_send(db, send["id"])["status"] == "pending_approval"
+
+        db.mark_ask_delivery_failed(registered["ask_id"], "telegram indisponible")
+
+        ask = db.get_ask(registered["ask_id"])
+        assert ask["status"] == "delivery_failed"
+        rolled = get_send(db, send["id"])
+        assert rolled["status"] == "draft"
+        assert rolled["approval_ask_id"] is None
+        assert rolled["approved_at"] is None
+        assert rolled["approved_hash"] is None
+        assert rolled["send_started_at"] is None
+        assert "telegram indisponible" in (rolled["failure_reason"] or "")
+        assert rolled["closed_at"] is None and rolled["closed_by"] is None
+
+        notices = db.pending_task_messages(task_id, "browser")
+        assert notices and notices[-1]["sender"] == "system"
+        assert f"#{send['id']}" in notices[-1]["body"]
+        assert "draft" in notices[-1]["body"]
+
+        rows = db._conn.execute(
+            "SELECT payload FROM events WHERE session_id = ? "
+            "AND kind = 'ask.delivery_failed'",
+            (f"task:{task_id}",),
+        ).fetchall()
+        assert rows
+        payload = json.loads(rows[-1]["payload"])
+        assert payload["send_id"] == send["id"]
+        assert payload["send_status"] == "draft"
+        blob = json.dumps(payload)
+        assert "Corps secret non envoyé" not in blob
+        assert "person@example.org" not in blob
+        assert "agent@example.org" not in blob
+    finally:
+        db.close()

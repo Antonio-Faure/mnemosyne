@@ -1246,3 +1246,111 @@ def test_cancel_cleanup_removes_email_wait(config):
         assert db.task_waiting_on_email(wait["task_id"]) is False
     finally:
         db.close()
+
+
+def test_startup_migration_clears_legacy_bare_from_when_reply_criterion_valid(config):
+    config.identity.agent_email = "agent@example.org"
+    path = config.db_file()
+    db = Database(path)
+    try:
+        task_id = _running_task(db)
+        marker = db.post_message("browser", "email", "marker", task_id)
+        wait_id = db.create_email_wait(
+            task_id,
+            "browser",
+            from_address="Person",
+            in_reply_to="outgoing@example.org",
+            timeout_s=0,
+            marker_message_id=marker,
+        )
+        db._conn.execute("DELETE FROM kv WHERE key = 'email_wait_legacy_v1'")
+        db._conn.commit()
+    finally:
+        db.close()
+
+    db = Database(path)
+    try:
+        wait = dict(
+            db._conn.execute(
+                "SELECT * FROM email_waits WHERE id = ?", (wait_id,)
+            ).fetchone()
+        )
+        assert wait["status"] == "pending"
+        assert wait["from_address"] is None
+        assert "email_wait_legacy_v1" in (wait["note"] or "")
+        assert db.get_kv("email_wait_legacy_v1")
+        assert matches(wait, _message(), config) is True
+        note = wait["note"]
+        messages = db.list_messages()
+    finally:
+        db.close()
+
+    # Re-opening is idempotent: no second normalization or extra message.
+    db = Database(path)
+    try:
+        wait_again = dict(
+            db._conn.execute(
+                "SELECT * FROM email_waits WHERE id = ?", (wait_id,)
+            ).fetchone()
+        )
+        assert wait_again["status"] == "pending"
+        assert wait_again["from_address"] is None
+        assert wait_again["note"] == note
+        assert len(db.list_messages()) == len(messages)
+    finally:
+        db.close()
+
+
+def test_startup_migration_cancels_legacy_wait_without_other_criterion_and_wakes(config):
+    path = config.db_file()
+    db = Database(path)
+    try:
+        task_id = _running_task(db)
+        marker = db.post_message("browser", "email", "marker", task_id)
+        wait_id = db.create_email_wait(
+            task_id,
+            "browser",
+            from_address="Person",
+            subject_contains="permission",
+            timeout_s=0,
+            marker_message_id=marker,
+        )
+        db._conn.execute("DELETE FROM kv WHERE key = 'email_wait_legacy_v1'")
+        db._conn.commit()
+    finally:
+        db.close()
+
+    db = Database(path)
+    try:
+        wait = dict(
+            db._conn.execute(
+                "SELECT * FROM email_waits WHERE id = ?", (wait_id,)
+            ).fetchone()
+        )
+        assert wait["status"] == "cancelled"
+        assert wait["closed_by"] == "mailwatch"
+        assert wait["closed_at"] is not None
+        assert "email_wait_legacy_v1" in (wait["close_reason"] or "")
+        assert "Person" in (wait["note"] or "")
+        assert db.task_waiting_on_email(task_id) is False
+        marker_row = db._conn.execute(
+            "SELECT status FROM messages WHERE id = ?", (marker,)
+        ).fetchone()
+        assert marker_row["status"] == "handled"
+        wake = db.pending_task_messages(task_id, "browser")
+        assert len(wake) == 1
+        assert wake[0]["sender"] == "system"
+        assert f"[EMAIL WAIT #{wait_id} CLOSED]" in wake[0]["body"]
+        assert "migration" in wake[0]["body"]
+        assert db.next_task()["id"] == task_id
+    finally:
+        db.close()
+
+    # Re-opening is idempotent: no duplicate wake message, marker stays.
+    db = Database(path)
+    try:
+        wake = db.pending_task_messages(task_id, "browser")
+        assert len(wake) == 1
+        assert db.get_kv("email_wait_legacy_v1")
+    finally:
+        db.close()

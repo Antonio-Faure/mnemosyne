@@ -45,7 +45,9 @@ ET sort du cadre écrit**.
 
 - **Un troisième correspondant** dans la boîte : `operator`. Les agents
   écrivent `agent → operator` (une question), l'opérateur répond
-  `operator → agent`. La question vit et meurt avec la tâche.
+  `operator → agent`. La question et sa preuve sont conservées en base jusqu'à
+  un nettoyage/rétention explicite ; la fermeture terminale de la tâche les clôt
+  sans les supprimer.
 - **`ask_operator` est un outil de fin non bloquant** : l'agent enregistre la
   question (`operator_asks`) et **arrête son tour**. La tâche est garée (elle
   reste `running`, mais `next_task()` la saute), le worker est immédiatement
@@ -215,14 +217,18 @@ question.
 ```bash
 mnemosyne queue list                 # ⏳ attend ta réponse, ⏳ attend approbation e-mail, 📧 attend un email
 mnemosyne answer <task_id> "texte"   # répondre à une question sans Telegram (fallback CLI)
-mnemosyne queue cancel-wait <task_id> [--reason "..."]  # annuler questions/attentes/envois actifs, garder la tâche running
-mnemosyne queue cancel <task_id>     # annuler la tâche et fermer proprement ses questions et attentes
+mnemosyne queue cancel-wait <task_id> [--reason "..."]  # annuler questions/attentes/envois actifs sauf sending en cours, garder la tâche running
+mnemosyne queue cancel <task_id>     # annuler la tâche et fermer proprement ses questions, attentes et envois (y compris sending)
 ```
 
 `answer` répond aux questions (`question` ou `email_approval`) ; pour une
 approbation d'e-mail, le texte exact `Valide — envoyer` approuve, toute autre
 réponse refuse. `cancel-wait` réveille la tâche par un message système sans
-l'annuler. Le chien de garde alerte si une question attend depuis plus de 2 h.
+l'annuler : il annule questions, attentes et envois actifs (`draft`,
+`pending_approval`, `approved`) mais **préserve un envoi `sending`** en cours,
+à vérifier dans Gmail « Envoyés » avant tout renvoi ; `queue cancel` annule la
+tâche et ferme aussi cet envoi `sending` avec preuve. Le chien de garde alerte
+si une question attend depuis plus de 2 h.
 
 ## Où c'est dans le code
 
