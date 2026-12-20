@@ -35,6 +35,9 @@ def scenario_guard_double_click() -> None:
         "click_at_xy": lambda x, y, **k: "ok",
         "js": lambda e, **k: "ok",
         "cdp": lambda m, **k: "ok",
+        "capture_screenshot": lambda *a, **k: "shot.png",
+        "goto_url": lambda url: "ok",
+        "wait_for_load": lambda **k: "ok",
     }
     exec(_HARNESS_GUARD, ns)  # noqa: S102
     ns["click_at_xy"](10, 10)
@@ -256,7 +259,10 @@ def scenario_vision_wiring() -> None:
 
     from stirrup.core.models import ImageContentBlock
 
-    from mnemosyne.agents.browser_agent import BrowserAgentToolProvider
+    from mnemosyne.agents.browser_agent import (
+        _HARNESS_GUARD,
+        BrowserAgentToolProvider,
+    )
     from mnemosyne.agents.mailbox import Mailbox
 
     def pixel_png(word: str) -> bytes:
@@ -277,16 +283,18 @@ def scenario_vision_wiring() -> None:
     database = db()
     provider = BrowserAgentToolProvider(CONFIG, Mailbox(database))
     try:
-        started = time.time()
         # Two runs, like the real wiring: browser-harness 0.1.13 loses its CDP
         # attach after goto_url in the SAME run (not attached to an active page),
         # so the capture must be its own run — which is exactly what the
         # force_vision second run does in browser_exec.
-        goto = provider._run_harness(f"goto_url('file://{page}')")
-        res = provider._run_harness(
-            "print(capture_screenshot('shot.png', max_dim=1800))"
+        goto = provider._run_harness(
+            _HARNESS_GUARD + f"goto_url('file://{page}')"
         )
-        shot = provider._fresh_screenshot(started)
+        res = provider._run_harness(
+            _HARNESS_GUARD
+            + "print(capture_screenshot('shot.png', max_dim=1800))"
+        )
+        shot = provider._consume_screenshot()
         assert goto is not None  # the navigation run must not have crashed
         captured = shot is not None and shot.stat().st_size > 0
         attachable = False

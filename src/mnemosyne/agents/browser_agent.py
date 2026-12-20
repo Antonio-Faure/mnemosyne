@@ -15,7 +15,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -179,8 +178,36 @@ def _email_approval_question(send: dict) -> str:
 #: vault entries only the operator may set
 _RESERVED_VAULT_KEYS = frozenset({"github_token", "opencode_api_key", "openrouter_api_key"})
 
-#: env vars never handed to the harness subprocess (secrets stay in our process)
-_SECRET_ENV_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.I)
+#: explicit allowlist of env vars handed to the harness subprocess (secrets stay
+#: in our process; no `*_KEY`/`*_TOKEN` by construction)
+_HARNESS_ENV_ALLOWED = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "DISPLAY",
+    "TMPDIR",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "BU_CDP_URL",
+    "BH_HOME",
+    "CHROME_PROFILE_DIR",
+    "MNEMOSYNE_CLICK_STATE",
+    "MNEMOSYNE_SCREENSHOT_STATE",
+)
+
+
+def _harness_env() -> dict[str, str]:
+    """Environment for browser-harness: explicit allowlist, never ambient secrets."""
+    return {
+        name: os.environ[name] for name in _HARNESS_ENV_ALLOWED if name in os.environ
+    }
+
 
 #: `browser(code)` is a navigation tool, never a shell: a rogue snippet once ran
 #: git in /repo (checkout + commit + PR). Refuse the escape vectors; the
@@ -197,89 +224,144 @@ _FORBIDDEN_CODE = re.compile(
 #: only. Prepended to every browser(code) snippet — executing in the harness
 #: process, where the helpers are already imported — so retrying a submission
 #: through another mechanism (or re-clicking the same spot) fails loudly instead
-#: of duplicating the action.
-_HARNESS_GUARD = '''
-# --- mnemosyne guard: one click path, observations only via js()/cdp() ---
+#: of duplicating the action. Fail-closed: a missing required helper aborts the
+#: snippet instead of running without its guard.
+_HARNESS_GUARD = r'''
+# --- mnemosyne guard: fail-closed helpers, one click path, capture marker ---
 import json as _mn_json, os as _mn_os, re as _mn_re, time as _mn_time
 
-if all(name in globals() for name in ("click_at_xy", "js", "cdp")):
-    # The harness runs each snippet in a fresh process: keep the recent clicks
-    # in memory AND in a state file, so a re-click at the same spot is refused
-    # across snippets too (MNEMOSYNE_CLICK_STATE, set by the browser agent).
-    _mn_click_state = _mn_os.environ.get("MNEMOSYNE_CLICK_STATE", "")
-    _mn_recent_clicks = []
-
-    def _mn_load_clicks():
-        clicks = list(_mn_recent_clicks)
-        if _mn_click_state:
-            try:
-                with open(_mn_click_state, encoding="utf-8") as _mn_fh:
-                    clicks.extend(
-                        (float(px), float(py), float(ts))
-                        for px, py, ts in _mn_json.load(_mn_fh)
-                    )
-            except Exception:
-                pass
-        return clicks
-
-    _mn_real_click = click_at_xy
-
-    def click_at_xy(x, y, button="left", clicks=1):
-        now = _mn_time.monotonic()
-        recent = [c for c in _mn_load_clicks() if now - c[2] <= 3.0]
-        for px, py, _t in recent:
-            if abs(px - float(x)) <= 3 and abs(py - float(y)) <= 3:
-                raise RuntimeError(
-                    "mnemosyne: double clic refuse vers (%s, %s) — verifie l'etat "
-                    "de la page (capture_screenshot/read_page) au lieu de "
-                    "recliquer, ne resoumets jamais" % (x, y)
-                )
-        entry = (float(x), float(y), now)
-        _mn_recent_clicks.append(entry)
-        if _mn_click_state:
-            try:
-                with open(_mn_click_state, "w", encoding="utf-8") as _mn_fh:
-                    _mn_json.dump((recent + [entry])[-20:], _mn_fh)
-            except Exception:
-                pass
-        return _mn_real_click(x, y, button=button, clicks=clicks)
-
-    _mn_real_js = js
-    _mn_submit_js = _mn_re.compile(
-        r"\\.click\\s*\\(|requestSubmit|\\.submit\\s*\\(|MouseEvent", _mn_re.I
+_mn_required_helpers = (
+    "click_at_xy",
+    "js",
+    "cdp",
+    "capture_screenshot",
+    "goto_url",
+    "wait_for_load",
+)
+_mn_missing_helpers = [name for name in _mn_required_helpers if name not in globals()]
+if _mn_missing_helpers:
+    raise RuntimeError(
+        "mnemosyne: harness guard fail-closed — helpers requis absents: "
+        + ", ".join(_mn_missing_helpers)
     )
 
-    def js(expression, target_id=None):
-        if _mn_submit_js.search(expression or ""):
-            raise RuntimeError(
-                "mnemosyne: clic/soumission via js() interdit — js() sert a LIRE ; "
-                "clique avec click_at_xy (une seule fois, puis verifie)"
-            )
-        return _mn_real_js(expression, target_id=target_id)
+# The harness runs each snippet in a fresh process: keep the recent clicks in
+# memory AND in a state file scoped to this task (MNEMOSYNE_CLICK_STATE, set by
+# the browser agent), so a re-click at the same spot is refused across snippets
+# too. Wall-clock epoch timestamps (time.time), filtered into a 3s window;
+# stale or future entries (clock skew, another run) never block a click.
+_mn_click_state = _mn_os.environ.get("MNEMOSYNE_CLICK_STATE", "")
+_mn_recent_clicks = []
 
-    _mn_real_cdp = cdp
-
-    def cdp(method, *args, **kwargs):
-        if method == "Input.dispatchMouseEvent":
-            raise RuntimeError(
-                "mnemosyne: clic via cdp() interdit — utilise click_at_xy ; "
-                "cdp() sert a observer"
-            )
-        return _mn_real_cdp(method, *args, **kwargs)
-
-if all(name in globals() for name in ("goto_url", "wait_for_load")):
-    # upstream #879: goto_url() is non-blocking; a capture in the same run can
-    # hit the navigation transition (-32000 "Not attached to an active page").
-    # Settle the page before anything else observes it.
-    _mn_real_goto = goto_url
-
-    def goto_url(url):
-        result = _mn_real_goto(url)
+def _mn_load_clicks():
+    clicks = list(_mn_recent_clicks)
+    if _mn_click_state:
         try:
-            wait_for_load(timeout=15.0)
+            with open(_mn_click_state, encoding="utf-8") as _mn_fh:
+                clicks.extend(
+                    (float(px), float(py), float(ts))
+                    for px, py, ts in _mn_json.load(_mn_fh)
+                )
         except Exception:
             pass
-        return result
+    return clicks
+
+_mn_real_click = click_at_xy
+
+def click_at_xy(x, y, button="left", clicks=1):
+    now = _mn_time.time()
+    recent = [c for c in _mn_load_clicks() if 0.0 <= now - c[2] <= 3.0]
+    for px, py, _t in recent:
+        if abs(px - float(x)) <= 3 and abs(py - float(y)) <= 3:
+            raise RuntimeError(
+                "mnemosyne: double clic refuse vers (%s, %s) — verifie l'etat "
+                "de la page (capture_screenshot/read_page) au lieu de "
+                "recliquer, ne resoumets jamais" % (x, y)
+            )
+    entry = (float(x), float(y), now)
+    _mn_recent_clicks.append(entry)
+    if _mn_click_state:
+        try:
+            with open(_mn_click_state, "w", encoding="utf-8") as _mn_fh:
+                _mn_json.dump((recent + [entry])[-20:], _mn_fh)
+        except Exception:
+            pass
+    return _mn_real_click(x, y, button=button, clicks=clicks)
+
+_mn_real_js = js
+_mn_submit_js = _mn_re.compile(
+    r"\.click\s*\(|requestSubmit|\.submit\s*\(|MouseEvent", _mn_re.I
+)
+
+def js(expression, target_id=None):
+    if _mn_submit_js.search(expression or ""):
+        raise RuntimeError(
+            "mnemosyne: clic/soumission via js() interdit — js() sert a LIRE ; "
+            "clique avec click_at_xy (une seule fois, puis verifie)"
+        )
+    return _mn_real_js(expression, target_id=target_id)
+
+_mn_real_cdp = cdp
+
+def cdp(method, *args, **kwargs):
+    if method == "Input.dispatchMouseEvent":
+        raise RuntimeError(
+            "mnemosyne: clic via cdp() interdit — utilise click_at_xy ; "
+            "cdp() sert a observer"
+        )
+    return _mn_real_cdp(method, *args, **kwargs)
+
+_mn_real_capture_screenshot = capture_screenshot
+
+def _mn_screenshot_path(result):
+    if result is None:
+        return None
+    if isinstance(result, dict):
+        for key in ("path", "file", "filename", "image"):
+            if result.get(key):
+                result = result[key]
+                break
+        else:
+            return None
+    try:
+        raw = _mn_os.fspath(result)
+    except TypeError:
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    if not raw:
+        return None
+    return _mn_os.path.realpath(raw)
+
+def capture_screenshot(*args, **kwargs):
+    result = _mn_real_capture_screenshot(*args, **kwargs)
+    marker = _mn_os.environ.get("MNEMOSYNE_SCREENSHOT_STATE", "")
+    shot = _mn_screenshot_path(result)
+    if marker and shot:
+        try:
+            marker_dir = _mn_os.path.dirname(marker)
+            if marker_dir:
+                _mn_os.makedirs(marker_dir, exist_ok=True)
+            tmp = marker + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as _mn_fh:
+                _mn_fh.write(shot)
+            _mn_os.replace(tmp, marker)
+        except Exception:
+            pass
+    return result
+
+# upstream #879: goto_url() is non-blocking; a capture in the same run can hit
+# the navigation transition (-32000 "Not attached to an active page"). Settle
+# the page before anything else observes it.
+_mn_real_goto = goto_url
+
+def goto_url(url):
+    result = _mn_real_goto(url)
+    try:
+        wait_for_load(timeout=15.0)
+    except Exception:
+        pass
+    return result
 # --- end guard ---
 '''
 
@@ -337,10 +419,14 @@ class BrowserAgentToolProvider(ToolProvider):
         self._ensure_worktree()
         self._refresh_worktree()
         self._prune_recordings()
-        # shared click state: the harness is a fresh process per snippet, so the
-        # anti-double-click guard needs a file to remember across snippets
-        self.click_state = Path(config.data_path) / "agent-workspace" / "clicks.json"
-        ensure_dir(self.click_state.parent)
+        # task-scoped click state: the harness is a fresh process per snippet,
+        # so the anti-double-click guard needs a per-task file to remember
+        # across snippets without one task blocking another
+        task_key = "none" if task_id is None else str(task_id)
+        workspace = Path(config.data_path) / "agent-workspace"
+        ensure_dir(workspace)
+        self.click_state = workspace / f"clicks-{task_key}.json"
+        self.screenshot_state = workspace / f"screenshots-{task_key}.txt"
         self.helpers_dir = self.worktree / "harness" / "helpers"
         ensure_dir(self.helpers_dir)
         self.token = token
@@ -627,8 +713,14 @@ class BrowserAgentToolProvider(ToolProvider):
     def _run_harness(self, code: str) -> str:
         exe = shutil.which("browser-harness")
         cmd = [exe] if exe else [sys.executable, "-m", "browser_harness.run"]
-        env = {k: v for k, v in os.environ.items() if not _SECRET_ENV_RE.search(k)}
+        ensure_dir(self.screenshot_state.parent)
+        try:
+            self.screenshot_state.unlink(missing_ok=True)
+        except OSError:
+            pass
+        env = _harness_env()
         env["MNEMOSYNE_CLICK_STATE"] = str(self.click_state)
+        env["MNEMOSYNE_SCREENSHOT_STATE"] = str(self.screenshot_state)
         try:
             res = subprocess.run(
                 cmd, input=code, capture_output=True, text=True, timeout=300,
@@ -639,18 +731,27 @@ class BrowserAgentToolProvider(ToolProvider):
         out = (res.stdout or "") + (("\n[stderr]\n" + res.stderr) if res.stderr.strip() else "")
         return out[-_MAX_OUTPUT:] or "(no output)"
 
-    def _fresh_screenshot(self, started_epoch: float) -> Path | None:
-        """Newest PNG the harness wrote during this run (harness cwd = helpers
-        dir, so a relative `capture_screenshot('shot.png')` lands there)."""
-        newest: tuple[float, Path] | None = None
-        for path in self.helpers_dir.glob("*.png"):
+    def _consume_screenshot(self) -> Path | None:
+        """Read, validate and consume the path recorded by the guard marker."""
+        marker = self.screenshot_state
+        try:
+            raw = marker.read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        finally:
             try:
-                mtime = path.stat().st_mtime
+                marker.unlink(missing_ok=True)
             except OSError:
-                continue
-            if mtime >= started_epoch and (newest is None or mtime > newest[0]):
-                newest = (mtime, path)
-        return newest[1] if newest else None
+                pass
+        if not raw:
+            return None
+        path = Path(raw)
+        if not path.is_absolute():
+            path = (self.helpers_dir / path).resolve()
+        if not path.is_file():
+            log.warning("screenshot marker points to missing file: %s", raw)
+            return None
+        return path
 
     def _tools(self) -> list[Tool]:
         async def browser_exec(p: BrowserCodeParams):
@@ -660,18 +761,20 @@ class BrowserAgentToolProvider(ToolProvider):
                     "système hors browser-harness. Pour modifier le dépôt, écris au "
                     "codeur (send_message to='coder')."
                 )
-            started = time.time()
             text = await asyncio.to_thread(self._run_harness, _HARNESS_GUARD + p.code)
-            shot = self._fresh_screenshot(started)
+            shot = self._consume_screenshot()
             if shot is None and self.config.agents.force_vision:
                 # vision on: every browser step arrives with a page capture.
                 # The second run is passive (Page.captureScreenshot never
                 # disturbs the page), and only fires when the step produced
-                # no capture of its own.
+                # no capture of its own. It goes through the same guard so
+                # the marker is written the same way.
                 await asyncio.to_thread(
-                    self._run_harness, "capture_screenshot('shot.png', max_dim=1800)"
+                    self._run_harness,
+                    _HARNESS_GUARD
+                    + "capture_screenshot('shot.png', max_dim=1800)",
                 )
-                shot = self._fresh_screenshot(started)
+                shot = self._consume_screenshot()
             if shot is None:
                 return _ok(text)
             png = shot.read_bytes()
