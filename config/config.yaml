@@ -78,8 +78,10 @@ operator:
     chat_id: ""
 
 # Email wait channel: the browser agent can park a task until a matching email
-# arrives (`wait_for_email`). The heartbeat polls this IMAP mailbox and puts the
-# task back in the run queue when the message is found.
+# arrives (`wait_for_email` finish tool). The heartbeat polls this IMAP mailbox
+# and puts the task back in the run queue when the message is found.
+# Identity: MNEMOSYNE_EMAIL_USER must equal identity.agent_email (normalized);
+# the Chrome profile must be connected to the same Gmail account.
 # Credentials: env var, else the vault under the lowercased name
 # (e.g. `mnemosyne vault set mnemosyne_email_password <app-password>`).
 email:

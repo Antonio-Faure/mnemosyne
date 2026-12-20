@@ -381,16 +381,24 @@ def _cmd_queue_list(args: argparse.Namespace) -> int:
     }
     email_waiting = {t["id"] for t in tasks if db.task_waiting_on_email(t["id"])}
     sources_waiting = {t["id"] for t in tasks if db.task_waiting_on_sources(t["id"])}
-    message_waiting = {t["id"] for t in tasks if db.task_message_count(t["id"])}
+    message_waiting = {
+        t["id"]
+        for t in tasks
+        if any(
+            recipient not in ("operator", "email")
+            for recipient in db.pending_task_recipients(t["id"])
+        )
+    }
     db.close()
     for task in tasks:
         started = task.get("started_at") or ""
         objective = task["objective"][:80].replace(chr(10), " ")
         suffix = ""
         if task["id"] in waiting:
-            suffix += "  ⏳ attend ta réponse"
             if task["id"] in approval_waiting:
-                suffix += " (approbation e-mail)"
+                suffix += "  ⏳ attend approbation e-mail"
+            else:
+                suffix += "  ⏳ attend ta réponse"
         if task["id"] in email_waiting:
             suffix += "  📧 attend un email"
         if task["id"] in sources_waiting:

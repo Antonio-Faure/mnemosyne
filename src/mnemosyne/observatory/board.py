@@ -257,16 +257,31 @@ def _request_summary(request: dict) -> dict:
     }
 
 
+def _has_agent_message(db: Database, task_id: int) -> bool:
+    """True when a message is waiting for an agent, not an operator/email marker.
+
+    Questions (`agent -> operator`) and e-mail wait markers (`agent -> email`)
+    are parked states of their own; counting them as ``Reprise`` would show a
+    spurious second wait on the board and in ``queue list``.
+    """
+    return any(
+        recipient not in ("operator", "email")
+        for recipient in db.pending_task_recipients(task_id)
+    )
+
+
 def _mission_waiting(db: Database, task: dict) -> tuple[list[dict], str | None]:
     waiting: list[dict] = []
     now = datetime.now(UTC)
+    if str(task.get("status") or "") != "running":
+        return waiting, None
     asks = db.pending_asks_for(int(task["id"]))
     if asks:
         waiting.append(_ask_waiting_item(asks[-1], now))
     email_wait = db.task_email_wait(int(task["id"]))
     if email_wait is not None:
         waiting.append(_email_wait_item(email_wait, now))
-    if db.task_message_count(int(task["id"])):
+    if _has_agent_message(db, int(task["id"])):
         waiting.append(
             {
                 "type": "message",
@@ -342,7 +357,7 @@ def _mission_resolutions(
         if status == "running" and (
             db.pending_asks_for(int(task_id))
             or db.pending_resolver_requests(int(task_id))
-            or db.task_message_count(int(task_id))
+            or _has_agent_message(db, int(task_id))
         ):
             status = "waiting"
         out.append(
@@ -458,9 +473,11 @@ def _resolver_card(
     ]
     waiting: list[dict] = []
     now = datetime.now(UTC)
-    asks = db.pending_asks_for(int(task["id"]))
-    if asks:
-        waiting.append(_ask_waiting_item(asks[-1], now))
+    status = str(task.get("status") or "")
+    if status == "running":
+        asks = db.pending_asks_for(int(task["id"]))
+        if asks:
+            waiting.append(_ask_waiting_item(asks[-1], now))
     if active_requests:
         detail_parts: list[str] = []
         pr_urls: list[str] = []
@@ -501,7 +518,7 @@ def _resolver_card(
             item["pr_state"] = pr_states[0] if pr_states else None
             item["badge"] = "PR en revue"
         waiting.append(item)
-    if db.task_message_count(int(task["id"])):
+    if status == "running" and _has_agent_message(db, int(task["id"])):
         waiting.append(
             {
                 "type": "message",
@@ -510,7 +527,6 @@ def _resolver_card(
             }
         )
 
-    status = str(task.get("status") or "")
     result = db.get_resolver_result(int(task["id"]))
     outcome = _resolver_outcome(result) if status == "done" else None
     if status == "failed":

@@ -677,7 +677,7 @@ class ResolverToolProvider(ToolProvider):
         `ask_operator` only registers the question and ends the turn. The
         operator's answer comes back as a mailbox message on the next
         activation; each answered validation question is tied to the image the
-        operator actually saw, exactly like the former synchronous tool. Only
+        operator actually saw, exactly like the former blocking tool. Only
         explicitly image-bound questions (`image_url`) produce a review: a
         general answer (e.g. about a source) must never validate a later
         illustration. The sync is idempotent (one review per ask_id).

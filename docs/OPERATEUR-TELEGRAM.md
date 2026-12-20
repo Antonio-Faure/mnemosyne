@@ -3,7 +3,9 @@
 > Validé le 2026-10-04 ; refonte 2026-12-19 : `ask_operator` **enregistre la
 > question et gare la tâche** sans tenir le worker. La réponse de l'opérateur
 > réveille la tâche au tick suivant. Le canal vit dans la **boîte de la
-> tâche**, jamais dans la file.
+> tâche**, jamais dans la file. L'approbation d'un brouillon d'e-mail passe par
+> son outil dédié **`request_email_approval`** (outil de fin), pas par
+> `ask_operator`.
 
 ## Quand déranger l'opérateur (politique)
 
@@ -21,10 +23,19 @@ journée ; chaque sollicitation doit être justifiée.
 4. **blocage humain** : captcha, vérification SMS/identité, signature,
    appel téléphonique.
 
-**Jamais pour :** envoyer un e-mail conforme à `docs/OUTREACH.md`, créer ou
-annuler une tâche, ouvrir une PR, lancer un test, choisir une source,
-réessayer une requête, demander une clé ou un compte (c'est le travail du
-navigateur), ou faire valider une action de routine.
+**Jamais pour :** créer ou annuler une tâche, ouvrir une PR, lancer un test,
+choisir une source, réessayer une requête, demander une clé ou un compte (c'est
+le travail du navigateur), ou faire valider une action de routine. Pour un
+brouillon d'e-mail, l'agent n'utilise pas `ask_operator` : il appelle
+`request_email_approval`, qui soumet le **brouillon exact** à validation.
+
+**Politique d'approbation e-mail (unique)** : tout e-mail **rédigé par un agent**
+et sortant vers une institution exige la validation de l'opérateur sur le
+brouillon exact (destinataire, Cc, objet, corps complet) via
+`request_email_approval` (`Valide — envoyer` / `Refuse`). Seuls les e-mails
+**transactionnels générés par un site** (code de vérification, confirmation
+d'inscription) sont exclus de cette validation : ils ne sont pas rédigés par
+l'agent.
 
 **Règle d'arbitrage :** en cas d'hésitation entre agir et demander, agis
 conformément aux règles écrites. Ne demande que si l'action est **irréversible
@@ -53,6 +64,42 @@ ET sort du cadre écrit**.
   réponse à la précédente. Les autres agents (bots séparés) gardent leur propre
   question affichée en parallèle.
 
+## Approbation d'e-mail (`request_email_approval`)
+
+Flux exact du navigateur :
+
+```text
+draft_email → request_email_approval (outil de fin) → begin_email_send
+→ envoi dans Gmail via Chrome → record_email_sent → wait_for_email (outil de fin)
+```
+
+- `draft_email(to, cc, subject, body)` crée l'unique brouillon actif et son
+  `message_hash` (hash du message complet canonique) ; aucun envoi. Modifier le
+  brouillon invalide toute approbation et ferme la question d'approbation
+  ouverte.
+- `request_email_approval(send_id)` est un **outil de fin** : la tâche est
+  garée, le worker est libre, et Telegram affiche le brouillon exact — **À, Cc,
+  Objet, Corps complet** — avec le hash et les options **`Valide — envoyer`** et
+  **`Refuse`**. L'agent ne rappelle jamais `finish` après cet outil.
+- Seule la réponse exacte `Valide — envoyer` sur le hash attendu approuve un
+  envoi encore `pending_approval` ; toute autre réponse est un refus. Un tap
+  tardif sur une question fermée est rejeté. Si le brouillon a changé, aucune
+  approbation n'est enregistrée.
+- La question n'a **aucun timeout** : elle reste garée jusqu'à la réponse
+  (`Telegram` ou `mnemosyne answer`) ou son annulation (`queue cancel-wait` /
+  `queue cancel`).
+- Après approbation, l'agent appelle `begin_email_send(send_id)` puis envoie le
+  brouillon exact dans Gmail via Chrome et atteste `record_email_sent`. En cas de
+  crash en `sending`, il vérifie d'abord l'onglet « Envoyés » de Gmail :
+  `record_email_sent` si le message y est, sinon `mark_email_send_failed`, puis
+  nouveau brouillon et nouvelle approbation — **jamais de renvoi aveugle**.
+- `wait_for_email(send_id=...)` est un **outil de fin** qui gare la tâche jusqu'à
+  la réponse par la veille IMAP. `timeout_s=0` (défaut) = aucun timeout ; un
+  `timeout_s > 0` réveille la tâche avec `[EMAIL WAIT #N TIMEOUT]`. L'attente et
+  `request_email_approval` refusent tôt si la veille ou l'identité unique
+  `identity.agent_email` ne sont pas prêtes ; à l'agent de faire le préflight
+  Gmail avant toute mission e-mail. Détail : `docs/EMAIL-WAIT.md`.
+
 ## Ordonnancement
 
 1. La tâche travaillée le plus récemment continue (sa session est chaude).
@@ -60,9 +107,9 @@ ET sort du cadre écrit**.
    (reprise après crash, réponse opérateur, `[SOURCES READY]`) reprennent, la
    plus ancienne d'abord.
 3. Sinon, la plus ancienne tâche **nouvelle** (FIFO).
-4. Les tâches **garées** — question opérateur ouverte, attente d'e-mail,
-   demande de source `open`/`pr_open` — sont sautées par `next_task()` : elles
-   ne consomment ni worker ni token, et la file avance.
+4. Les tâches **garées** — question opérateur ouverte, approbation e-mail en
+   attente, attente d'e-mail, demande de source `open`/`pr_open` — sont sautées
+   par `next_task()` : elles ne consomment ni worker ni token, et la file avance.
 5. **Une question opérateur ouverte prime sur un message système** : même si
    un `[SOURCES READY]` est en attente, la tâche reste garée jusqu'à la
    réponse, puis reprend avec les deux messages. Un redémarrage ne supprime ni
@@ -166,33 +213,46 @@ question.
 ## Commandes
 
 ```bash
-mnemosyne queue list                 # les tâches garées montrent « ⏳ attend ta réponse »
-mnemosyne answer <task_id> "texte"   # répondre sans Telegram (fallback CLI)
+mnemosyne queue list                 # ⏳ attend ta réponse, ⏳ attend approbation e-mail, 📧 attend un email
+mnemosyne answer <task_id> "texte"   # répondre à une question sans Telegram (fallback CLI)
+mnemosyne queue cancel-wait <task_id> [--reason "..."]  # annuler questions/attentes/envois actifs, garder la tâche running
+mnemosyne queue cancel <task_id>     # annuler la tâche et fermer proprement ses questions et attentes
 ```
 
-Le chien de garde alerte si une question attend depuis plus de 2 h.
+`answer` répond aux questions (`question` ou `email_approval`) ; pour une
+approbation d'e-mail, le texte exact `Valide — envoyer` approuve, toute autre
+réponse refuse. `cancel-wait` réveille la tâche par un message système sans
+l'annuler. Le chien de garde alerte si une question attend depuis plus de 2 h.
 
 ## Où c'est dans le code
 
-- `src/mnemosyne/operator/models.py` — schéma partagé de l'outil (`question`,
-  2-6 `options` label+description).
+- `src/mnemosyne/operator/models.py` — schéma partagé des outils (`question`,
+  2-6 `options` label+description ; options canoniques d'approbation e-mail
+  `Valide — envoyer` / `Refuse`, `wait_for_email`).
 - `src/mnemosyne/operator/telegram.py` — rendu des questions, **listener long
-  poll** (`listen_forever`, un `getUpdates` par bot), `register_ask`
-  (enregistrement sans attente, questions suivantes en file par agent), envoi
-  et routage des réponses (`handle_update` est testable sans réseau).
-- `src/mnemosyne/db.py` — table `operator_asks` + `next_task()` (tâches
-  garées sautées, reprise prioritaire) + budget fini de tentatives de
-  livraison (`delivery_failed` réveille la tâche).
+  poll** (`listen_forever`, un `getUpdates` par bot), `register_ask` et
+  `register_email_approval_ask` (enregistrement sans attente, questions suivantes
+  en file par agent), `deliver_operator_answer` atomique, envoi et routage des
+  réponses (`handle_update` est testable sans réseau).
+- `src/mnemosyne/email_store.py` — envoi e-mail durable, hash canonique,
+  approbation liée au hash, transitions `draft` → `pending_approval` →
+  `approved` → `sending` → `sent`/`bounced`/`failed`/`rejected`/`cancelled`.
+- `src/mnemosyne/mailwatch.py` — veille IMAP idempotente, identité unique
+  `identity.agent_email`, `wait_for_email`.
+- `src/mnemosyne/db.py` — tables `operator_asks`, `email_waits`, `email_sends`,
+  `email_deliveries` + `next_task()` (tâches garées sautées, reprise
+  prioritaire) + clôture des enfants de tâche.
 - `src/mnemosyne/agents/mailbox.py` — `operator` comme correspondant.
 - `src/mnemosyne/agents/supervisor.py` — injection de la réponse
   (`--- réponse de l'opérateur ---`), destinataires filtrés aux agents.
 - `src/mnemosyne/dev/tools.py` + `src/mnemosyne/agents/browser_agent.py` +
-  `src/mnemosyne/resolver/agent.py` — l'outil `ask_operator` (outil de fin
-  non bloquant) pour les trois agents.
+  `src/mnemosyne/resolver/agent.py` — outils de fin non bloquants
+  `ask_operator`, `request_email_approval`, `wait_for_email` (navigateur).
 - `agents/coder.md` / `agents/browser.md` / `agents/resolver.md` — les règles
-  de questionnement et le stationnement de la tâche.
+  de questionnement, le flux e-mail exact et le stationnement de la tâche.
 - `src/mnemosyne/heartbeat/scheduler.py` — démarrage du listener et réveil
   immédiat de la tâche répondue.
-- `src/mnemosyne/heartbeat/jobs.py` — ancien job `telegram`, désormais no-op
-  (drainage d'un job en file lors d'une mise à jour).
+- `src/mnemosyne/heartbeat/jobs.py` — job `email_watch` et ancien job
+  `telegram`, désormais no-op (drainage d'un job en file lors d'une mise à jour).
+- `src/mnemosyne/cli.py` — `queue list`, `answer`, `cancel`, `cancel-wait`.
 - `src/mnemosyne/monitor.py` — alerte « attend une réponse » (> 2 h).

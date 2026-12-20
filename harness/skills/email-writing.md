@@ -69,8 +69,16 @@ sans le déformer.
 
 ## Après l'envoi
 
-- Ferme la fenêtre de composition (aucun brouillon ne doit rester ouvert).
-- Vérifie « Messages envoyés ».
+- `record_email_sent(send_id, message_id=...)` atteste l'envoi ; ferme la
+  fenêtre de composition (aucun brouillon ne doit rester ouvert).
+- Vérifie « Envoyés » dans Gmail (destinataire, objet, pièces jointes).
+- Appelle `wait_for_email(send_id=...)` (**outil de fin**) pour attendre la
+  réponse ; `timeout_s=0` par défaut = aucun timeout. Sans timeout ni réponse,
+  la tâche reste garée jusqu'à la réponse ou l'annulation par l'opérateur.
+- En cas de crash/session interrompue en `sending` : jamais de renvoi aveugle ;
+  vérifie d'abord « Envoyés » dans Gmail, puis `record_email_sent` s'il y est,
+  sinon `mark_email_send_failed(send_id, reason=...)` avant un nouveau brouillon
+  et une nouvelle approbation.
 - Note la date, l'adresse et l'objet dans le journal de la source.
 - Surveille les rebonds : une adresse en 550 n'est **jamais** réutilisée ;
   cherche un autre canal vivant (formulaire, institution de tutelle).
@@ -78,8 +86,36 @@ sans le déformer.
   l'opérateur avec `ask_operator` ; ne réponds pas à sa place.
 
 
-## VALIDATION OBLIGATOIRE AVANT ENVOI
+## PRÉFLIGHT GMAIL ET FLUX D'ENVOI
 
-Aucun e-mail sortant ne part sans validation de l'opérateur. Présente le
-brouillon exact (destinataire, Cc, objet, corps, pièces jointes) via
-`ask_operator`, puis attends « Valide — envoyer ». Sans réponse : pas d'envoi.
+Avant toute mission e-mail, vérifie dans Chrome que le compte affiché dans
+Gmail est le compte unique **`identity.agent_email`** (`config/config.yaml`).
+Sinon, arrête-toi et signale le blocage : aucun brouillon, aucune approbation,
+aucune attente.
+
+Flux durable exact :
+
+1. `draft_email(to, cc, subject, body)` → `send_id` + `message_hash` ; aucun
+   envoi. Avec `send_id`, modifie le brouillon ; toute approbation précédente
+   est invalidée.
+2. `request_email_approval(send_id)` (**outil de fin**) → montre le brouillon
+   exact (À, Cc, Objet, Corps complet) et `message_hash` à l'opérateur, avec
+   **`Valide — envoyer`** / **`Refuse`**. La tâche est garée. N'utilise pas
+   `ask_operator` pour approuver un e-mail.
+3. Après `Valide — envoyer` exact sur le bon hash : `begin_email_send(send_id)`
+   → envoie immédiatement le brouillon exact dans Gmail via Chrome → vérifie
+   « Envoyés » → ferme la composition → `record_email_sent(send_id,
+   message_id=...)`.
+4. Crash ou session interrompue en `sending` : **jamais de renvoi aveugle**.
+   Vérifie « Envoyés » dans Gmail : présent → `record_email_sent` ; absent →
+   `mark_email_send_failed(send_id, reason=...)`, puis nouveau brouillon et
+   nouvelle approbation.
+5. `wait_for_email(send_id=...)` (**outil de fin**) → attend la réponse de
+   l'institution via la veille IMAP (ou critères `from_address`/`in_reply_to`).
+   `timeout_s=0` (défaut) = aucun timeout. Ne rappelle pas `finish` après
+   `request_email_approval` ni après `wait_for_email`.
+
+Sans réponse ou après `Refuse` : aucun envoi. Si le brouillon change, redis
+`request_email_approval`. Tout e-mail rédigé par un agent est soumis à cette
+validation du brouillon exact ; seuls les e-mails transactionnels générés par un
+site (code de vérification, confirmation d'inscription) en sont exclus.

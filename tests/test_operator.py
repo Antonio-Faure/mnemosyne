@@ -860,6 +860,65 @@ def test_double_handle_update_on_same_tap_does_not_double_answer(config):
         db.close()
 
 
+def test_queue_list_labels_question_email_approval_and_email_wait(
+    config, monkeypatch, capsys
+):
+    from mnemosyne.cli import main
+
+    db = Database(config.db_file())
+    try:
+        question = db.enqueue_task("browser", "question opérateur")
+        db.set_task_status(question, "running", agent="browser")
+        msg = db.post_message("browser", "operator", "Question ?", question)
+        db.create_ask(
+            "q-list",
+            question,
+            "browser",
+            "Question ?",
+            [{"label": "Oui"}],
+            message_id=msg,
+        )
+        approval = db.enqueue_task("browser", "approbation e-mail")
+        db.set_task_status(approval, "running", agent="browser")
+        msg = db.post_message("browser", "operator", "Approuver ?", approval)
+        db.create_ask(
+            "a-list",
+            approval,
+            "browser",
+            "Approuver ?",
+            [{"label": "Valide — envoyer"}, {"label": "Refuse"}],
+            message_id=msg,
+            kind="email_approval",
+            ref_type="email_send",
+            ref_id="5",
+            expected_hash="h",
+        )
+        waiting_email = db.enqueue_task("browser", "attente e-mail")
+        db.set_task_status(waiting_email, "running", agent="browser")
+        db.create_email_wait(
+            waiting_email,
+            "browser",
+            from_address="person@example.org",
+            reason="réponse institution",
+        )
+    finally:
+        db.close()
+
+    monkeypatch.setattr("mnemosyne.cli.get_config", lambda: config)
+    assert main(["queue", "list"]) == 0
+    output = capsys.readouterr().out
+    lines = output.splitlines()
+
+    def line_for(task_id: int) -> str:
+        return next(line for line in lines if line.startswith(f"#{task_id} "))
+
+    assert "⏳ attend ta réponse" in line_for(question)
+    approval_line = line_for(approval)
+    assert "⏳ attend approbation e-mail" in approval_line
+    assert "attend ta réponse" not in approval_line
+    assert "📧 attend un email" in line_for(waiting_email)
+
+
 def test_startup_migration_closes_terminal_task_landmarks_only(config):
     path = config.db_file()
     db = Database(path)

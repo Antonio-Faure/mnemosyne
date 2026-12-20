@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import imaplib
+import json
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from email.mime.multipart import MIMEMultipart
@@ -26,6 +27,7 @@ from mnemosyne.mailwatch import (
     resolve_credentials,
     watcher_ready,
 )
+from mnemosyne.observatory import events
 from mnemosyne.operator.models import WaitForEmailParams
 
 
@@ -350,6 +352,39 @@ def test_register_email_wait_parks_task_with_durable_fields(config, monkeypatch)
         assert wait["scan_since"] is not None
         scan = datetime.fromisoformat(wait["scan_since"])
         assert before - timedelta(hours=1, seconds=5) <= scan <= before
+    finally:
+        db.close()
+
+
+def test_register_email_wait_event_bounds_previews(config, monkeypatch):
+    _ready_config(config, monkeypatch)
+    db = _db(config)
+    task_id = _running_task(db)
+    mailbox = Mailbox(db)
+    try:
+        token = events.use_context(db, events.task_session_id(task_id), "browser")
+        try:
+            register_email_wait(
+                config,
+                db,
+                mailbox,
+                agent="browser",
+                task_id=task_id,
+                params=WaitForEmailParams(
+                    from_address="person@example.org",
+                    reason=("raison " + "SECRET_BODY " * 80),
+                ),
+                vault_get=None,
+            )
+        finally:
+            events.reset_context(token)
+        row = db._conn.execute(
+            "SELECT payload FROM events WHERE kind = 'email.wait'"
+        ).fetchone()
+        payload = json.loads(row["payload"])
+        assert len(payload["reason"]) <= 201
+        assert payload["reason"].endswith("…")
+        assert len(payload["reason"]) < len("raison " + "SECRET_BODY " * 80)
     finally:
         db.close()
 

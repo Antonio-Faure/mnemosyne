@@ -634,9 +634,9 @@ def deliver_match(
             payload={
                 "wait_id": wait["id"],
                 "send_id": wait.get("send_id"),
-                "from": sender,
-                "subject": subject,
-                "message_id": message_id,
+                "from": events.preview(sender, 320),
+                "subject": events.preview(subject, 200),
+                "message_id": events.preview(message_id, 320),
                 "uid": _uid_text(uid),
                 "uidvalidity": validity,
             },
@@ -959,11 +959,11 @@ def register_email_wait(
         {
             "wait_id": wait_id,
             "send_id": send_id,
-            "from": from_address,
-            "subject_contains": subject_contains,
-            "in_reply_to": in_reply_to,
+            "from": events.preview(from_address, 320),
+            "subject_contains": events.preview(subject_contains, 200),
+            "in_reply_to": events.preview(in_reply_to, 320),
             "timeout_s": timeout_s,
-            "reason": reason,
+            "reason": events.preview(reason, 200),
         },
     )
     return wait_id

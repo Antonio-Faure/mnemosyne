@@ -10,8 +10,12 @@ L'opérateur n'est **pas un valideur de routine**. Il n'est sollicité que pour 
 un doute réel sur la marche à suivre, un humain qui demande un contact humain,
 une décision de politique (licence, argent, éthique, données personnelles,
 accès non public), ou un blocage humain (captcha, vérification d'identité).
-Jamais pour envoyer un e-mail conforme, créer une tâche, ouvrir une PR, lancer
-un test ou faire valider une action de routine. Détail :
+Jamais pour créer une tâche, ouvrir une PR, lancer un test ou faire valider une
+action de routine. **Exception encadrée** : tout e-mail rédigé par un agent vers
+une institution exige la validation du **brouillon exact** via
+`request_email_approval` (`Valide — envoyer` / `Refuse`), pas une question
+libre ; seuls les e-mails transactionnels générés par un site (code de
+vérification, confirmation d'inscription) en sont exclus. Détail :
 `docs/OPERATEUR-TELEGRAM.md`.
 
 # Priorities
@@ -31,7 +35,7 @@ Runtime is a **deterministic heartbeat** (durable jobs) driving **three agents**
 - `src/mnemosyne/catalog/` — source registry + lifecycle states
 - `src/mnemosyne/connectors/` — connector contract (`base.py`)
 - `src/mnemosyne/sources/` — one connector per source (`iiif.py` = generic IIIF)
-- `src/mnemosyne/agents/` — supervisor + mailbox: `supervisor.py`, `browser_agent.py`, `warmup_schedule.py` (le rodage est une mission du navigateur)
+- `src/mnemosyne/agents/` — supervisor + mailbox: `supervisor.py`, `browser_agent.py`, `warmup_schedule.py` (le rodage est une mission du navigateur) ; `src/mnemosyne/email_store.py` (envois/approbations), `src/mnemosyne/mailwatch.py` (veille IMAP) ; `src/mnemosyne/operator/` (questions opérateur)
 - **Concurrence** : l'Atelier est **sérialisé** (une seule session codeur *ou* navigateur à la fois, bail `agency`). Le warmup a son propre worker navigateur (bail `warmup`) : il peut tourner **en parallèle d'un codeur**, mais jamais d'une session navigateur de l'Atelier. Le bail `browser` garantit qu'il n'y a jamais deux navigateurs.
 - `src/mnemosyne/dev/` — coder agent: `agent.py`, `tools.py`, `guard.py`, `git_ops.py`, `worktree.py`
 - `src/mnemosyne/resolver/` — resolver agent: une phrase → une image, questions à l'opérateur, demandes de sources
@@ -74,7 +78,7 @@ Dev: `pip install -e '.[dev]'` then `ruff check .` and `pytest`.
 - Chrome runs as **uid 1000 with its sandbox enabled**; never `--no-sandbox`. Exposed ports are **loopback only**; the agent's traffic must not transit Tailscale (`make egress`).
 - **Accès aux données** : Chrome tourne avec `--disable-blink-features=AutomationControlled` et `--test-type` pour ne pas être refusé par les filtres anti-robots. C'est un **contournement d'accès assumé**, pas une usurpation : pas de résolution de captcha, pas de proxy/miroir, pas de vol de session. Sans cet accès, le résolveur n'a pas de matière.
 - **Governor mandatory** for any rate-limited/sensitive action (HTTP, account creation, outbound email). On 403/429/captcha the whole system slows down.
-- **Transparent identity**: the agent always states who it is and links the repo — build it with `identity.disclosure()`, never by hand. Human-in-the-loop for anything irreversible. The **operator channel** is the mailbox's third correspondent: agents ASK with `ask_operator` (Telegram inline keyboards, one bot per agent), the operator answers inside the synchronous tool call and the agent continues — never pay, never subscribe (a paid access is abandoned). Telegram alerts stay outbound; see `docs/OPERATEUR-TELEGRAM.md`.
+- **Transparent identity**: the agent always states who it is and links the repo — build it with `identity.disclosure()`, never by hand. Human-in-the-loop for anything irreversible. The **operator channel** is the mailbox's third correspondent: agents ASK with `ask_operator` or `request_email_approval` (Telegram inline keyboards, one bot per agent); these are non-blocking finish tools that park the task, and the operator's answer wakes it on the next tick. An agent-authored outbound email requires approval of the exact draft via `request_email_approval` (`Valide — envoyer` / `Refuse`); only site-generated transactional emails (verification codes) are excluded. Never pay, never subscribe (a paid access is abandoned). Telegram alerts stay outbound; see `docs/OPERATEUR-TELEGRAM.md`.
 - **Provenance on every result** (source, page URL, license/rights, date).
 - **Bounded context**: agent turns are bounded Stirrup sessions (`agents.max_turns`), tool outputs are truncated, and turns go through the durable mailbox instead of replaying history. Stirrup requires an output ceiling — keep `agents.max_tokens` high (32k). Record `usage`.
 
@@ -82,7 +86,8 @@ Dev: `pip install -e '.[dev]'` then `ruff check .` and `pytest`.
 
 - Le **403 Gallica n'est pas un blocage d'IP** : `curl`/`httpx` sont refusés même depuis le téléphone ou une IP résidentielle. Un **vrai Chrome** passe. Ne pas perdre de temps avec Termux, microsocks ou un proxy résidentiel.
 - **Cause racine du 0 résultat (27/11)** : les connecteurs `gallica_agences_photos` et `gallica_estampes_affiches` filtraient sur des facettes `dc.type` inexistantes (`photographie`, `estampe`, `affiche`) → 0. La vraie valeur est **`image`** : « Citroën » + `image` = 609 résultats ; « André Citroën » = 66 ; « Citroën grève 1933 » = 8. Corrigé, avec détection de genre affiche/estampe côté texte.
-- Le résolveur réutilise la session du Chrome local : `src/mnemosyne/browser/cookies.py` ouvre l'hôte dans Chrome via CDP, lit `Network.getAllCookies`, garde les cookies du domaine et les rejoue avec le **même User-Agent**. Déclenché **uniquement sur 403**, jamais en préventif.
+- Le résolveur réutilise la session du Chrome local via **`src/mnemosyne/browser/session.py`** (seule propriétaire CDP, `cookies.py` supprimé) : sur un 403 d'un hôte autorisé, elle prend le verrou CDP partagé (échec propre si un navigateur travaille), ouvre l'hôte dans Chrome via CDP, lit `Network.getAllCookies`, garde les cookies du domaine et les rejoue avec le **même User-Agent**. Déclenché **uniquement sur 403**, jamais en préventif ; cache mémoire par hôte invalidé sur tout 403.
+- Chrome est supervisé par `docker/chrome-supervisor.sh` (relance automatique, verrous `Singleton*` nettoyés, log borné `/tmp/chrome.log`) ; toute activation navigateur vérifie CDP avant de démarrer (`session.cdp_ready()`).
 - Intégré dans `HttpClient.get` (SRU/API), `resolver/imagecheck.inspect_image` (IIIF) et `resolver/agent._fetch_page_text`. Le cache est par hôte : TTL ~15 min, échec mémorisé ~2 min.
 - Variables : `MNEMOSYNE_BROWSER_COOKIES=1` (défaut), `MNEMOSYNE_BROWSER_COOKIE_HOSTS=gallica.bnf.fr` (défaut), `MNEMOSYNE_BROWSER_COOKIE_TTL`, `MNEMOSYNE_CDP_URL=http://localhost:9222`. `websockets>=12` est une dépendance.
 - Aucun proxy, miroir, ré-hébergement ni URL fabriquée : l'URL officielle reste celle de l'institution.
@@ -101,11 +106,11 @@ Dev: `pip install -e '.[dev]'` then `ruff check .` and `pytest`.
 
 # Opérateur : une seule question ouverte par type d'agent
 
-- `ask_operator` est **synchrone** : l'agent attend la réponse dans le même tour.
-- **Maximum une question ouverte par agent** (`resolver`, `coder`, `browser`). Une deuxième tâche du même agent attend que la première soit répondue ; les autres agents (bots séparés) peuvent avoir chacun une question en parallèle. `operator/telegram.next_ask_to_send` applique la règle par agent, pas globalement.
-- Une question non répondue **bloque le worker** de cet agent : le résolveur est mono-worker, donc #514 bloque #505 et la file. Répondre débloque.
-- L'opérateur humain est le juge : ne jamais répondre à sa place pour une validation d'image, une licence, un e-mail sortant ou une décision de politique. Les e-mails sortants exigent la validation du brouillon exact.
-- Pas d'IMAP : `wait_for_email` est inutilisable ; vérifier Gmail manuellement.
+- `ask_operator` est un **outil de fin non bloquant** : il enregistre la question et **gare la tâche** ; la réponse de l'opérateur réveille la tâche au tick suivant (sans timeout).
+- **Max une question ouverte par agent** (`resolver`, `coder`, `browser`). Une deuxième tâche du même agent attend que la première soit répondue ; les autres agents (bots séparés) peuvent avoir chacun une question en parallèle. `operator/telegram.next_ask_to_send` applique la règle par agent, pas globalement. Les approbations d'e-mail (`kind="email_approval"`) comptent dans cette file et se répondent avec `Valide — envoyer`/`Refuse`.
+- Une question non répondue **bloque le worker** de cet agent : le résolveur est mono-worker, donc #514 bloque #505 et la file. Répondre débloque ; `mnemosyne queue cancel-wait <task_id>` annule questions/attentes sans annuler la tâche.
+- L'opérateur humain est le juge : ne jamais répondre à sa place pour une validation d'image, une licence, un e-mail sortant ou une décision de politique. Les e-mails sortants rédigés par un agent exigent la validation du brouillon exact via `request_email_approval` ; les seuls exclus sont les e-mails transactionnels générés par un site (code de vérification).
+- **Veille IMAP** : `wait_for_email` et `request_email_approval` sont des **outils de fin** (ne pas rappeler `finish` après) ; ils exigent `email.enabled`, hôte + identifiants IMAP, et `MNEMOSYNE_EMAIL_USER` (normalisé) == `identity.agent_email`. Le timeout de `wait_for_email` est optionnel (`timeout_s=0` = jamais). Une seule attente `pending` par tâche ; `queue cancel` ferme aussi questions/attentes/envois. Détail : `docs/EMAIL-WAIT.md`.
 
 # Résolveur : données vs sources, qualité
 
@@ -126,7 +131,7 @@ Dev: `pip install -e '.[dev]'` then `ruff check .` and `pytest`.
 - Préférence opérateur : **photo d'époque, sujet bien visible en grand**, pas de basse résolution, pas de CC BY-NC-ND, pas de bâtiment générique si ce n'est pas le sujet.
 - **Classement** : `resolver/ranking.py` privilégie maintenant l'année exacte et le type de document demandés, mais reste lexical + année ; le prior visuel/livres reste un défaut à corriger. Audit : `data/outbox/catalog-relevance-summary.md` (gitignoré), script `scripts/audit_catalog_relevance.py`.
 - **ANMT** ignore la requête (seeds curatés) → 218/218 candidats sans terme. **La Contemporaine** est aussi à seeds, mais un filtre de pertinence a été ajouté (26/11). **GBIF/Texas/NB** polluent les phrases françaises (homonymes « André », années). `gallica` générique renvoie livres/presse ; `gallica_agences_photos` est la source photo.
-- Audit outils : `scripts/audit_tool_pairs.py` + `data/outbox/tool-pairs-summary.md` ; faits marquants : `web_search` inexistant, `wait_for_email` désactivé, `request_source` doublons, `record_illustration` 403/URL≠asset/doublons, `grep`/`list_files` « invalid path: . ».
+- Audit outils : `scripts/audit_tool_pairs.py` + `data/outbox/tool-pairs-summary.md` ; faits marquants : `web_search` inexistant, `wait_for_email` anciennement outil ordinaire (désormais outil de fin), `request_source` doublons, `record_illustration` 403/URL≠asset/doublons, `grep`/`list_files` « invalid path: . ».
 
 # PRs, tests et merge (méthode 26/11/2026)
 
