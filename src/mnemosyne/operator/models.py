@@ -73,16 +73,25 @@ class AskOperatorParams(BaseModel):
 class WaitForEmailParams(BaseModel):
     """Criteria for parking the task until a matching email arrives.
 
-    At least one of ``from_address`` / ``in_reply_to`` is required. The watcher
-    reads the configured IMAP mailbox, matches new messages against these
-    criteria, and injects the email into the task mailbox.
+    At least one of ``send_id``, ``from_address`` or ``in_reply_to`` is
+    required (``subject_contains`` alone is too broad). With ``send_id`` the
+    watcher derives the recipient, subject and Message-ID from the sent email.
+    The watcher reads the configured IMAP mailbox, matches new messages
+    against these criteria, and injects the email into the task mailbox.
     """
 
+    send_id: int | None = Field(
+        default=None,
+        description=(
+            "Id of the sent email (statut sent) this wait expects a reply to; "
+            "the recipient, subject and Message-ID are derived from it."
+        ),
+    )
     from_address: str | None = Field(
         default=None,
         description=(
-            "Expected sender address (or substring of the From header), e.g. "
-            "the person or institution you emailed."
+            "Expected sender: an exact address (person@example.org) or a "
+            "domain suffix (@example.org). Substrings without '@' are refused."
         ),
     )
     subject_contains: str | None = Field(

@@ -3135,13 +3135,19 @@ class Database:
         timeout_s: int = 0,
         reason: str | None = None,
         marker_message_id: int | None = None,
+        send_id: int | None = None,
+        account: str | None = None,
+        scan_since: str | None = None,
+        last_checked_uid: int = 0,
+        commit: bool = True,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 """INSERT INTO email_waits
                    (task_id, agent, from_address, subject_contains, in_reply_to,
-                    timeout_s, reason, marker_message_id, status, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+                    timeout_s, reason, marker_message_id, status, send_id,
+                    account, scan_since, last_checked_uid, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)""",
                 (
                     task_id,
                     agent,
@@ -3151,11 +3157,74 @@ class Database:
                     int(timeout_s or 0),
                     (reason or "").strip() or None,
                     marker_message_id,
+                    int(send_id) if send_id is not None else None,
+                    (account or "").strip().lower() or None,
+                    (scan_since or "").strip() or None,
+                    int(last_checked_uid or 0),
                     utcnow_iso(),
                 ),
             )
-            self._conn.commit()
+            if commit:
+                self._conn.commit()
             return int(cur.lastrowid)
+
+    def create_email_wait_with_marker(
+        self,
+        task_id: int,
+        agent: str,
+        *,
+        marker_body: str,
+        from_address: str | None = None,
+        subject_contains: str | None = None,
+        in_reply_to: str | None = None,
+        timeout_s: int = 0,
+        reason: str | None = None,
+        send_id: int | None = None,
+        account: str | None = None,
+        scan_since: str | None = None,
+    ) -> tuple[int, int]:
+        """Create the marker message and the pending wait in one transaction."""
+        with self._lock:
+            try:
+                task_row = self._conn.execute(
+                    "SELECT status FROM tasks WHERE id = ?", (int(task_id),)
+                ).fetchone()
+                if task_row is None or str(task_row["status"]) in TASK_TERMINAL:
+                    raise ValueError(
+                        f"tâche #{task_id} terminale ou absente : attente refusée"
+                    )
+                pending = self._conn.execute(
+                    "SELECT 1 FROM email_waits WHERE task_id = ? AND status = 'pending' "
+                    "LIMIT 1",
+                    (int(task_id),),
+                ).fetchone()
+                if pending is not None:
+                    raise ValueError(
+                        "une attente email est déjà en cours pour cette tâche"
+                    )
+                marker_id = self.post_message(
+                    str(agent), "email", marker_body, int(task_id), commit=False
+                )
+                wait_id = self.create_email_wait(
+                    int(task_id),
+                    str(agent),
+                    from_address=from_address,
+                    subject_contains=subject_contains,
+                    in_reply_to=in_reply_to,
+                    timeout_s=timeout_s,
+                    reason=reason,
+                    marker_message_id=marker_id,
+                    send_id=send_id,
+                    account=account,
+                    scan_since=scan_since,
+                    last_checked_uid=0,
+                    commit=False,
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return wait_id, marker_id
 
     def pending_email_waits(self) -> list[dict]:
         with self._lock:
@@ -3171,6 +3240,14 @@ class Database:
                 "SELECT * FROM email_waits WHERE task_id = ? AND status = 'pending' "
                 "ORDER BY id DESC LIMIT 1",
                 (task_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def email_wait_for_send(self, send_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM email_waits WHERE send_id = ? ORDER BY id ASC LIMIT 1",
+                (int(send_id),),
             ).fetchone()
         return dict(row) if row else None
 
@@ -3196,44 +3273,310 @@ class Database:
     def task_waiting_on_email(self, task_id: int) -> bool:
         return self.task_email_wait(task_id) is not None
 
-    def match_email_wait(
-        self,
-        wait_id: int,
-        *,
-        uid: str | None = None,
-        from_address: str | None = None,
-        subject: str | None = None,
-        message_id: str | None = None,
-        note: str | None = None,
-    ) -> None:
+    def advance_email_wait_cursor(self, wait_id: int, uid: int) -> None:
         with self._lock:
             self._conn.execute(
                 """UPDATE email_waits
-                   SET status = 'matched', matched_at = ?, matched_uid = ?,
-                       matched_from = ?, matched_subject = ?, matched_message_id = ?,
-                       note = ?
-                   WHERE id = ?""",
-                (
-                    utcnow_iso(),
-                    uid,
-                    from_address,
-                    subject,
-                    message_id,
-                    note,
-                    wait_id,
-                ),
+                   SET last_checked_uid = CASE
+                       WHEN last_checked_uid < ? THEN ? ELSE last_checked_uid END
+                   WHERE id = ? AND status = 'pending'""",
+                (int(uid), int(uid), int(wait_id)),
             )
             self._conn.commit()
 
-    def timeout_email_wait(self, wait_id: int, note: str | None = None) -> None:
+    def reset_pending_email_wait_cursors(self) -> int:
         with self._lock:
-            self._conn.execute(
-                """UPDATE email_waits
-                   SET status = 'timed_out', matched_at = ?, note = ?
-                   WHERE id = ?""",
-                (utcnow_iso(), note, wait_id),
+            cur = self._conn.execute(
+                "UPDATE email_waits SET last_checked_uid = 0 "
+                "WHERE status = 'pending' AND last_checked_uid != 0"
             )
             self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def deliver_email_wait(
+        self,
+        wait_id: int,
+        *,
+        uidvalidity: str,
+        uid: str,
+        from_address: str | None = None,
+        subject: str | None = None,
+        message_id: str | None = None,
+        body: str,
+        note: str | None = None,
+    ) -> bool:
+        """Atomically prove delivery, wake the agent and close the wait matched."""
+        now = utcnow_iso()
+        uid_text = str(uid)
+        validity = str(uidvalidity)
+        mid = (str(message_id).strip() or None) if message_id is not None else None
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM email_waits WHERE id = ?", (int(wait_id),)
+                ).fetchone()
+                if row is None or str(row["status"]) != "pending":
+                    return False
+                existing = self._conn.execute(
+                    """SELECT 1 FROM email_deliveries
+                       WHERE wait_id = ?
+                         AND ((uidvalidity = ? AND uid = ?)
+                              OR (? IS NOT NULL AND message_id = ?))
+                       LIMIT 1""",
+                    (int(wait_id), validity, uid_text, mid, mid),
+                ).fetchone()
+                if existing is not None:
+                    return False
+                try:
+                    self._conn.execute(
+                        """INSERT INTO email_deliveries
+                           (wait_id, uidvalidity, uid, message_id, delivered_at)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (int(wait_id), validity, uid_text, mid, now),
+                    )
+                except sqlite3.IntegrityError:
+                    self._conn.rollback()
+                    return False
+                message_row_id = self.post_message(
+                    "email",
+                    str(row["agent"]),
+                    body,
+                    int(row["task_id"]),
+                    commit=False,
+                )
+                if row["marker_message_id"] is not None:
+                    self._conn.execute(
+                        """UPDATE messages
+                           SET status = 'handled', handled_at = ?, note = ?
+                           WHERE id = ? AND status = 'pending'""",
+                        (now, "email reçu", int(row["marker_message_id"])),
+                    )
+                uid_int: int | None = None
+                try:
+                    uid_int = int(uid_text)
+                except ValueError:
+                    uid_int = None
+                self._conn.execute(
+                    """UPDATE email_waits
+                       SET status = 'matched', matched_at = ?,
+                           matched_uidvalidity = ?, matched_uid = ?,
+                           matched_from = ?, matched_subject = ?,
+                           matched_message_id = ?, note = ?,
+                           last_checked_uid = CASE
+                               WHEN ? IS NOT NULL AND ? > last_checked_uid
+                               THEN ? ELSE last_checked_uid END
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        now,
+                        validity,
+                        uid_text,
+                        from_address,
+                        subject,
+                        message_id,
+                        note,
+                        uid_int,
+                        uid_int,
+                        uid_int,
+                        int(wait_id),
+                    ),
+                )
+                self._conn.commit()
+                return message_row_id > 0
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def timeout_email_wait(self, wait_id: int, note: str | None = None) -> bool:
+        """Atomically post the timeout notice, mark the marker handled and close."""
+        now = utcnow_iso()
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM email_waits WHERE id = ?", (int(wait_id),)
+                ).fetchone()
+                if row is None or str(row["status"]) != "pending":
+                    return False
+                timeout_s = int(row["timeout_s"] or 0)
+                self.post_message(
+                    "system",
+                    str(row["agent"]),
+                    (
+                        f"[EMAIL WAIT #{int(wait_id)} TIMEOUT]\n"
+                        f"Aucun email correspondant reçu après {timeout_s} s.\n"
+                        "La session est réactivée pour décider de la suite."
+                    ),
+                    int(row["task_id"]),
+                    commit=False,
+                )
+                if row["marker_message_id"] is not None:
+                    self._conn.execute(
+                        """UPDATE messages
+                           SET status = 'handled', handled_at = ?, note = ?
+                           WHERE id = ? AND status = 'pending'""",
+                        (now, "délai email expiré", int(row["marker_message_id"])),
+                    )
+                self._conn.execute(
+                    """UPDATE email_waits
+                       SET status = 'timed_out', timeout_at = ?,
+                           matched_at = ?, note = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        now,
+                        now,
+                        note if note is not None else row["note"],
+                        int(wait_id),
+                    ),
+                )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def cancel_email_wait(
+        self,
+        wait_id: int,
+        *,
+        reason: str | None = None,
+        closed_by: str = "operator",
+        note: str | None = None,
+    ) -> bool:
+        """Atomically cancel a pending wait and release its marker."""
+        now = utcnow_iso()
+        cleaned_reason = str(reason or "").strip() or "attente annulée"
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM email_waits WHERE id = ?", (int(wait_id),)
+                ).fetchone()
+                if row is None or str(row["status"]) != "pending":
+                    return False
+                self._conn.execute(
+                    """UPDATE email_waits
+                       SET status = 'cancelled', closed_by = ?, closed_at = ?,
+                           close_reason = ?, note = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        str(closed_by or "operator"),
+                        now,
+                        cleaned_reason,
+                        note if note is not None else cleaned_reason,
+                        int(wait_id),
+                    ),
+                )
+                if row["marker_message_id"] is not None:
+                    self._conn.execute(
+                        """UPDATE messages
+                           SET status = 'handled', handled_at = ?, note = ?
+                           WHERE id = ? AND status = 'pending'""",
+                        (
+                            now,
+                            f"attente e-mail fermée — {cleaned_reason}",
+                            int(row["marker_message_id"]),
+                        ),
+                    )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def deliver_email_bounce(
+        self,
+        wait_id: int,
+        send_id: int,
+        *,
+        info: Any = None,
+        uidvalidity: str | None = None,
+        uid: str | None = None,
+        message_id: str | None = None,
+        note: str | None = None,
+    ) -> bool:
+        """Atomically mark a linked send bounced, close wait failed and notify."""
+        if info is None:
+            info_text = None
+        elif isinstance(info, str):
+            info_text = info.strip()[:2000] or None
+        else:
+            info_text = json.dumps(
+                info, ensure_ascii=False, sort_keys=True, default=str
+            )[:2000]
+        now = utcnow_iso()
+        with self._lock:
+            try:
+                wait = self._conn.execute(
+                    "SELECT * FROM email_waits WHERE id = ?", (int(wait_id),)
+                ).fetchone()
+                if wait is None or str(wait["status"]) != "pending":
+                    return False
+                if wait["send_id"] is None or int(wait["send_id"]) != int(send_id):
+                    return False
+                send = self._conn.execute(
+                    "SELECT * FROM email_sends WHERE id = ?", (int(send_id),)
+                ).fetchone()
+                if send is None or str(send["status"]) != "sent":
+                    return False
+                if int(send["task_id"]) != int(wait["task_id"]):
+                    return False
+                cur = self._conn.execute(
+                    """UPDATE email_sends
+                       SET status = 'bounced', bounce_at = ?, bounce_info = ?,
+                           updated_at = ?
+                       WHERE id = ? AND status = 'sent'""",
+                    (now, info_text, now, int(send_id)),
+                )
+                if cur.rowcount != 1:
+                    self._conn.rollback()
+                    return False
+                summary = (note or info_text or "").strip().replace("\n", " ")[:300]
+                body = (
+                    "[EMAIL BOUNCE]\n"
+                    f"L'envoi e-mail #{int(send_id)} a rebondi "
+                    "(Notification de non-remise).\n"
+                    f"Attente e-mail #{int(wait_id)} fermée en échec.\n"
+                    "Vérifie l'onglet Gmail « Envoyés » avant toute nouvelle "
+                    "tentative d'envoi."
+                )
+                if summary:
+                    body += f"\nDétail : {summary}"
+                self.post_message(
+                    "system",
+                    str(wait["agent"]),
+                    body,
+                    int(wait["task_id"]),
+                    commit=False,
+                )
+                if wait["marker_message_id"] is not None:
+                    self._conn.execute(
+                        """UPDATE messages
+                           SET status = 'handled', handled_at = ?, note = ?
+                           WHERE id = ? AND status = 'pending'""",
+                        (now, "rebond e-mail", int(wait["marker_message_id"])),
+                    )
+                self._conn.execute(
+                    """UPDATE email_waits
+                       SET status = 'failed', closed_by = 'mailwatch',
+                           closed_at = ?, close_reason = 'bounce',
+                           matched_at = ?, matched_uidvalidity = ?,
+                           matched_uid = ?, matched_message_id = ?, note = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        now,
+                        now,
+                        str(uidvalidity).strip() if uidvalidity is not None else None,
+                        str(uid).strip() if uid is not None else None,
+                        (str(message_id).strip() or None)
+                        if message_id is not None
+                        else None,
+                        summary or "rebond e-mail",
+                        int(wait_id),
+                    ),
+                )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def delete_task_email_waits(self, task_id: int) -> int:
         with self._lock:

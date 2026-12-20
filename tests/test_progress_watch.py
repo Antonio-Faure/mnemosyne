@@ -141,7 +141,6 @@ async def test_every_browser_tool_goes_through_the_single_watch(config):
     )
     from mnemosyne.agents.mailbox import Mailbox
     from mnemosyne.db import Database
-    from mnemosyne.operator.models import WaitForEmailParams
 
     db = Database(config.db_file())
     provider = BrowserAgentToolProvider(config, Mailbox(db))
@@ -153,10 +152,10 @@ async def test_every_browser_tool_goes_through_the_single_watch(config):
         expected = {
             "browser", "list_helpers", "read_helper", "write_helper",
             "publish_helpers", "remember", "send_message",
-            "wait_for_email",
         }
         assert set(tools) == expected
         assert "ask_operator" not in tools
+        assert "wait_for_email" not in tools
         params = {
             "browser": BrowserCodeParams(code="pass"),
             "list_helpers": EmptyParams(),
@@ -165,7 +164,6 @@ async def test_every_browser_tool_goes_through_the_single_watch(config):
             "publish_helpers": PublishParams(summary="test"),
             "send_message": SendMessageParams(to="coder", body="hello"),
             "remember": RememberParams(key="pytest_probe", value="v"),
-            "wait_for_email": WaitForEmailParams(from_address="person@example.org"),
         }
         for name, p in params.items():
             await tools[name].executor(p)

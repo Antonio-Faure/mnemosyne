@@ -397,6 +397,45 @@ class BrowserAgentToolProvider(ToolProvider):
             executor=ask_exec,
         )
 
+    def wait_for_email_tool(self) -> Tool:
+        """Finish tool parking the task until a matching email arrives."""
+
+        async def wait_email_exec(p: WaitForEmailParams):
+            if self.task_id is None:
+                return _fail("aucune tâche ouverte : impossible d'attendre un email")
+            from mnemosyne.mailwatch import register_email_wait
+
+            try:
+                wait_id = register_email_wait(
+                    self.config,
+                    self._db,
+                    self.mailbox,
+                    agent="browser",
+                    task_id=self.task_id,
+                    params=p,
+                    vault_get=self.vault_get,
+                )
+            except ValueError as exc:
+                return _fail(str(exc))
+            except Exception as exc:  # noqa: BLE001 - never break the session
+                return _fail(f"attente email non enregistrée : {exc}")
+            return _ok(
+                f"attente email #{wait_id} enregistrée — arrête ton tour. "
+                "La session sera remise dans la file automatiquement quand un "
+                "email correspondant arrivera."
+            )
+
+        return Tool(
+            name="wait_for_email",
+            description=(
+                "Park this task until a matching email arrives (a sent email's "
+                "reply via send_id, or explicit sender/reply criteria). Ends "
+                "your turn; the session is re-queued automatically on receipt."
+            ),
+            parameters=WaitForEmailParams,
+            executor=wait_email_exec,
+        )
+
     async def __aenter__(self):
         return self._tools()
 
@@ -547,31 +586,6 @@ class BrowserAgentToolProvider(ToolProvider):
                 return _fail(f"vault write failed: {exc}")
             return _ok(f"stored '{p.key}' in the vault")
 
-        async def wait_email_exec(p: WaitForEmailParams):
-            if self.task_id is None:
-                return _fail("aucune tâche ouverte : impossible d'attendre un email")
-            from mnemosyne.mailwatch import register_email_wait
-
-            try:
-                wait_id = register_email_wait(
-                    self.config,
-                    self._db,
-                    self.mailbox,
-                    agent="browser",
-                    task_id=self.task_id,
-                    params=p,
-                    vault_get=self.vault_get,
-                )
-            except ValueError as exc:
-                return _fail(str(exc))
-            except Exception as exc:  # noqa: BLE001 - never break the session
-                return _fail(f"attente email non enregistrée : {exc}")
-            return _ok(
-                f"attente email #{wait_id} enregistrée — arrête ton tour. "
-                "La session sera remise dans la file automatiquement quand un "
-                "email correspondant arrivera."
-            )
-
         return [
             Tool(name="browser", description="Run Python against Chrome via browser-harness.",
                  parameters=BrowserCodeParams, executor=browser_exec),
@@ -587,11 +601,6 @@ class BrowserAgentToolProvider(ToolProvider):
                  parameters=RememberParams, executor=remember_exec),
             Tool(name="send_message", description="Message the coder agent.",
                  parameters=SendMessageParams, executor=send_exec),
-            Tool(name="wait_for_email",
-                 description=("Park this task until a matching email arrives (expected sender "
-                              "and/or reply to the message you sent). Ends your turn; the "
-                              "session is re-queued automatically on receipt."),
-                 parameters=WaitForEmailParams, executor=wait_email_exec),
         ]
 
 async def run_browser_agent(
@@ -617,7 +626,11 @@ async def run_browser_agent(
     )
     skills = _load_skills(provider.repo)
     source_finish = mission_finish_tools(config, mailbox.db, task_id)
-    finish_tools = [SIMPLE_FINISH_TOOL, provider.ask_operator_tool()]
+    finish_tools = [
+        SIMPLE_FINISH_TOOL,
+        provider.ask_operator_tool(),
+        provider.wait_for_email_tool(),
+    ]
     if source_finish is not None:
         finish_tools.extend(
             tool for tool in source_finish if tool.name != "finish"

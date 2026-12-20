@@ -22,6 +22,7 @@ from mnemosyne.email_store import (
     mark_send_bounced,
     mark_send_failed,
     record_sent,
+    send_for_wait,
     set_pending_approval,
 )
 from mnemosyne.observatory import events
@@ -729,5 +730,35 @@ def test_events_recorded_after_commit_without_body(config):
         assert "body" not in payload
         assert "Bonjour" not in json.dumps(payload)
         assert "person@example.org" not in json.dumps(payload)
+    finally:
+        db.close()
+
+
+def test_send_for_wait_requires_sent_send_of_same_task(config):
+    db = _db(config)
+    try:
+        task_id = _task(db)
+        other_task = _task(db, objective="autre mission")
+        send = _draft(db, task_id)
+        with pytest.raises(ValueError):
+            send_for_wait(db, 9999, task_id=task_id)
+        with pytest.raises(ValueError):
+            send_for_wait(db, send["id"], task_id=task_id)  # draft, not sent
+        with pytest.raises(ValueError):
+            send_for_wait(db, send["id"], task_id=other_task)  # wrong task
+        set_pending_approval(db, send["id"])
+        apply_approval(
+            db,
+            send["id"],
+            ask_id="ask-test",
+            expected_hash=send["message_hash"],
+            decision="valide",
+        )
+        with pytest.raises(ValueError):
+            send_for_wait(db, send["id"], task_id=task_id)  # approved, not sent
+        begin_send(db, send["id"])
+        record_sent(db, send["id"])
+        ready = send_for_wait(db, send["id"], task_id=task_id)
+        assert ready["id"] == send["id"] and ready["status"] == "sent"
     finally:
         db.close()

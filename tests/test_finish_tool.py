@@ -43,9 +43,11 @@ def test_browser_has_no_homemade_finish_tool(config):
         names = {t.name for t in provider._tools()}
         assert "task_done" not in names
         assert "ask_operator" not in names
+        assert "wait_for_email" not in names
         assert "finish_source" not in names
         assert not hasattr(provider, "finish_tool")
         assert provider.ask_operator_tool().name == "ask_operator"
+        assert provider.wait_for_email_tool().name == "wait_for_email"
     finally:
         db.close()
 
@@ -240,7 +242,11 @@ def test_browser_gets_finish_source_only_on_a_source_mission(config, monkeypatch
             )
         )
         tools = captured[-1]["finish_tool"]
-        assert [tool.name for tool in tools] == ["finish", "ask_operator"]
+        assert [tool.name for tool in tools] == [
+            "finish",
+            "ask_operator",
+            "wait_for_email",
+        ]
 
         asyncio.run(
             browser_agent.run_browser_agent(
@@ -251,9 +257,10 @@ def test_browser_gets_finish_source_only_on_a_source_mission(config, monkeypatch
         assert [tool.name for tool in tools] == [
             "finish",
             "ask_operator",
+            "wait_for_email",
             "finish_source",
         ]
-        assert tools[2].parameters is FinishSourceParams
+        assert tools[3].parameters is FinishSourceParams
     finally:
         db.close()
 

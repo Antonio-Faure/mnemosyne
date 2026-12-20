@@ -547,6 +547,30 @@ def get_send(db: Database, send_id: int) -> dict | None:
     return dict(row) if row else None
 
 
+def send_for_wait(
+    db: Database, send_id: int, *, task_id: int | None = None
+) -> dict:
+    """Validate that a send can be referenced by a new e-mail wait.
+
+    The send must exist, belong to ``task_id`` when given, and be ``sent``
+    (the agent cannot wait for a reply to a draft or an in-flight send).
+    Consumption by an existing wait is checked by the caller in the same
+    transaction.
+    """
+    send = get_send(db, send_id)
+    if send is None:
+        raise ValueError(f"envoi e-mail #{send_id} introuvable")
+    if task_id is not None and int(send["task_id"]) != int(task_id):
+        raise ValueError(
+            f"envoi e-mail #{send_id} n'appartient pas à la tâche #{task_id}"
+        )
+    if send["status"] != "sent":
+        raise ValueError(
+            f"envoi e-mail #{send_id} pas encore envoyé (statut {send['status']})"
+        )
+    return send
+
+
 def close_active_sends_for_task(
     db: Database,
     task_id: int,
