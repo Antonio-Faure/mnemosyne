@@ -11,8 +11,9 @@ Lis d’abord `AGENTS.md` (règles du dépôt) et le design/plan du chantier act
 
 1. **Recherche live d’images** — terminé, fusionné et poussé.
 2. **Dialogue Résolveur ↔ Atelier** — terminé, fusionné et poussé (`7ae9da6`).
-3. **Sessions navigateur/e-mail durables** — terminé, fusionné dans `main`
-   (`abc426a`, 1410 tests, `ruff` OK) ; non poussé au moment de la clôture.
+3. **Sessions navigateur/e-mail durables** — terminé, fusionné et poussé
+   (`abc426a`), points différés de la revue finale soldés (`61e16c4`,
+   1439 tests, `ruff` OK).
 
 Optionnel / hors ordre : ranking des images par modèle de décision dans la
 recherche publique (aujourd’hui purement lexical + date ; le modèle de décision
@@ -20,12 +21,14 @@ ne sert qu’au Résolveur sur les descriptions et au triage web).
 
 ## État courant (20/12/2026)
 
-- `main` est à `abc426a` (chantiers 1, 2 et 3), en avance sur `origin/main`
-  (non poussé).
-- Branche `browser-email-sessions` fusionnée en local puis supprimée ; worktree
+- `main` contient les chantiers 1, 2 et 3 ainsi que les points différés de la
+  revue finale (`61e16c4`), poussé sur `origin/main`.
+- Branche `browser-email-sessions` fusionnée puis supprimée ; worktree
   `/tmp/opencode/mnemosyne-browser-email` nettoyé.
-- Dernière suite complète sur `main` fusionné : **1410 tests passés**, `ruff`
-  OK. Pas de changement `web/` dans le chantier 3.
+- Dernière suite complète sur `main` : **1439 tests passés**, `ruff` OK. Pas de
+  changement `web/` dans le chantier 3.
+- Rétention mailbox : nettoyage explicite seulement (`delete_task_messages` /
+  `delete_task_email_waits`) ; pas de purge automatique (décision produit).
 - Le skill de reprise est la référence d’état ; ne pas rouvrir les décisions
   ci-dessous sans demande explicite.
 
@@ -89,8 +92,9 @@ Ce qui est en place :
 - Design : `docs/superpowers/specs/2026-12-20-browser-email-sessions-design.md`
 - Plan : `docs/superpowers/plans/2026-12-20-browser-email-sessions.md`
 
-Statut : fusionné dans `main` (`abc426a`), 1410 tests et `ruff` OK ; en avance
-locale sur `origin/main` (à pousser si demandé). Branche et worktree nettoyés.
+Statut : fusionné et poussé dans `main` (`abc426a`) ; points différés de la
+revue finale soldés (`61e16c4`, 1439 tests, `ruff` OK). Branche et worktree
+nettoyés.
 
 Périmètre :
 - sessions Chrome/CDP durables et supervisées, session unique
