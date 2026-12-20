@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from pathlib import Path
 
@@ -276,6 +277,162 @@ def test_pending_mailbox_message_is_waiting_not_running(config):
             if card["task_id"] == mission
         )
         assert mission_card["column"] == "waiting"
+    finally:
+        db.close()
+
+
+def test_operator_email_approval_wait_is_structured_without_email_body(config):
+    db = _db(config)
+    try:
+        mission = _mission(db, "source_x")
+        db.set_task_status(mission, "running", agent="browser")
+        # Deliberately put email content in the question: the board must not
+        # display it (nor parse free-text notes) for an email approval.
+        ask_marker = db.post_message(
+            "browser", "operator", "Approuver cet e-mail ?", mission
+        )
+        db.create_ask(
+            "approval-1",
+            mission,
+            "browser",
+            "Approuver cet e-mail ?\n\nCorps secret personne@example.org",
+            [{"label": "Valide — envoyer"}, {"label": "Refuse"}],
+            message_id=ask_marker,
+            kind="email_approval",
+            ref_type="email_send",
+            ref_id="12",
+            expected_hash="abc123",
+        )
+        wait_marker = db.post_message("browser", "email", "[EMAIL WAIT]", mission)
+        db.create_email_wait(
+            mission,
+            "browser",
+            from_address="personne@example.org",
+            subject_contains="secret-objet",
+            reason="attente accès " + ("x" * 180) + " SECRET_REPLY_BODY",
+            marker_message_id=wait_marker,
+        )
+        db._conn.execute(
+            "UPDATE operator_asks SET created_at = '2026-12-20T10:00:00+00:00' "
+            "WHERE id = 'approval-1'"
+        )
+        db._conn.commit()
+
+        card = next(
+            card
+            for card in build_board(db, "atelier")["cards"]
+            if card["task_id"] == mission
+        )
+        assert card["column"] == "waiting"
+        assert card["waiting_on"] == "operator"
+        # Operator/email markers are structured waits, not a spurious Reprise.
+        assert [item["type"] for item in card["waiting"]] == ["operator", "email"]
+        operator = next(item for item in card["waiting"] if item["type"] == "operator")
+        assert operator["kind"] == "email_approval"
+        assert operator["ask_id"] == "approval-1"
+        assert operator["status"] == "pending"
+        assert operator["approval"]["send_id"] == 12
+        assert "approbation" in operator["detail"].lower()
+        assert "secret" not in operator["detail"].lower()
+        assert "personne@example.org" not in operator["detail"]
+        assert isinstance(operator["age_s"], int) and operator["age_s"] >= 0
+
+        email_item = next(item for item in card["waiting"] if item["type"] == "email")
+        assert email_item["kind"] == "email_wait"
+        assert email_item["wait_id"] is not None
+        assert email_item["status"] == "pending"
+        assert isinstance(email_item["age_s"], int) and email_item["age_s"] >= 0
+        assert email_item["created_at"]
+        assert "attente accès" in email_item["detail"]
+        assert len(email_item["detail"]) <= 140
+
+        serialized = json.dumps(card, ensure_ascii=False)
+        assert "personne@example.org" not in serialized
+        assert "person@example.org" not in serialized
+        assert "secret-objet" not in serialized
+        assert "SECRET_REPLY_BODY" not in serialized
+        assert "Corps secret" not in serialized
+    finally:
+        db.close()
+
+
+def test_cancelled_task_hides_pending_waits_on_board(config):
+    db = _db(config)
+    try:
+        mission = _mission(db, "source_x")
+        db.set_task_status(mission, "running", agent="browser")
+        db.create_ask(
+            "approval-cancel",
+            mission,
+            "browser",
+            "Approuver cet e-mail ?",
+            [{"label": "Valide — envoyer"}, {"label": "Refuse"}],
+            kind="email_approval",
+            ref_type="email_send",
+            ref_id="7",
+            expected_hash="hash",
+        )
+        db.create_email_wait(
+            mission,
+            "browser",
+            from_address="person@example.org",
+            subject_contains="accès",
+            reason="attente accès",
+        )
+        db.set_task_status(mission, "cancelled", agent="browser")
+
+        card = next(
+            card
+            for card in build_board(db, "atelier")["cards"]
+            if card["task_id"] == mission
+        )
+        assert card["status"] == "cancelled"
+        assert card["column"] == "failed"
+        assert card["waiting"] == []
+        assert card["waiting_on"] is None
+        assert card["outcome"] == "cancelled"
+    finally:
+        db.close()
+
+
+def test_terminal_task_never_displays_stale_pending_waits(config):
+    """The board is a read-only projection: legacy/orphan children don't count."""
+    db = _db(config)
+    try:
+        mission = _mission(db, "source_stale")
+        db.set_task_status(mission, "running", agent="browser")
+        db.create_ask(
+            "approval-stale",
+            mission,
+            "browser",
+            "Approuver ?",
+            [{"label": "Valide — envoyer"}, {"label": "Refuse"}],
+            kind="email_approval",
+            ref_type="email_send",
+            ref_id="8",
+            expected_hash="hash",
+        )
+        db.create_email_wait(
+            mission,
+            "browser",
+            from_address="person@example.org",
+            reason="attente",
+        )
+        # Simulate a legacy/inconsistent row left after cancellation without
+        # going through the normal child-closing transition.
+        db._conn.execute(
+            "UPDATE tasks SET status = 'cancelled' WHERE id = ?", (mission,)
+        )
+        db._conn.commit()
+
+        card = next(
+            card
+            for card in build_board(db, "atelier")["cards"]
+            if card["task_id"] == mission
+        )
+        assert card["status"] == "cancelled"
+        assert card["waiting"] == []
+        assert card["waiting_on"] is None
     finally:
         db.close()
 

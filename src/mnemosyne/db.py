@@ -123,6 +123,13 @@ CREATE TABLE IF NOT EXISTS operator_asks (
     delivery_attempts INTEGER NOT NULL DEFAULT 0,
     delivery_error TEXT,
     delivery_next_at TEXT,
+    kind          TEXT NOT NULL DEFAULT 'question',
+    ref_type      TEXT,
+    ref_id        TEXT,
+    expected_hash TEXT,
+    closed_at     TEXT,
+    close_reason  TEXT,
+    closed_by     TEXT,
     created_at    TEXT NOT NULL,
     answered_at   TEXT
 );
@@ -139,16 +146,74 @@ CREATE TABLE IF NOT EXISTS email_waits (
     reason            TEXT,
     marker_message_id INTEGER,
     status            TEXT NOT NULL DEFAULT 'pending',
-    created_at        TEXT NOT NULL,
-    matched_at        TEXT,
+    send_id           INTEGER,
+    account           TEXT,
+    scan_since        TEXT,
+    last_checked_uid  INTEGER NOT NULL DEFAULT 0,
+    matched_uidvalidity TEXT,
     matched_uid       TEXT,
     matched_from      TEXT,
     matched_subject   TEXT,
     matched_message_id TEXT,
-    note              TEXT
+    matched_at        TEXT,
+    timeout_at        TEXT,
+    closed_by         TEXT,
+    closed_at         TEXT,
+    close_reason      TEXT,
+    note              TEXT,
+    created_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_email_waits_status
     ON email_waits(status, task_id);
+
+-- Durable outgoing email draft: one active send per task (partial unique index).
+CREATE TABLE IF NOT EXISTS email_sends (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id           INTEGER NOT NULL,
+    agent             TEXT NOT NULL,
+    account           TEXT NOT NULL,
+    to_addresses      TEXT NOT NULL,
+    cc_addresses      TEXT NOT NULL DEFAULT '[]',
+    subject           TEXT NOT NULL,
+    body              TEXT NOT NULL,
+    message_hash      TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'draft',
+    approval_ask_id   TEXT,
+    approved_at       TEXT,
+    approved_hash     TEXT,
+    send_started_at   TEXT,
+    message_id        TEXT,
+    sent_at           TEXT,
+    bounce_at         TEXT,
+    bounce_info       TEXT,
+    failure_reason    TEXT,
+    closed_at         TEXT,
+    closed_by         TEXT,
+    close_reason      TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_email_sends_task
+    ON email_sends(task_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_sends_active_unique
+    ON email_sends(task_id)
+    WHERE status IN ('draft', 'pending_approval', 'approved', 'sending');
+
+-- Idempotence keys for email wait delivery: one row per (wait, UIDVALIDITY, UID)
+-- and one per (wait, Message-ID) when known.
+CREATE TABLE IF NOT EXISTS email_deliveries (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    wait_id      INTEGER NOT NULL,
+    uidvalidity  TEXT NOT NULL,
+    uid          TEXT NOT NULL,
+    message_id   TEXT,
+    delivered_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_uid_unique
+    ON email_deliveries(wait_id, uidvalidity, uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_message_unique
+    ON email_deliveries(wait_id, message_id)
+    WHERE message_id IS NOT NULL;
 
 -- Observatory: the sidebar lists sessions (one queue task OR one job run);
 -- agent activations/handoffs are EVENTS inside a session, never sessions.
@@ -512,6 +577,24 @@ class Database:
                 "delivery_attempts": "INTEGER NOT NULL DEFAULT 0",
                 "delivery_error": "TEXT",
                 "delivery_next_at": "TEXT",
+                "kind": "TEXT NOT NULL DEFAULT 'question'",
+                "ref_type": "TEXT",
+                "ref_id": "TEXT",
+                "expected_hash": "TEXT",
+                "closed_at": "TEXT",
+                "close_reason": "TEXT",
+                "closed_by": "TEXT",
+            },
+            "email_waits": {
+                "send_id": "INTEGER",
+                "account": "TEXT",
+                "scan_since": "TEXT",
+                "last_checked_uid": "INTEGER NOT NULL DEFAULT 0",
+                "matched_uidvalidity": "TEXT",
+                "timeout_at": "TEXT",
+                "closed_by": "TEXT",
+                "closed_at": "TEXT",
+                "close_reason": "TEXT",
             },
             "resolver_reviews": {"asset_id": "TEXT", "image_url": "TEXT"},
             "resolver_illustrations": {"image_hash": "TEXT"},
@@ -563,9 +646,379 @@ class Database:
             "ON tasks(source_id) "
             "WHERE source_id IS NOT NULL AND status IN ('pending', 'running')"
         )
+        # email waits / operator asks indexes depend on migrated columns
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_email_waits_send ON email_waits(send_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_operator_asks_task "
+            "ON operator_asks(task_id, status)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_operator_asks_ref "
+            "ON operator_asks(kind, ref_type, ref_id)"
+        )
+        self._migrate_email_deliveries_not_null()
+        self._migrate_task_children_v1()
+        self._migrate_email_wait_legacy_v1()
         # messages rebuilt by the task model: the old claim columns are dropped
         # from the schema; leave them in place (SQLite cannot easily drop), they
         # are simply never written again.
+
+    def _migrate_email_deliveries_not_null(self) -> None:
+        """Rebuild an early email_deliveries table with nullable idempotence keys.
+
+        The table was introduced with this email model; an early build created
+        ``uidvalidity``/``uid`` nullable, which lets NULL rows bypass the unique
+        ``(wait_id, uidvalidity, uid)`` index.  New tables already carry NOT
+        NULL; this rebuild is only for databases that opened with that early
+        draft and preserves any rows with placeholder keys.
+        """
+        exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'email_deliveries'"
+        ).fetchone()
+        if exists is None:
+            return
+        cols = {
+            row["name"]: row
+            for row in self._conn.execute("PRAGMA table_info(email_deliveries)")
+        }
+        assert "uidvalidity" in cols and "uid" in cols
+        if cols["uidvalidity"]["notnull"] and cols["uid"]["notnull"]:
+            return
+        self._conn.execute(
+            "ALTER TABLE email_deliveries RENAME TO email_deliveries_legacy"
+        )
+        self._conn.execute("DROP INDEX IF EXISTS idx_email_deliveries_uid_unique")
+        self._conn.execute(
+            "DROP INDEX IF EXISTS idx_email_deliveries_message_unique"
+        )
+        self._conn.execute(
+            """CREATE TABLE email_deliveries (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                wait_id      INTEGER NOT NULL,
+                uidvalidity  TEXT NOT NULL,
+                uid          TEXT NOT NULL,
+                message_id   TEXT,
+                delivered_at TEXT NOT NULL
+            )"""
+        )
+        self._conn.execute(
+            """INSERT INTO email_deliveries
+               (id, wait_id, uidvalidity, uid, message_id, delivered_at)
+               SELECT id, wait_id,
+                      COALESCE(uidvalidity, 'legacy'),
+                      COALESCE(uid, 'legacy-' || id),
+                      message_id, delivered_at
+               FROM email_deliveries_legacy"""
+        )
+        self._conn.execute("DROP TABLE email_deliveries_legacy")
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_uid_unique "
+            "ON email_deliveries(wait_id, uidvalidity, uid)"
+        )
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_message_unique "
+            "ON email_deliveries(wait_id, message_id) "
+            "WHERE message_id IS NOT NULL"
+        )
+
+    def _migrate_task_children_v1(self) -> None:
+        """Close orphan/terminal task children once (marker ``task_children_v1``).
+
+        Questions, email waits and active sends whose task is missing or
+        terminal are closed with proof and their markers handled.  Children of
+        a running/pending task stay untouched, as do already-closed rows.
+        """
+        marker = self._conn.execute(
+            "SELECT value FROM kv WHERE key = 'task_children_v1'"
+        ).fetchone()
+        if marker is not None:
+            return
+        now = utcnow_iso()
+        placeholders = ",".join("?" for _ in TASK_TERMINAL)
+        task_ids: set[int] = set()
+        queries = (
+            """SELECT DISTINCT a.task_id FROM operator_asks a
+               LEFT JOIN tasks t ON t.id = a.task_id
+               WHERE a.status = 'pending'
+                 AND (t.id IS NULL OR t.status IN ({ph}))""",
+            """SELECT DISTINCT w.task_id FROM email_waits w
+               LEFT JOIN tasks t ON t.id = w.task_id
+               WHERE w.status = 'pending'
+                 AND (t.id IS NULL OR t.status IN ({ph}))""",
+            """SELECT DISTINCT s.task_id FROM email_sends s
+               LEFT JOIN tasks t ON t.id = s.task_id
+               WHERE s.status IN
+                     ('draft', 'pending_approval', 'approved', 'sending')
+                 AND (t.id IS NULL OR t.status IN ({ph}))""",
+        )
+        for query in queries:
+            rows = self._conn.execute(
+                query.format(ph=placeholders), tuple(TASK_TERMINAL)
+            ).fetchall()
+            task_ids.update(int(row["task_id"]) for row in rows)
+        reason = "migration task_children_v1 : tâche terminale ou absente"
+        for task_id in sorted(task_ids):
+            self._close_children_locked(
+                task_id,
+                reason=reason,
+                kinds=("ask", "wait", "send"),
+                closed_by="task",
+                now=now,
+            )
+        self._conn.execute(
+            "INSERT OR REPLACE INTO kv (key, value) VALUES ('task_children_v1', ?)",
+            (json.dumps(now),),
+        )
+
+    def _migrate_email_wait_legacy_v1(self) -> None:
+        """Normalize pending legacy waits with a bare-substring sender once.
+
+        Old waits could store a sender substring (no ``@``) that no longer
+        matches anything.  When another usable criterion (``in_reply_to`` or
+        ``send_id``) exists, clear only the invalid ``from_address``.  Otherwise
+        cancel the wait with proof, mark its marker handled and post a system
+        wake message so the task cannot stay parked forever.  Marker
+        ``email_wait_legacy_v1`` in ``kv`` makes this idempotent.
+        """
+        marker = self._conn.execute(
+            "SELECT value FROM kv WHERE key = 'email_wait_legacy_v1'"
+        ).fetchone()
+        if marker is not None:
+            return
+        rows = self._conn.execute(
+            """SELECT * FROM email_waits
+               WHERE status = 'pending'
+                 AND from_address IS NOT NULL
+                 AND TRIM(from_address) != ''
+                 AND INSTR(from_address, '@') = 0
+               ORDER BY id ASC"""
+        ).fetchall()
+        now = utcnow_iso()
+        cleared_note = (
+            "migration email_wait_legacy_v1 : critère from_address legacy "
+            "effacé (adresse sans @)"
+        )
+        cancelled_reason = (
+            "migration email_wait_legacy_v1 : critère expéditeur legacy "
+            "invalide (sans @) et aucun autre critère valide"
+        )
+        for row in rows:
+            task = self._conn.execute(
+                "SELECT status FROM tasks WHERE id = ?", (int(row["task_id"]),)
+            ).fetchone()
+            active_task = task is not None and str(task["status"]) not in TASK_TERMINAL
+            other_valid = bool(str(row["in_reply_to"] or "").strip()) or (
+                row["send_id"] is not None
+            )
+            if other_valid and active_task:
+                note = (
+                    f"{row['note']} — {cleared_note}"
+                    if row["note"]
+                    else cleared_note
+                )
+                self._conn.execute(
+                    """UPDATE email_waits
+                       SET from_address = NULL, note = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (note, int(row["id"])),
+                )
+                continue
+            self._conn.execute(
+                """UPDATE email_waits
+                   SET status = 'cancelled', closed_by = 'mailwatch',
+                       closed_at = ?, close_reason = ?, note = ?
+                   WHERE id = ? AND status = 'pending'""",
+                (
+                    now,
+                    cancelled_reason,
+                    f"{row['from_address']!r} : {cancelled_reason}",
+                    int(row["id"]),
+                ),
+            )
+            if row["marker_message_id"] is not None:
+                self._conn.execute(
+                    """UPDATE messages
+                       SET status = 'handled', handled_at = ?, note = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        now,
+                        "attente e-mail fermée — migration email_wait_legacy_v1",
+                        int(row["marker_message_id"]),
+                    ),
+                )
+            if active_task:
+                self._conn.execute(
+                    """INSERT INTO messages
+                       (task_id, sender, recipient, body, status, created_at)
+                       VALUES (?, 'system', ?, ?, 'pending', ?)""",
+                    (
+                        int(row["task_id"]),
+                        str(row["agent"]),
+                        (
+                            f"[EMAIL WAIT #{int(row['id'])} CLOSED]\n"
+                            "L'attente e-mail legacy a été fermée par migration : "
+                            f"critère expéditeur invalide ({row['from_address']!r}, "
+                            "adresse complète ou @domaine requis) et aucun autre "
+                            "critère valide (ni send_id ni in_reply_to).\n"
+                            "La tâche est réactivée : relance wait_for_email avec "
+                            "un critère valide ou poursuis sans attendre."
+                        ),
+                        now,
+                    ),
+                )
+        self._conn.execute(
+            "INSERT OR REPLACE INTO kv (key, value) VALUES ('email_wait_legacy_v1', ?)",
+            (json.dumps(now),),
+        )
+
+    def _close_children_locked(
+        self,
+        task_id: int,
+        *,
+        reason: str,
+        kinds: tuple[str, ...],
+        closed_by: str,
+        now: str,
+        include_sending: bool = True,
+    ) -> tuple[dict[str, int], list[dict[str, Any]]]:
+        """Close task children inside the caller's transaction (lock held).
+
+        ``include_sending`` is True for terminal-task closure/migration (the
+        task can never verify Gmail Sent again; the row is closed with proof and
+        unblocks `begin_send`) and False for `close_wait_children` on a running
+        task (the agent must check Gmail ``Envoyés`` before any resend).
+        """
+        counts = {"asks": 0, "waits": 0, "sends": 0, "markers": 0}
+        closed_asks: list[dict[str, Any]] = []
+        cleaned_reason = str(reason or "").strip() or "fermeture tâche"
+        if "ask" in kinds:
+            rows = self._conn.execute(
+                """SELECT id, agent, kind, ref_type, ref_id, message_id
+                   FROM operator_asks
+                   WHERE task_id = ? AND status = 'pending'
+                   ORDER BY created_at ASC, id ASC""",
+                (int(task_id),),
+            ).fetchall()
+            for row in rows:
+                cur = self._conn.execute(
+                    """UPDATE operator_asks
+                       SET status = 'cancelled', closed_at = ?, closed_by = ?,
+                           close_reason = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (now, closed_by, cleaned_reason, row["id"]),
+                )
+                if cur.rowcount:
+                    counts["asks"] += 1
+                    closed_asks.append(dict(row))
+                marker_id = row["message_id"]
+                if marker_id is not None:
+                    mark = self._conn.execute(
+                        """UPDATE messages
+                           SET status = 'handled', handled_at = ?, note = ?
+                           WHERE id = ? AND status = 'pending'""",
+                        (
+                            now,
+                            f"question fermée — {cleaned_reason}",
+                            int(marker_id),
+                        ),
+                    )
+                    counts["markers"] += int(mark.rowcount or 0)
+        if "wait" in kinds:
+            rows = self._conn.execute(
+                """SELECT id, marker_message_id FROM email_waits
+                   WHERE task_id = ? AND status = 'pending' ORDER BY id ASC""",
+                (int(task_id),),
+            ).fetchall()
+            for row in rows:
+                cur = self._conn.execute(
+                    """UPDATE email_waits
+                       SET status = 'cancelled', closed_by = ?, closed_at = ?,
+                           close_reason = ?, note = COALESCE(note, ?)
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        closed_by,
+                        now,
+                        cleaned_reason,
+                        cleaned_reason,
+                        int(row["id"]),
+                    ),
+                )
+                if cur.rowcount:
+                    counts["waits"] += 1
+                marker_id = row["marker_message_id"]
+                if marker_id is not None:
+                    mark = self._conn.execute(
+                        """UPDATE messages
+                           SET status = 'handled', handled_at = ?, note = ?
+                           WHERE id = ? AND status = 'pending'""",
+                        (
+                            now,
+                            f"attente e-mail fermée — {cleaned_reason}",
+                            int(marker_id),
+                        ),
+                    )
+                    counts["markers"] += int(mark.rowcount or 0)
+        if "send" in kinds:
+            statuses = ["draft", "pending_approval", "approved"]
+            if include_sending:
+                statuses.append("sending")
+            placeholders = ",".join("?" for _ in statuses)
+            cur = self._conn.execute(
+                f"""UPDATE email_sends
+                    SET status = 'cancelled', closed_at = ?, closed_by = ?,
+                        close_reason = ?, updated_at = ?
+                    WHERE task_id = ? AND status IN ({placeholders})
+                      AND status != 'sending'""",
+                (now, closed_by, cleaned_reason, now, int(task_id), *statuses),
+            )
+            counts["sends"] += int(cur.rowcount or 0)
+            if include_sending:
+                # A terminal/missing task can never check Gmail Sent again:
+                # close the row with explicit proof so it cannot block every
+                # future `begin_send` system-wide, while preserving evidence
+                # that Gmail Sent must be checked before any resend.
+                sending_reason = (
+                    f"{cleaned_reason} — envoi en cours interrompu : vérifier "
+                    "Gmail « Envoyés » avant tout nouvel envoi"
+                )
+                cur = self._conn.execute(
+                    """UPDATE email_sends
+                       SET status = 'cancelled', closed_at = ?, closed_by = ?,
+                           close_reason = ?, updated_at = ?
+                       WHERE task_id = ? AND status = 'sending'""",
+                    (now, closed_by, sending_reason, now, int(task_id)),
+                )
+                counts["sends"] += int(cur.rowcount or 0)
+        return counts, closed_asks
+
+    def _emit_ask_closed(
+        self, task_id: int, closed_asks: list[dict[str, Any]], *, reason: str, via: str
+    ) -> None:
+        if not closed_asks:
+            return
+        from mnemosyne.observatory import events
+
+        for ask in closed_asks:
+            events.record_for(
+                self,
+                f"task:{int(task_id)}",
+                "ask.closed",
+                {
+                    "ask_id": ask["id"],
+                    "task_id": int(task_id),
+                    "agent": ask.get("agent"),
+                    "kind": ask.get("kind"),
+                    "status": "cancelled",
+                    "reason": reason,
+                    "closed_by": via,
+                    "ref_type": ask.get("ref_type"),
+                    "ref_id": ask.get("ref_id"),
+                },
+                actor=via,
+            )
 
     def _catalog_available_sources(self) -> set[str]:
         """Ids/aliases available in the persisted catalog (enabled, unflagged)."""
@@ -2082,6 +2535,12 @@ class Database:
         orchestrator link (never both).
         """
         now = utcnow_iso()
+        closed_asks: list[dict[str, Any]] = []
+        close_reason = f"tâche {status}"
+        if note:
+            detail = " ".join(str(note).split())[:300]
+            if detail:
+                close_reason = f"{close_reason} : {detail}"
         with self._lock:
             row = self._conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
             previous = row["status"] if row else None
@@ -2100,6 +2559,14 @@ class Database:
             self._conn.execute(
                 f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?", params
             )
+            if status in TASK_TERMINAL:
+                _, closed_asks = self._close_children_locked(
+                    task_id,
+                    reason=close_reason,
+                    kinds=("ask", "wait", "send"),
+                    closed_by="task",
+                    now=now,
+                )
             if previous is not None and previous != status:
                 session_id = f"task:{task_id}"
                 fields = ["status = ?", "updated_at = ?"]
@@ -2128,6 +2595,123 @@ class Database:
                     ),
                 )
             self._conn.commit()
+        if closed_asks:
+            self._emit_ask_closed(
+                task_id, closed_asks, reason=close_reason, via="task"
+            )
+
+    def close_task_children(
+        self,
+        task_id: int,
+        *,
+        reason: str,
+        kinds: tuple[str, ...] = ("ask", "wait", "send"),
+        closed_by: str = "task",
+    ) -> dict[str, int]:
+        """Close a task's pending questions, waits and active sends in one tx.
+
+        Proof rows are kept (status/reason/closed_by/closing date) and marker
+        messages are marked handled; already sent/failed history is untouched.
+        Terminal closure also closes a `sending` send (with proof that Gmail
+        ``Envoyés`` must be checked before any resend) so an orphan cannot block
+        `begin_send` system-wide.
+        """
+        valid = {"ask", "wait", "send"}
+        unknown = set(kinds) - valid
+        if unknown:
+            raise ValueError(f"types d'enfants inconnus : {sorted(unknown)}")
+        now = utcnow_iso()
+        cleaned_reason = str(reason or "").strip() or "fermeture tâche"
+        with self._lock:
+            try:
+                counts, closed_asks = self._close_children_locked(
+                    int(task_id),
+                    reason=cleaned_reason,
+                    kinds=tuple(kinds),
+                    closed_by=str(closed_by or "task"),
+                    now=now,
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        self._emit_ask_closed(
+            task_id, closed_asks, reason=cleaned_reason, via=str(closed_by or "task")
+        )
+        return counts
+
+    def close_wait_children(
+        self,
+        task_id: int,
+        *,
+        reason: str,
+        via: str = "operator",
+    ) -> dict[str, Any]:
+        """Cancel a running task's questions/waits/sends and wake it with a system message."""
+        now = utcnow_iso()
+        cleaned_reason = str(reason or "").strip() or "annulé par l'opérateur"
+        actor = str(via or "operator")
+        with self._lock:
+            task = self._conn.execute(
+                "SELECT id, start_agent, status FROM tasks WHERE id = ?",
+                (int(task_id),),
+            ).fetchone()
+            if task is None:
+                raise ValueError(f"tâche #{task_id} introuvable")
+            if task["status"] != "running":
+                raise ValueError(
+                    f"tâche #{task_id} non active (statut {task['status']})"
+                )
+            try:
+                counts, closed_asks = self._close_children_locked(
+                    int(task_id),
+                    reason=cleaned_reason,
+                    kinds=("ask", "wait", "send"),
+                    closed_by=actor,
+                    now=now,
+                    include_sending=False,
+                )
+                agent = str(task["start_agent"] or "")
+                activation = self._conn.execute(
+                    """SELECT payload FROM events
+                       WHERE session_id = ? AND kind = 'activation.start'
+                       ORDER BY id DESC LIMIT 1""",
+                    (f"task:{int(task_id)}",),
+                ).fetchone()
+                if activation is not None:
+                    try:
+                        payload = json.loads(activation["payload"] or "{}")
+                    except (TypeError, ValueError):
+                        payload = {}
+                    if isinstance(payload, dict) and payload.get("agent"):
+                        agent = str(payload["agent"])
+                if not agent and closed_asks:
+                    agent = str(closed_asks[0].get("agent") or "")
+                message_id = self._conn.execute(
+                    """INSERT INTO messages
+                       (task_id, sender, recipient, body, status, created_at)
+                       VALUES (?, 'system', ?, ?, 'pending', ?)""",
+                    (
+                        int(task_id),
+                        agent,
+                        (
+                            f"[ATTENTES ANNULÉES]\n"
+                            f"L'opérateur a annulé les questions/attentes de la "
+                            f"tâche #{int(task_id)} : {cleaned_reason}.\n"
+                            "La tâche reprend : poursuis sans attendre ces réponses."
+                        ),
+                        now,
+                    ),
+                )
+                message_id = int(message_id.lastrowid)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        self._emit_ask_closed(
+            task_id, closed_asks, reason=cleaned_reason, via=actor
+        )
+        return {**counts, "agent": agent, "message_id": message_id}
 
     def touch_task_activation(self, task_id: int) -> None:
         """Stamp when the task was last worked on (the watchdog reads it)."""
@@ -2452,13 +3036,19 @@ class Database:
         self, ask_id: str, task_id: int, agent: str, question: str,
         options: list[dict], message_id: int | None = None,
         image_url: str | None = None,
+        *,
+        kind: str = "question",
+        ref_type: str | None = None,
+        ref_id: str | None = None,
+        expected_hash: str | None = None,
+        commit: bool = True,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 """INSERT INTO operator_asks
                    (id, task_id, agent, question, options, image_url, status,
-                    message_id, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                    message_id, kind, ref_type, ref_id, expected_hash, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)""",
                 (
                     ask_id,
                     task_id,
@@ -2467,10 +3057,15 @@ class Database:
                     json.dumps(options),
                     image_url,
                     message_id,
+                    kind,
+                    ref_type,
+                    ref_id,
+                    expected_hash,
                     utcnow_iso(),
                 ),
             )
-            self._conn.commit()
+            if commit:
+                self._conn.commit()
 
     def get_ask(self, ask_id: str) -> dict | None:
         with self._lock:
@@ -2514,24 +3109,59 @@ class Database:
 
         The agent -> operator mailbox message is closed (so `next_task` no
         longer skips the task) and a system notice is posted to the agent so
-        it can shorten/retry the question or continue without it. One
-        transaction keeps the ask state and mailbox consistent.
+        it can shorten/retry the question or continue without it. If the ask
+        was an e-mail approval, its send is rolled back from
+        ``pending_approval`` to ``draft`` (with the failure as proof) so the
+        agent can edit or re-ask instead of being stuck on an unresolvable
+        approval. One transaction keeps the ask, send and mailbox consistent.
         """
+        event_payload: dict[str, Any] | None = None
         with self._lock:
             row = self._conn.execute(
-                """SELECT task_id, agent, message_id, status
+                """SELECT task_id, agent, message_id, status, kind,
+                          ref_type, ref_id
                    FROM operator_asks WHERE id = ?""",
                 (ask_id,),
             ).fetchone()
+            now = utcnow_iso()
             self._conn.execute(
                 """UPDATE operator_asks
                    SET status = 'delivery_failed', delivery_error = ?,
-                       delivery_next_at = NULL
-                   WHERE id = ?""",
-                (error[:1000], ask_id),
+                       delivery_next_at = NULL, closed_at = ?, closed_by = 'task',
+                       close_reason = ?
+                   WHERE id = ? AND status = 'pending'""",
+                (error[:1000], now, error[:1000], ask_id),
             )
-            if row is not None and row["status"] != "delivery_failed":
-                now = utcnow_iso()
+            if row is not None and row["status"] == "pending":
+                send_id: int | None = None
+                if row["kind"] == "email_approval" and row["ref_type"] == "email_send":
+                    try:
+                        candidate = int(str(row["ref_id"] or "").strip())
+                    except ValueError:
+                        candidate = None
+                    if candidate is not None:
+                        reason = (
+                            "approbation non délivrée à l'opérateur : "
+                            f"{error[:300]}"
+                        )
+                        cur = self._conn.execute(
+                            """UPDATE email_sends
+                               SET status = 'draft', approval_ask_id = NULL,
+                                   approved_at = NULL, approved_hash = NULL,
+                                   send_started_at = NULL, failure_reason = ?,
+                                   closed_at = NULL, closed_by = NULL,
+                                   close_reason = NULL, updated_at = ?
+                               WHERE id = ? AND task_id = ?
+                                 AND status = 'pending_approval'""",
+                            (
+                                reason,
+                                now,
+                                candidate,
+                                int(row["task_id"]),
+                            ),
+                        )
+                        if cur.rowcount == 1:
+                            send_id = candidate
                 if row["message_id"] is not None:
                     self._conn.execute(
                         """UPDATE messages SET status = 'handled', handled_at = ?,
@@ -2542,11 +3172,18 @@ class Database:
                             int(row["message_id"]),
                         ),
                     )
+                draft_hint = (
+                    f" Le brouillon e-mail #{send_id} revient en 'draft' "
+                    "(aucun envoi) : corrige-le ou redemande l'approbation."
+                    if send_id is not None
+                    else ""
+                )
                 notice = (
                     f"La question #{ask_id} n'a pas pu être délivrée à "
                     f"l'opérateur après plusieurs tentatives ({error[:300]}). "
                     "La tâche est réveillée : reformule-la plus courte (sans "
                     "image si besoin) ou poursuis sans cette question."
+                    f"{draft_hint}"
                 )
                 self._conn.execute(
                     """INSERT INTO messages
@@ -2559,7 +3196,28 @@ class Database:
                         now,
                     ),
                 )
+                event_payload = {
+                    "ask_id": ask_id,
+                    "task_id": int(row["task_id"]),
+                    "agent": row["agent"],
+                    "kind": row["kind"],
+                    "status": "delivery_failed",
+                    "error": error[:300],
+                }
+                if send_id is not None:
+                    event_payload["send_id"] = send_id
+                    event_payload["send_status"] = "draft"
             self._conn.commit()
+        if event_payload is not None:
+            from mnemosyne.observatory import events
+
+            events.record_for(
+                self,
+                f"task:{event_payload['task_id']}",
+                "ask.delivery_failed",
+                event_payload,
+                actor="system",
+            )
 
     def set_ask_prompt(self, ask_id: str, prompt_id: int) -> None:
         """Remember the ForceReply prompt so the free-text answer can be matched."""
@@ -2622,13 +3280,19 @@ class Database:
         timeout_s: int = 0,
         reason: str | None = None,
         marker_message_id: int | None = None,
+        send_id: int | None = None,
+        account: str | None = None,
+        scan_since: str | None = None,
+        last_checked_uid: int = 0,
+        commit: bool = True,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 """INSERT INTO email_waits
                    (task_id, agent, from_address, subject_contains, in_reply_to,
-                    timeout_s, reason, marker_message_id, status, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+                    timeout_s, reason, marker_message_id, status, send_id,
+                    account, scan_since, last_checked_uid, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)""",
                 (
                     task_id,
                     agent,
@@ -2638,11 +3302,74 @@ class Database:
                     int(timeout_s or 0),
                     (reason or "").strip() or None,
                     marker_message_id,
+                    int(send_id) if send_id is not None else None,
+                    (account or "").strip().lower() or None,
+                    (scan_since or "").strip() or None,
+                    int(last_checked_uid or 0),
                     utcnow_iso(),
                 ),
             )
-            self._conn.commit()
+            if commit:
+                self._conn.commit()
             return int(cur.lastrowid)
+
+    def create_email_wait_with_marker(
+        self,
+        task_id: int,
+        agent: str,
+        *,
+        marker_body: str,
+        from_address: str | None = None,
+        subject_contains: str | None = None,
+        in_reply_to: str | None = None,
+        timeout_s: int = 0,
+        reason: str | None = None,
+        send_id: int | None = None,
+        account: str | None = None,
+        scan_since: str | None = None,
+    ) -> tuple[int, int]:
+        """Create the marker message and the pending wait in one transaction."""
+        with self._lock:
+            try:
+                task_row = self._conn.execute(
+                    "SELECT status FROM tasks WHERE id = ?", (int(task_id),)
+                ).fetchone()
+                if task_row is None or str(task_row["status"]) in TASK_TERMINAL:
+                    raise ValueError(
+                        f"tâche #{task_id} terminale ou absente : attente refusée"
+                    )
+                pending = self._conn.execute(
+                    "SELECT 1 FROM email_waits WHERE task_id = ? AND status = 'pending' "
+                    "LIMIT 1",
+                    (int(task_id),),
+                ).fetchone()
+                if pending is not None:
+                    raise ValueError(
+                        "une attente email est déjà en cours pour cette tâche"
+                    )
+                marker_id = self.post_message(
+                    str(agent), "email", marker_body, int(task_id), commit=False
+                )
+                wait_id = self.create_email_wait(
+                    int(task_id),
+                    str(agent),
+                    from_address=from_address,
+                    subject_contains=subject_contains,
+                    in_reply_to=in_reply_to,
+                    timeout_s=timeout_s,
+                    reason=reason,
+                    marker_message_id=marker_id,
+                    send_id=send_id,
+                    account=account,
+                    scan_since=scan_since,
+                    last_checked_uid=0,
+                    commit=False,
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return wait_id, marker_id
 
     def pending_email_waits(self) -> list[dict]:
         with self._lock:
@@ -2658,6 +3385,14 @@ class Database:
                 "SELECT * FROM email_waits WHERE task_id = ? AND status = 'pending' "
                 "ORDER BY id DESC LIMIT 1",
                 (task_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def email_wait_for_send(self, send_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM email_waits WHERE send_id = ? ORDER BY id ASC LIMIT 1",
+                (int(send_id),),
             ).fetchone()
         return dict(row) if row else None
 
@@ -2683,44 +3418,310 @@ class Database:
     def task_waiting_on_email(self, task_id: int) -> bool:
         return self.task_email_wait(task_id) is not None
 
-    def match_email_wait(
-        self,
-        wait_id: int,
-        *,
-        uid: str | None = None,
-        from_address: str | None = None,
-        subject: str | None = None,
-        message_id: str | None = None,
-        note: str | None = None,
-    ) -> None:
+    def advance_email_wait_cursor(self, wait_id: int, uid: int) -> None:
         with self._lock:
             self._conn.execute(
                 """UPDATE email_waits
-                   SET status = 'matched', matched_at = ?, matched_uid = ?,
-                       matched_from = ?, matched_subject = ?, matched_message_id = ?,
-                       note = ?
-                   WHERE id = ?""",
-                (
-                    utcnow_iso(),
-                    uid,
-                    from_address,
-                    subject,
-                    message_id,
-                    note,
-                    wait_id,
-                ),
+                   SET last_checked_uid = CASE
+                       WHEN last_checked_uid < ? THEN ? ELSE last_checked_uid END
+                   WHERE id = ? AND status = 'pending'""",
+                (int(uid), int(uid), int(wait_id)),
             )
             self._conn.commit()
 
-    def timeout_email_wait(self, wait_id: int, note: str | None = None) -> None:
+    def reset_pending_email_wait_cursors(self) -> int:
         with self._lock:
-            self._conn.execute(
-                """UPDATE email_waits
-                   SET status = 'timed_out', matched_at = ?, note = ?
-                   WHERE id = ?""",
-                (utcnow_iso(), note, wait_id),
+            cur = self._conn.execute(
+                "UPDATE email_waits SET last_checked_uid = 0 "
+                "WHERE status = 'pending' AND last_checked_uid != 0"
             )
             self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def deliver_email_wait(
+        self,
+        wait_id: int,
+        *,
+        uidvalidity: str,
+        uid: str,
+        from_address: str | None = None,
+        subject: str | None = None,
+        message_id: str | None = None,
+        body: str,
+        note: str | None = None,
+    ) -> bool:
+        """Atomically prove delivery, wake the agent and close the wait matched."""
+        now = utcnow_iso()
+        uid_text = str(uid)
+        validity = str(uidvalidity)
+        mid = (str(message_id).strip() or None) if message_id is not None else None
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM email_waits WHERE id = ?", (int(wait_id),)
+                ).fetchone()
+                if row is None or str(row["status"]) != "pending":
+                    return False
+                existing = self._conn.execute(
+                    """SELECT 1 FROM email_deliveries
+                       WHERE wait_id = ?
+                         AND ((uidvalidity = ? AND uid = ?)
+                              OR (? IS NOT NULL AND message_id = ?))
+                       LIMIT 1""",
+                    (int(wait_id), validity, uid_text, mid, mid),
+                ).fetchone()
+                if existing is not None:
+                    return False
+                try:
+                    self._conn.execute(
+                        """INSERT INTO email_deliveries
+                           (wait_id, uidvalidity, uid, message_id, delivered_at)
+                           VALUES (?, ?, ?, ?, ?)""",
+                        (int(wait_id), validity, uid_text, mid, now),
+                    )
+                except sqlite3.IntegrityError:
+                    self._conn.rollback()
+                    return False
+                message_row_id = self.post_message(
+                    "email",
+                    str(row["agent"]),
+                    body,
+                    int(row["task_id"]),
+                    commit=False,
+                )
+                if row["marker_message_id"] is not None:
+                    self._conn.execute(
+                        """UPDATE messages
+                           SET status = 'handled', handled_at = ?, note = ?
+                           WHERE id = ? AND status = 'pending'""",
+                        (now, "email reçu", int(row["marker_message_id"])),
+                    )
+                uid_int: int | None = None
+                try:
+                    uid_int = int(uid_text)
+                except ValueError:
+                    uid_int = None
+                self._conn.execute(
+                    """UPDATE email_waits
+                       SET status = 'matched', matched_at = ?,
+                           matched_uidvalidity = ?, matched_uid = ?,
+                           matched_from = ?, matched_subject = ?,
+                           matched_message_id = ?, note = ?,
+                           last_checked_uid = CASE
+                               WHEN ? IS NOT NULL AND ? > last_checked_uid
+                               THEN ? ELSE last_checked_uid END
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        now,
+                        validity,
+                        uid_text,
+                        from_address,
+                        subject,
+                        message_id,
+                        note,
+                        uid_int,
+                        uid_int,
+                        uid_int,
+                        int(wait_id),
+                    ),
+                )
+                self._conn.commit()
+                return message_row_id > 0
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def timeout_email_wait(self, wait_id: int, note: str | None = None) -> bool:
+        """Atomically post the timeout notice, mark the marker handled and close."""
+        now = utcnow_iso()
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM email_waits WHERE id = ?", (int(wait_id),)
+                ).fetchone()
+                if row is None or str(row["status"]) != "pending":
+                    return False
+                timeout_s = int(row["timeout_s"] or 0)
+                self.post_message(
+                    "system",
+                    str(row["agent"]),
+                    (
+                        f"[EMAIL WAIT #{int(wait_id)} TIMEOUT]\n"
+                        f"Aucun email correspondant reçu après {timeout_s} s.\n"
+                        "La session est réactivée pour décider de la suite."
+                    ),
+                    int(row["task_id"]),
+                    commit=False,
+                )
+                if row["marker_message_id"] is not None:
+                    self._conn.execute(
+                        """UPDATE messages
+                           SET status = 'handled', handled_at = ?, note = ?
+                           WHERE id = ? AND status = 'pending'""",
+                        (now, "délai email expiré", int(row["marker_message_id"])),
+                    )
+                self._conn.execute(
+                    """UPDATE email_waits
+                       SET status = 'timed_out', timeout_at = ?,
+                           matched_at = ?, note = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        now,
+                        now,
+                        note if note is not None else row["note"],
+                        int(wait_id),
+                    ),
+                )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def cancel_email_wait(
+        self,
+        wait_id: int,
+        *,
+        reason: str | None = None,
+        closed_by: str = "operator",
+        note: str | None = None,
+    ) -> bool:
+        """Atomically cancel a pending wait and release its marker."""
+        now = utcnow_iso()
+        cleaned_reason = str(reason or "").strip() or "attente annulée"
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM email_waits WHERE id = ?", (int(wait_id),)
+                ).fetchone()
+                if row is None or str(row["status"]) != "pending":
+                    return False
+                self._conn.execute(
+                    """UPDATE email_waits
+                       SET status = 'cancelled', closed_by = ?, closed_at = ?,
+                           close_reason = ?, note = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        str(closed_by or "operator"),
+                        now,
+                        cleaned_reason,
+                        note if note is not None else cleaned_reason,
+                        int(wait_id),
+                    ),
+                )
+                if row["marker_message_id"] is not None:
+                    self._conn.execute(
+                        """UPDATE messages
+                           SET status = 'handled', handled_at = ?, note = ?
+                           WHERE id = ? AND status = 'pending'""",
+                        (
+                            now,
+                            f"attente e-mail fermée — {cleaned_reason}",
+                            int(row["marker_message_id"]),
+                        ),
+                    )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def deliver_email_bounce(
+        self,
+        wait_id: int,
+        send_id: int,
+        *,
+        info: Any = None,
+        uidvalidity: str | None = None,
+        uid: str | None = None,
+        message_id: str | None = None,
+        note: str | None = None,
+    ) -> bool:
+        """Atomically mark a linked send bounced, close wait failed and notify."""
+        if info is None:
+            info_text = None
+        elif isinstance(info, str):
+            info_text = info.strip()[:2000] or None
+        else:
+            info_text = json.dumps(
+                info, ensure_ascii=False, sort_keys=True, default=str
+            )[:2000]
+        now = utcnow_iso()
+        with self._lock:
+            try:
+                wait = self._conn.execute(
+                    "SELECT * FROM email_waits WHERE id = ?", (int(wait_id),)
+                ).fetchone()
+                if wait is None or str(wait["status"]) != "pending":
+                    return False
+                if wait["send_id"] is None or int(wait["send_id"]) != int(send_id):
+                    return False
+                send = self._conn.execute(
+                    "SELECT * FROM email_sends WHERE id = ?", (int(send_id),)
+                ).fetchone()
+                if send is None or str(send["status"]) != "sent":
+                    return False
+                if int(send["task_id"]) != int(wait["task_id"]):
+                    return False
+                cur = self._conn.execute(
+                    """UPDATE email_sends
+                       SET status = 'bounced', bounce_at = ?, bounce_info = ?,
+                           updated_at = ?
+                       WHERE id = ? AND status = 'sent'""",
+                    (now, info_text, now, int(send_id)),
+                )
+                if cur.rowcount != 1:
+                    self._conn.rollback()
+                    return False
+                summary = (note or info_text or "").strip().replace("\n", " ")[:300]
+                body = (
+                    "[EMAIL BOUNCE]\n"
+                    f"L'envoi e-mail #{int(send_id)} a rebondi "
+                    "(Notification de non-remise).\n"
+                    f"Attente e-mail #{int(wait_id)} fermée en échec.\n"
+                    "Vérifie l'onglet Gmail « Envoyés » avant toute nouvelle "
+                    "tentative d'envoi."
+                )
+                if summary:
+                    body += f"\nDétail : {summary}"
+                self.post_message(
+                    "system",
+                    str(wait["agent"]),
+                    body,
+                    int(wait["task_id"]),
+                    commit=False,
+                )
+                if wait["marker_message_id"] is not None:
+                    self._conn.execute(
+                        """UPDATE messages
+                           SET status = 'handled', handled_at = ?, note = ?
+                           WHERE id = ? AND status = 'pending'""",
+                        (now, "rebond e-mail", int(wait["marker_message_id"])),
+                    )
+                self._conn.execute(
+                    """UPDATE email_waits
+                       SET status = 'failed', closed_by = 'mailwatch',
+                           closed_at = ?, close_reason = 'bounce',
+                           matched_at = ?, matched_uidvalidity = ?,
+                           matched_uid = ?, matched_message_id = ?, note = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        now,
+                        now,
+                        str(uidvalidity).strip() if uidvalidity is not None else None,
+                        str(uid).strip() if uid is not None else None,
+                        (str(message_id).strip() or None)
+                        if message_id is not None
+                        else None,
+                        summary or "rebond e-mail",
+                        int(wait_id),
+                    ),
+                )
+                self._conn.commit()
+                return True
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def delete_task_email_waits(self, task_id: int) -> int:
         with self._lock:
@@ -2730,7 +3731,7 @@ class Database:
 
     # ── per-task temporary mailbox ───────────────────────────────────────
     def post_message(
-        self, sender: str, recipient: str, body: str, task_id: int
+        self, sender: str, recipient: str, body: str, task_id: int, *, commit: bool = True
     ) -> int:
         """A message lives INSIDE one task's mailbox (never taskless)."""
         if task_id is None:
@@ -2741,7 +3742,8 @@ class Database:
                    VALUES (?, ?, ?, ?, 'pending', ?)""",
                 (task_id, sender, recipient, body.strip(), utcnow_iso()),
             )
-            self._conn.commit()
+            if commit:
+                self._conn.commit()
             return int(cur.lastrowid)
 
     def pending_task_recipients(self, task_id: int) -> list[str]:
@@ -2753,6 +3755,18 @@ class Database:
                 (task_id,),
             ).fetchall()
         return [r["recipient"] for r in rows]
+
+    def task_has_agent_message(self, task_id: int) -> bool:
+        """True when a pending mailbox message awaits an agent (not a marker).
+
+        Operator questions (`recipient = operator`) and e-mail wait markers
+        (`recipient = email`) are parked states of their own, not a resume
+        message.
+        """
+        return any(
+            recipient not in ("operator", "email")
+            for recipient in self.pending_task_recipients(task_id)
+        )
 
     def pending_task_messages(self, task_id: int, recipient: str) -> list[dict]:
         """Unconsumed messages of the task addressed to one agent (id order)."""

@@ -88,14 +88,23 @@ factuels complets, et le ping-pong permet de demander la précision.
   dans l'historique en cache (`inject_reply`), pas dans le texte.
 - Le cache vit dans `data/stirrup-cache/` (volume) → il survit aux rebuilds.
 - À la fermeture de la tâche : les deux caches de session sont supprimés
-  (`drop_session_cache`) — la boîte temporaire et les sessions meurent ensemble.
+  (`drop_session_cache`). Les messages et preuves de la boîte sont conservés en
+  base jusqu'à un nettoyage/rétention explicite ; la fermeture terminale clôt
+  les enfants `pending` avec preuve sans les supprimer.
 
 ## Le canal opérateur (troisième correspondant)
 
-Les agents peuvent poser une question à l'opérateur (`ask_operator`) : un
-message `agent → operator` dans la boîte + des boutons Telegram (un bot par
-agent). Le tool **attend la réponse** dans le même tour ; la file et le canal
-restent disponibles pour les autres tâches. Détail :
+Les agents peuvent poser une question à l'opérateur (`ask_operator`) ou soumettre
+un brouillon d'e-mail à approbation (`request_email_approval`) : un message
+`agent → operator` dans la boîte + des boutons Telegram (un bot par agent). Ce
+sont des **outils de fin non bloquants** : la question est enregistrée, la tâche
+est garée et le worker se libère ; la réponse de l'opérateur réveille la tâche
+au tick suivant. La file et le canal restent disponibles pour les autres tâches.
+Une approbation d'e-mail exige le brouillon exact (`Valide — envoyer` / `Refuse`)
+et n'a pas de timeout ; `queue cancel-wait` ferme les questions, attentes et
+envois actifs (`draft`, `pending_approval`, `approved`) d'une tâche active sans
+l'annuler, mais préserve un envoi `sending` en cours pour vérifier Gmail
+« Envoyés » (`queue cancel` ferme la tâche et cet envoi avec preuve). Détail :
 `docs/OPERATEUR-TELEGRAM.md`.
 
 ## Le cycle automatique (warmup ↔ connexion)
@@ -131,6 +140,7 @@ message au codeur pour brancher le connecteur.
 mnemosyne queue add "objectif de la tâche" [--agent coder|browser] [--cap N]
 mnemosyne queue list [--status pending|running|done|failed|review]
 mnemosyne queue cancel <id>
+mnemosyne queue cancel-wait <id> [--reason "..."]  # annuler questions/attentes sans annuler la tâche
 mnemosyne answer <id> "réponse"           # répondre à une question d'agent (fallback CLI)
 mnemosyne agency "<tâche>" [--to ...]     # enqueue + drain interactif
 mnemosyne messages                        # historique (audit)

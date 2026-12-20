@@ -128,9 +128,11 @@ Détail : `docs/RESOLVER-ADVERSARIAL.md`.
   d'environnement au démarrage (`docs/CREDENTIALS.md`).
 - **Canal opérateur** (nouveau) : l'opérateur est le **troisième
   correspondant** de la boîte — les agents posent une question à choix
-  (`ask_operator`, boutons Telegram, un bot par agent) ; le tool **attend la
-  réponse** dans le même tour et la renvoie à l'agent. La file et le canal ne
-  sont pas bloqués. Voir `docs/OPERATEUR-TELEGRAM.md`.
+  (`ask_operator`, boutons Telegram, un bot par agent) ou soumettent un
+  brouillon d'e-mail à approbation (`request_email_approval`) ; ce sont des
+  outils de fin non bloquants qui garent la tâche, et la réponse de l'opérateur
+  la réveille au tick suivant. La file et le canal ne sont pas bloqués. Voir
+  `docs/OPERATEUR-TELEGRAM.md`.
 - **Aucune limite de ping-pong** : volontaire — le contexte persistant fait
   que chaque agent sait où il en est ; l'interventionnabilité de la file
   (annuler une tâche) est le garde-fou.

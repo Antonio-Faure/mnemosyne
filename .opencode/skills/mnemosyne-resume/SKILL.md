@@ -11,18 +11,22 @@ Lis d’abord `AGENTS.md` (règles du dépôt) et le design/plan du chantier act
 
 1. **Recherche live d’images** — terminé, fusionné et poussé.
 2. **Dialogue Résolveur ↔ Atelier** — terminé, fusionné et poussé (`7ae9da6`).
-3. **Sessions navigateur/e-mail durables** — **prochain chantier** :
-   cookies/connexion qui survivent, envoi d’e-mails et attente des réponses.
+3. **Sessions navigateur/e-mail durables** — implémenté sur la branche
+   `browser-email-sessions` (worktree `/tmp/opencode/mnemosyne-browser-email`),
+   en revue finale/fix wave ; pas encore fusionné dans `main`.
 
 Optionnel / hors ordre : ranking des images par modèle de décision dans la
 recherche publique (aujourd’hui purement lexical + date ; le modèle de décision
 ne sert qu’au Résolveur sur les descriptions et au triage web).
 
-## État courant (19/12/2026)
+## État courant (20/12/2026)
 
-- Branche de travail : `main`, alignée sur `origin/main` à `7ae9da6`.
-- Working tree propre. Aucun worktree/chantier actif.
-- Dernière suite complète : **1271 tests passés**, `ruff` OK, build web OK.
+- `main` reste à `7ae9da6` (chantiers 1 et 2).
+- Chantier 3 actif sur la branche `browser-email-sessions` dans le worktree
+  `/tmp/opencode/mnemosyne-browser-email` : revue finale/fix wave en cours,
+  pas encore fusionné dans `main`.
+- Dernière suite complète sur `main` : **1271 tests passés**, `ruff` OK, build
+  web OK. Branche chantier 3 après fix wave : **1410 tests passés**, `ruff` OK.
 - Le skill de reprise est la référence d’état ; ne pas rouvrir les décisions
   ci-dessous sans demande explicite.
 
@@ -81,20 +85,25 @@ Ce qui est en place :
   `cancelled` avec preuve, `done` → `added`/`abandoned`, missions liées
   annulées.
 
-## Chantier 3 — Sessions navigateur/e-mail durables (à commencer)
+## Chantier 3 — Sessions navigateur/e-mail durables (branche `browser-email-sessions`)
 
-Rien n’est encore conçu pour ce chantier : commencer par un **audit** puis un
-**brainstorming** (ne pas coder avant design validé).
+- Design : `docs/superpowers/specs/2026-12-20-browser-email-sessions-design.md`
+- Plan : `docs/superpowers/plans/2026-12-20-browser-email-sessions.md`
 
-Symptômes / périmètre à explorer :
-- sessions Chrome/CDP, cookies et logins (Gmail, comptes institutionnels) qui
-  ne survivent pas aux redémarrages/expirations ;
-- envoi d’e-mails par l’agent navigateur, suivi des réponses et boîte Gmail ;
-- `wait_for_email` / attente d’e-mail durable, reprise après crash ;
-- interaction avec `src/mnemosyne/browser/cookies.py`,
-  `src/mnemosyne/agents/browser_agent.py`, `src/mnemosyne/operator/telegram.py`,
-  `src/mnemosyne/operator/models.py`, `src/mnemosyne/heartbeat/jobs.py`,
-  `src/mnemosyne/db.py`, `src/mnemosyne/browser/`.
+Statut : implémenté sur la branche `browser-email-sessions` (worktree
+`/tmp/opencode/mnemosyne-browser-email`), en revue finale/fix wave, **pas
+encore fusionné** dans `main`.
+
+Périmètre :
+- sessions Chrome/CDP durables et supervisées, session unique
+  (`src/mnemosyne/browser/session.py`, ex-`cookies.py` supprimé) ;
+- envoi d’e-mails par l’agent navigateur (brouillon, approbation opérateur
+  liée au hash, envoi attesté) ;
+- `wait_for_email` / attente d’e-mail durable et reprise après crash ;
+- interaction avec `src/mnemosyne/agents/browser_agent.py`,
+  `src/mnemosyne/operator/telegram.py`, `src/mnemosyne/operator/models.py`,
+  `src/mnemosyne/heartbeat/jobs.py`, `src/mnemosyne/db.py`,
+  `src/mnemosyne/browser/`.
 - Docs utiles : `docs/EMAIL-WAIT.md`, `docs/OPERATEUR-TELEGRAM.md`,
   `docs/CREDENTIALS.md`, `docs/VISION-ARCHIVIST.md`, `AGENTS.md`.
 

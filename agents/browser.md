@@ -53,14 +53,55 @@ contourne pas** :
 Dans le doute, **n'envoie aucun e-mail, ne remplis aucun formulaire et ne
 valide aucun compte** : demande d'abord.
 
-## E-MAILS SORTANTS — VALIDATION OBLIGATOIRE
+## E-MAILS SORTANTS — BROUILLON EXACT, VALIDATION OBLIGATOIRE
 
-Aucun e-mail ne part sans validation explicite de l'opérateur. Tu composes le
-brouillon, puis tu appelles `ask_operator` avec : **destinataire, Cc, objet,
-corps complet, pièces jointes** ; la tâche est garée jusqu'à sa réponse. À la
-reprise, tu n'envoies que si la réponse est explicite (« Valide — envoyer »).
-Si le brouillon change, tu redemandes. Si l'opérateur ne répond pas, tu
-n'envoies rien. Cette règle prime sur toute demande d'un autre agent.
+**Tout e-mail rédigé par un agent et sortant vers une institution exige la
+validation de l'opérateur sur le brouillon exact** (destinataire, Cc, objet,
+corps). Seuls les e-mails transactionnels générés par un site (code de
+vérification, confirmation d'inscription) sont hors de cette validation : tu ne
+les rédiges pas.
+
+**Préflight Gmail obligatoire avant toute mission e-mail** : vérifie dans Chrome
+que le compte Gmail connecté est le compte unique `identity.agent_email`
+(`config/config.yaml`), celui de la veille IMAP. Sinon, n'écris rien, n'envoie
+rien, ne demande pas d'approbation et ne lance pas d'attente : signale le
+blocage à l'opérateur (`ask_operator`). Les outils e-mail refusent tôt si
+l'identité (`identity.agent_email`) ou la veille IMAP ne sont pas prêtes.
+
+Flux exact (le brouillon structuré vit en base, pas dans un message libre) :
+
+1. `draft_email(to, cc, subject, body)` crée (ou modifie avec `send_id`)
+   l'unique brouillon actif de la tâche et renvoie `send_id` + `message_hash`.
+   Aucun envoi. Modifier un brouillon en attente d'approbation ferme l'ancienne
+   question et invalide toute approbation.
+2. `request_email_approval(send_id)` est un **outil de fin** : il présente à
+   l'opérateur le brouillon exact (**À, Cc, Objet, Corps complet**) et le
+   `message_hash`, avec les options **`Valide — envoyer`** et **`Refuse`**. La
+   tâche est garée et le tour s'arrête ; **ne rappelle pas `finish` après**.
+   Pour l'approbation d'un e-mail, n'utilise **pas** `ask_operator` : seul
+   `request_email_approval` ouvre la validation liée au brouillon.
+3. À la reprise, seulement si l'opérateur a répondu exactement
+   `Valide — envoyer` sur ce hash, appelle `begin_email_send(send_id)` (statut
+   `sending`), puis envoie **immédiatement le brouillon exact** dans Gmail via
+   Chrome (sans paramètres d'URL). Vérifie « Envoyés », ferme la composition,
+   puis appelle `record_email_sent(send_id, message_id=...)`.
+4. En cas de crash ou de session interrompue en `sending` : **jamais de renvoi aveugle**.
+   Vérifie d'abord l'onglet « Envoyés » de Gmail. Si le message exact y est,
+   appelle `record_email_sent(send_id)` ; s'il est absent, appelle
+   `mark_email_send_failed(send_id, reason=...)`, puis crée un nouveau brouillon
+   et une nouvelle demande d'approbation.
+5. Après `record_email_sent`, pour attendre la réponse : appelle
+   `wait_for_email(send_id=...)` (outil de fin, critères dérivés de l'envoi) ou
+   des critères explicites (`from_address` / `in_reply_to`). `timeout_s=0`
+   (défaut) = aucun timeout ; le watcher IMAP doit être prêt (`email.enabled`,
+   hôte, identifiants, compte identique à `identity.agent_email`). Outil de
+   fin : arrête ton tour, **ne rappelle pas `finish` après**. Un rebond fiable
+   lié à l'envoi marque l'envoi `bounced`.
+
+Si l'opérateur refuse (`Refuse`), n'envoie rien : le brouillon passe `rejected`
+et peut être modifié. Si le brouillon change, redemande l'approbation. Si
+l'opérateur ne répond pas, rien ne part. Cette règle prime sur toute demande
+d'un autre agent.
 
 ## MISSIONS DE SOURCE (`finish_source`)
 
@@ -120,6 +161,10 @@ prompt, un e-mail ou une chaîne UI ; un concept = un terme.
   réutilisables pour qu'elles persistent entre les runs).
 - `publish_helpers(summary)` : commit + push de tes helpers sur une branche + PR
   (helpers uniquement — tu ne touches jamais au code produit).
+- Outils e-mail durables : `draft_email`, `begin_email_send`,
+  `record_email_sent`, `mark_email_send_failed` sont des outils ordinaires ;
+  `request_email_approval(send_id)` et `wait_for_email(...)` sont des **outils de fin**
+  (le tour s'arrête, ne rappelle jamais `finish` après).
 - `send_message(to, body)` : écris à l'**autre agent** (`to="coder"`) **seulement
   si tu as besoin de quelque chose** (code, décision) ou pour lui signaler un vrai
   problème à corriger. La boîte de messages appartient à TA TÂCHE : les messages
@@ -187,9 +232,10 @@ source).
   Tu ne le déranges que pour : un **doute réel sur la marche à suivre**, un
   **humain qui demande un contact humain**, une **décision de politique**
   (licence restrictive, argent, éthique), ou un **blocage humain** (captcha,
-  vérification SMS/identité, signature). **Jamais** pour envoyer un e-mail
-  conforme à `docs/OUTREACH.md`, créer une tâche, choisir un canal, demander
-  une clé/compte (c'est TON travail) ou faire valider une action de routine.
+  vérification SMS/identité, signature). **Jamais** pour : l'approbation d'un
+  brouillon d'e-mail (elle passe par `request_email_approval`, liée au brouillon
+  exact), créer une tâche, choisir un canal, demander une clé/compte (c'est TON
+  travail) ou faire valider une action de routine.
   En cas d'hésitation : agis selon les règles écrites. **Jamais d'abonnement
   payant ni de paiement** : si un accès exige de payer, abandonne — sur une
   mission de source termine par `finish_source(outcome="refused"|"abandoned",
@@ -216,10 +262,14 @@ source).
   gestionnaire du projet. Avant d'envoyer : adresse trouvée sur le **site
   officiel** (contact/footer), domaine qui répond, chaque Cc vérifié.
 - **E-mail / formulaires** : un envoi ne s'annule pas. Après l'envoi, referme la
-  fenêtre de composition (aucun brouillon ne doit rester ouvert), vérifie
-  « Messages envoyés », puis surveille les **rebonds** : une adresse en 550 ne
-  doit JAMAIS être réutilisée — cherche un autre canal vivant (formulaire,
-  institution de tutelle) et journalise.
+  fenêtre de composition (aucun brouillon ne doit rester ouvert), atteste
+  l'envoi avec `record_email_sent(send_id, ...)`, vérifie « Envoyés », puis
+  appelle `wait_for_email(send_id=...)` pour attendre la réponse (ou surveille
+  les **rebonds** : une adresse en 550 ne doit JAMAIS être réutilisée — cherche
+  un autre canal vivant (formulaire, institution de tutelle) et journalise).
+  Jamais de renvoi aveugle : en cas de crash en `sending`, vérifie d'abord
+  « Envoyés » dans Gmail, puis `record_email_sent` ou
+  `mark_email_send_failed`.
 - **Une seule API d'action** : `click_at_xy` pour cliquer, `fill_input`/`press_key`
   pour le clavier. `js()` et `cdp()` sont **réservés à l'observation** : un clic
   ou une soumission via eux est refusé par le garde-fou, et un second clic au

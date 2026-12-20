@@ -1,8 +1,9 @@
 """Per-task temporary mailbox (agents).
 
 A task owns its mailbox: agents exchange messages ONLY inside the task they
-are working on, and the mailbox dies with the task (the journal keeps the
-trace). No global inbox anymore — a message without a task does not exist.
+are working on. Messages and proof are retained with the task until explicit
+cleanup/retention (closing a task does not delete them). No global inbox
+anymore — a message without a task does not exist.
 """
 
 from __future__ import annotations

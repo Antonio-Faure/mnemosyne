@@ -1,4 +1,4 @@
-"""Reuse the local Chrome session when a host refuses a plain HTTP client.
+"""Single owner of the local Chrome/CDP session.
 
 Some public institutions sit behind a bot filter that returns 403 to every
 non-browser client, even from the same IP. The container already runs a real
@@ -9,16 +9,25 @@ replay them with the same User-Agent.
 This is not a proxy or a mirror: the request still reaches the institution's
 own server, from the same machine and the same address. The browser session is
 the operator's own; no captcha is solved by the agent.
+
+One Chrome means one CDP pilot at a time: every harvest takes the shared
+activation lock (``data/.browser-cdp.lock``), so it can never open a tab while
+the browser agent is working. A busy lock fails cleanly (``None``) and the
+caller may retry later.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import fcntl
 import json
 import os
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, TypeVar
 from urllib.parse import quote
 
 import httpx
@@ -26,17 +35,21 @@ import httpx
 from mnemosyne.browser import cdp_url
 from mnemosyne.logger import get_logger
 
-log = get_logger("browser.cookies")
+log = get_logger("browser.session")
 
 DEFAULT_HOSTS = ("gallica.bnf.fr",)
 _COOKIE_TTL = float(os.environ.get("MNEMOSYNE_BROWSER_COOKIE_TTL", "900"))
 _NEGATIVE_TTL = 120.0
 _HARVEST_TIMEOUT = 12.0
 _LOAD_SETTLE = 4.0
+_LOCK_FILENAME = ".browser-cdp.lock"
+LOCK_POLL_S = 0.05
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
-class BrowserSession:
+class BrowserCookieSession:
     host: str
     user_agent: str
     cookies: dict[str, str]
@@ -51,7 +64,7 @@ class BrowserSession:
 
 
 #: host -> (expiry on the monotonic clock, session or None for a negative hit)
-_CACHE: dict[str, tuple[float, BrowserSession | None]] = {}
+_CACHE: dict[str, tuple[float, BrowserCookieSession | None]] = {}
 
 
 def enabled() -> bool:
@@ -66,21 +79,100 @@ def allowed_hosts() -> tuple[str, ...]:
     return tuple(part.strip().lower() for part in raw.split(",") if part.strip())
 
 
-def host_allowed(url_or_host: str) -> bool:
+def _normalise_host(url_or_host: str) -> str:
     value = (url_or_host or "").strip().lower()
     if "://" in value:
         try:
             value = httpx.URL(value).host or ""
         except (httpx.InvalidURL, ValueError):
-            return False
-    host = value.rstrip(".")
+            return ""
+    return value.rstrip(".")
+
+
+def host_allowed(url_or_host: str) -> bool:
+    host = _normalise_host(url_or_host)
     if not host:
         return False
-    return any(host == allowed or host.endswith("." + allowed) for allowed in allowed_hosts())
+    return any(
+        host == allowed or host.endswith("." + allowed) for allowed in allowed_hosts()
+    )
 
 
 def clear() -> None:
     _CACHE.clear()
+
+
+def invalidate(url_or_host: str) -> None:
+    """Forget the cached browser session for this URL or host."""
+    host = _normalise_host(url_or_host)
+    if host:
+        _CACHE.pop(host, None)
+
+
+def _default_data_path() -> Path:
+    raw = os.environ.get("MNEMOSYNE_DATA_DIR")
+    if raw:
+        return Path(raw)
+    try:
+        from mnemosyne.config import get_config
+
+        return Path(get_config().data_path)
+    except Exception:  # noqa: BLE001 - keep the lock working outside the app
+        return Path("data")
+
+
+def _lock_path(data_path: str | Path | None = None) -> Path:
+    base = Path(data_path) if data_path is not None else _default_data_path()
+    return base / _LOCK_FILENAME
+
+
+@contextlib.asynccontextmanager
+async def cdp_activation_lock(
+    data_path: str | Path | None = None,
+    *,
+    timeout_s: float | None = 5.0,
+) -> AsyncIterator[Path]:
+    """Cross-process exclusive CDP lock stored under the data directory.
+
+    Non-blocking ``flock`` attempts in a short async loop. Raises ``TimeoutError``
+    when the lock cannot be taken within ``timeout_s`` (``None`` waits forever).
+    """
+    path = _lock_path(data_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    acquired = False
+    try:
+        deadline = None if timeout_s is None else time.monotonic() + max(0.0, timeout_s)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(f"CDP activation lock busy: {path}") from None
+                await asyncio.sleep(LOCK_POLL_S)
+        yield path
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+async def cdp_ready(timeout_s: float = 3.0) -> bool:
+    """True when the local Chrome DevTools endpoint answers /json/version."""
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as http:
+            response = await http.get(cdp_url().rstrip("/") + "/json/version")
+        return response.status_code == 200
+    except Exception:  # noqa: BLE001 - readiness is a boolean, never an exception
+        return False
 
 
 def _domain_matches(cookie_domain: str, host: str) -> bool:
@@ -105,9 +197,7 @@ def _select_cookies(raw: list[dict[str, Any]], host: str) -> dict[str, str]:
     return selected
 
 
-async def _cdp_json(
-    client: httpx.AsyncClient, method: str, path: str
-) -> Any:
+async def _cdp_json(client: httpx.AsyncClient, method: str, path: str) -> Any:
     response = await client.request(method, cdp_url().rstrip("/") + path)
     response.raise_for_status()
     return response.json()
@@ -125,7 +215,7 @@ async def _wait_for_load(ws: Any, timeout: float) -> bool:
     return False
 
 
-async def _harvest(host: str) -> BrowserSession | None:
+async def _harvest(host: str) -> BrowserCookieSession | None:
     """Open https://host/ in the local Chrome and return its cookies."""
     base = cdp_url().rstrip("/")
     target_id: str | None = None
@@ -179,7 +269,7 @@ async def _harvest(host: str) -> BrowserSession | None:
         if not cookies:
             log.debug("no browser cookie obtained for %s", host)
             return None
-        return BrowserSession(
+        return BrowserCookieSession(
             host=host,
             user_agent=user_agent,
             cookies=cookies,
@@ -202,14 +292,20 @@ async def _harvest(host: str) -> BrowserSession | None:
                 pass
 
 
-async def session_for(url: str, *, force: bool = False) -> BrowserSession | None:
-    """Return a cached or freshly harvested Chrome session for this URL's host."""
+async def cookies_for(
+    url: str,
+    *,
+    force: bool = False,
+    lease_timeout_s: float = 0.5,
+) -> BrowserCookieSession | None:
+    """Return a cached or freshly harvested Chrome session for this URL's host.
+
+    Busy CDP lock => ``None`` without touching CDP and without caching a
+    negative hit (the next call retries cleanly).
+    """
     if not enabled() or not host_allowed(url):
         return None
-    try:
-        host = (httpx.URL(url).host or "").lower()
-    except (httpx.InvalidURL, ValueError):
-        return None
+    host = _normalise_host(url)
     if not host:
         return None
 
@@ -218,16 +314,60 @@ async def session_for(url: str, *, force: bool = False) -> BrowserSession | None
     if cached and not force and cached[0] > now:
         return cached[1]
 
-    session = await _harvest(host)
-    _CACHE[host] = (
-        now + (_COOKIE_TTL if session is not None else _NEGATIVE_TTL),
-        session,
-    )
-    if session is not None:
-        log.info(
-            "browser session for %s: %d cookie(s), UA %s",
-            host,
-            len(session.cookies),
-            session.user_agent.split(" ", 1)[0],
-        )
-    return session
+    try:
+        async with cdp_activation_lock(_default_data_path(), timeout_s=lease_timeout_s):
+            now = time.monotonic()
+            cached = _CACHE.get(host)
+            if cached and not force and cached[0] > now:
+                return cached[1]
+            if not await cdp_ready():
+                _CACHE[host] = (time.monotonic() + _NEGATIVE_TTL, None)
+                return None
+            session = await _harvest(host)
+            now = time.monotonic()
+            _CACHE[host] = (
+                now + (_COOKIE_TTL if session is not None else _NEGATIVE_TTL),
+                session,
+            )
+            if session is not None:
+                log.info(
+                    "browser session for %s: %d cookie(s), UA %s",
+                    host,
+                    len(session.cookies),
+                    session.user_agent.split(" ", 1)[0],
+                )
+            return session
+    except TimeoutError:
+        log.debug("browser cookie harvest for %s skipped: CDP lock busy", host)
+        return None
+
+
+def _is_403_response(response: Any) -> bool:
+    return getattr(response, "status_code", None) == 403
+
+
+async def with_cookie_retry(
+    url: str,
+    request_fn: Callable[[BrowserCookieSession | None], Awaitable[T]],
+    *,
+    is_403: Callable[[T], bool] | None = None,
+    retry_without_cookie: bool = False,
+) -> T:
+    """Run ``request_fn(None)``, retrying once with a Chrome session on 403.
+
+    The retry uses the same URL and the session's User-Agent/cookies. A second
+    403 invalidates the cached session for this host. ``retry_without_cookie``
+    lets callers that used to make one polite plain retry on 403 (imagecheck)
+    keep that behaviour when no Chrome session is available.
+    """
+    check_403 = is_403 or _is_403_response
+    response = await request_fn(None)
+    if not check_403(response):
+        return response
+    session = await cookies_for(url)
+    if session is None and not retry_without_cookie:
+        return response
+    retry = await request_fn(session)
+    if check_403(retry):
+        invalidate(url)
+    return retry

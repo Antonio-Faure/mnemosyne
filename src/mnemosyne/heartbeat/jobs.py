@@ -31,16 +31,9 @@ def _vault_get(ctx: JobContext):
 
 async def _browser_ready(ctx: JobContext) -> bool:
     """True when the dedicated Chrome CDP endpoint responds."""
-    import httpx
+    from mnemosyne.browser.session import cdp_ready
 
-    from mnemosyne.browser import cdp_url
-
-    try:
-        async with httpx.AsyncClient(timeout=5) as client:
-            resp = await client.get(cdp_url().rstrip("/") + "/json/version")
-        return resp.status_code == 200
-    except Exception:  # noqa: BLE001
-        return False
+    return await cdp_ready()
 
 
 @dataclass
@@ -402,14 +395,19 @@ async def handle_telegram(ctx: JobContext, job: Job) -> dict | None:
 
 @handler("email_watch")
 async def handle_email_watch(ctx: JobContext, job: Job) -> dict | None:
-    """IMAP watcher: wake tasks parked on a matching email."""
+    """IMAP watcher: wake tasks parked on a matching email.
+
+    ``poll_once`` also processes wait timeouts when IMAP is unavailable or the
+    feature was disabled after the wait was registered, so it must run every
+    tick regardless of ``email.enabled``.
+    """
     from mnemosyne.mailwatch import poll_once
 
-    if not ctx.config.email.enabled:
-        return {"interval_s": 300}
     handled = await poll_once(ctx.config, ctx.engine.db, _vault_get(ctx))
     if handled:
         log.info("email watch: %d attente(s) traitée(s)", handled)
+    if not ctx.config.email.enabled:
+        return {"interval_s": 300}
     return {"interval_s": max(10, ctx.config.email.poll_interval_s)}
 
 

@@ -17,10 +17,20 @@ docker compose up -d --build
 ```
 
 Conteneurs :
-- `mnemosyne` — heartbeat + Chrome headful (Xvfb) + browser-harness + CDP 9222,
-  tout en uid 1000. Il n'expose pas d'API.
+- `mnemosyne` — heartbeat + Chrome headful (Xvfb) supervisé par
+  `docker/chrome-supervisor.sh` (relance automatique, verrous `Singleton*`
+  nettoyés, log `/tmp/chrome.log` borné/rotationné) + browser-harness + CDP
+  9222, tout en uid 1000. Il n'expose pas d'API.
 - `observatory` — API et page de recherche sur
   <http://127.0.0.1:8090/explorer> (`/search`, `/search/stream`).
+
+Le profil Chrome persiste dans `data/chrome-profile/` (volume monté) : c'est la
+seule vérité durable de session (compte Google/Gmail, mots de passe). Une seule
+couche `src/mnemosyne/browser/session.py` possède CDP : la récolte de cookies
+sur 403 prend le verrou CDP partagé, échoue proprement si un navigateur
+travaille, et invalide son cache mémoire à chaque 403 ; elle n'ouvre jamais
+d'onglet concurrent de l'agent. Toute activation navigateur vérifie CDP avant
+de démarrer.
 
 Le conteneur `mnemosyne` lit aussi le token OpenCode caché (montage lecture seule
 de `~/.local/share/opencode` → `/opencode-auth`).
@@ -91,6 +101,39 @@ Le Chrome du conteneur est exposé en VNC + CDP :
 Le heartbeat (P2) réutilise cette session pour lire les codes de vérification et
 envoyer les mails de demande d'accès. Le même noVNC sert à résoudre un
 captcha/phone-verify à la main quand Telegram t'alerte.
+
+**Compte unique et préflight** : le compte Google/Gmail connecté dans Chrome
+doit être exactement `identity.agent_email` (`config/config.yaml`). Avant toute
+mission e-mail, l'agent vérifie ce compte dans Gmail (préflight) : s'il diffère,
+il s'arrête sans brouillon, sans approbation et sans attente.
+
+### Veille IMAP (`wait_for_email` / `request_email_approval`)
+
+Pour que `wait_for_email` et `request_email_approval` fonctionnent (sinon ils
+échouent tôt) :
+
+1. dans le compte Gmail `identity.agent_email`, activer IMAP et créer un **mot
+   de passe d'application** ;
+2. dans `config/config.yaml` : `email.enabled: true`, `email.imap_host:
+   imap.gmail.com`, `email.imap_port: 993`, `email.folder: INBOX` ;
+3. dans `.env` (ou le vault) :
+   ```bash
+   MNEMOSYNE_EMAIL_USER=archivist.mnemosyne@gmail.com   # = identity.agent_email (normalisé)
+   MNEMOSYNE_EMAIL_PASSWORD=xxxx-xxxx-xxxx-xxxx         # app password Gmail
+   ```
+   Variante vault : `mnemosyne vault set mnemosyne_email_password <app-password>`
+   (et `mnemosyne_email_user` si besoin) ;
+4. redémarrer le conteneur : le job `email_watch` interroge la boîte en lecture
+   seule. `timeout_s=0` (défaut de `wait_for_email`) = aucun timeout ; un
+   `timeout_s > 0` réveille la tâche avec `[EMAIL WAIT #N TIMEOUT]`. Les
+   timeouts s'évaluent même si IMAP est momentanément indisponible.
+
+Une question opérateur (`ask_operator` / `request_email_approval`) ou une
+attente d'e-mail **gare** la tâche sans occuper le worker ; `mnemosyne queue
+list` montre `⏳ attend ta réponse`, `⏳ attend approbation e-mail` ou `📧 attend
+un email`. `mnemosyne queue cancel-wait <task_id>` annule questions et attentes
+d'une tâche active sans l'annuler ; `mnemosyne queue cancel <task_id>` annule la
+tâche et ferme ses enfants.
 
 > Le CDP (9222) n'est **pas** exposé à l'hôte : Chrome 154 n'écoute que sur
 > `127.0.0.1` **dans le conteneur**. L'app y accède en `127.0.0.1:9222`
@@ -183,7 +226,7 @@ sudo tailscale set --accept-routes=false
 
 ## 4bis. Telegram — dialogue avec l'agent (obligatoire)
 
-Canal d'alerte **et** de dialogue : l'agent peut toujours poser une question à
+Canal d'alerte **et** de dialogue : l'agent peut poser une question à
 l'opérateur quand il est bloqué (captcha, phone verify, refus, action risquée).
 
 Configuration (`.env`) :
@@ -205,9 +248,19 @@ Mise en service (une fois) : ouvre la conversation du bot dans Telegram et envoi
 `/start`. Sans ça, Telegram refuse que le bot écrive le premier (« chat not found »).
 
 Deux sens :
-- **agent → toi** : alertes, questions (`Notifier.ask`) ;
-- **toi → agent** : tu **réponds au bot** ; le heartbeat lit tes messages à chaque
-  tick et les verse dans `control/inbox.md` + journal (traités comme `mnemosyne say`).
+- **agent → opérateur** : alertes (sortant) et questions (`ask_operator`,
+  `request_email_approval`) enregistrées dans `operator_asks` puis expédiées
+  par le bot de l'agent ;
+- **opérateur → agent** : le listener Telegram **long poll** permanent
+  (`listen_forever`) route les boutons ou réponses texte vers
+  `deliver_operator_answer`, écrit la réponse dans `operator_asks` et dans la
+  boîte de la tâche, et réveille la tâche au tick suivant. Aucun traitement
+  synchrone dans l'appel d'outil.
+
+Une question ou approbation e-mail n'a **aucun timeout** : la tâche reste garée
+jusqu'à la réponse ou `queue cancel-wait`. Pour une approbation e-mail, seul
+`Valide — envoyer` approuve ; toute autre réponse refuse. Détail :
+`docs/OPERATEUR-TELEGRAM.md`.
 
 Vérifs :
 ```bash
@@ -356,7 +409,13 @@ mnemosyne llm test      # un aller-retour ; doit répondre "OK"
 
 ## 6. Dépannage
 
-- `chrome cdp: unreachable` → `docker compose restart mnemosyne` puis attendre ~5 s.
+- `chrome cdp: unreachable` → le superviseur relance Chrome ; vérifier
+  `/tmp/chrome.log` puis `docker compose restart mnemosyne` si besoin, attendre
+  ~5 s. Une récolte de cookies pendant une activation navigateur échoue
+  proprement (verrou CDP occupé) et réessaie au prochain 403.
+- `wait_for_email` / `request_email_approval` échoue tôt → vérifier
+  `email.enabled`, l'hôte IMAP, `MNEMOSYNE_EMAIL_USER == identity.agent_email`
+  et `MNEMOSYNE_EMAIL_PASSWORD` (app password).
 - `No LLM API key` → vérifie `OPENCODE_AUTH_PATH` (montage) ou `mnemosyne vault set`.
 - Heartbeat qui boucle sur une source → regarder `mnemosyne status`, le gouverneur
   met la source en cooldown après un 403/429.

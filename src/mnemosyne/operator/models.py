@@ -10,6 +10,39 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+#: Imposed labels for the operator approval question of an outgoing email.
+EMAIL_APPROVAL_APPROVE_LABEL = "Valide — envoyer"
+EMAIL_APPROVAL_REJECT_LABEL = "Refuse"
+
+
+def email_approval_options(
+    options: list[dict] | None = None,
+) -> list[dict[str, str]]:
+    """Canonical approval options; caller descriptions may be kept, labels forced.
+
+    The labels are the operator contract: only `Valide — envoyer` approves a
+    draft, any other answer refuses it.  At most two options are kept in the
+    canonical order.
+    """
+    descriptions = [""] * 2
+    for index, option in enumerate(options or []):
+        if index >= 2 or not isinstance(option, dict):
+            continue
+        description = str(option.get("description") or "").strip()
+        if description:
+            descriptions[index] = description
+    result: list[dict[str, str]] = []
+    for label, description in zip(
+        (EMAIL_APPROVAL_APPROVE_LABEL, EMAIL_APPROVAL_REJECT_LABEL),
+        descriptions,
+        strict=True,
+    ):
+        item = {"label": label}
+        if description:
+            item["description"] = description
+        result.append(item)
+    return result
+
 
 class OperatorOption(BaseModel):
     label: str = Field(description="Short button label (2-40 chars)")
@@ -40,16 +73,25 @@ class AskOperatorParams(BaseModel):
 class WaitForEmailParams(BaseModel):
     """Criteria for parking the task until a matching email arrives.
 
-    At least one of ``from_address`` / ``in_reply_to`` is required. The watcher
-    reads the configured IMAP mailbox, matches new messages against these
-    criteria, and injects the email into the task mailbox.
+    At least one of ``send_id``, ``from_address`` or ``in_reply_to`` is
+    required (``subject_contains`` alone is too broad). With ``send_id`` the
+    watcher derives the recipient, subject and Message-ID from the sent email.
+    The watcher reads the configured IMAP mailbox, matches new messages
+    against these criteria, and injects the email into the task mailbox.
     """
 
+    send_id: int | None = Field(
+        default=None,
+        description=(
+            "Id of the sent email (statut sent) this wait expects a reply to; "
+            "the recipient, subject and Message-ID are derived from it."
+        ),
+    )
     from_address: str | None = Field(
         default=None,
         description=(
-            "Expected sender address (or substring of the From header), e.g. "
-            "the person or institution you emailed."
+            "Expected sender: an exact address (person@example.org) or a "
+            "domain suffix (@example.org). Substrings without '@' are refused."
         ),
     )
     subject_contains: str | None = Field(

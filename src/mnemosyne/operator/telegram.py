@@ -26,10 +26,16 @@ from typing import Any
 
 import httpx
 
-from mnemosyne.agents.mailbox import OPERATOR, Mailbox
+from mnemosyne import email_store
+from mnemosyne.agents.mailbox import OPERATOR
 from mnemosyne.config import Config, OperatorBotConfig
-from mnemosyne.db import Database
+from mnemosyne.db import TASK_TERMINAL, Database
 from mnemosyne.logger import get_logger
+from mnemosyne.observatory import events
+from mnemosyne.operator.models import (
+    EMAIL_APPROVAL_APPROVE_LABEL,
+    email_approval_options,
+)
 from mnemosyne.util import utcnow_iso
 
 log = get_logger("operator")
@@ -291,6 +297,101 @@ async def send_ask(config: Config, agent: str, ask: dict, vault_get) -> tuple[st
     return chat_id, last_message_id
 
 
+def _record_mailbox_event(
+    db: Database,
+    sender: str,
+    recipient: str,
+    body: str,
+    message_id: int,
+    task_id: int,
+    *,
+    redacted: bool = False,
+) -> None:
+    """Best-effort mailbox event; approval markers never log their body.
+
+    Operator actions (Telegram listener, ``mnemosyne answer``) run outside an
+    agent activation context, so this records explicitly against the task
+    session instead of relying on ``events.record``.
+    """
+    payload: dict[str, Any] = {
+        "from": sender,
+        "to": recipient,
+        "message_id": message_id,
+        "task_id": task_id,
+    }
+    if redacted:
+        payload["preview"] = "[question d'approbation e-mail]"
+    else:
+        payload["preview"] = events.preview(body.strip(), 400)
+        payload["body"] = body.strip()[:2000]
+    events.record_for(
+        db,
+        events.task_session_id(int(task_id)),
+        "mailbox.message",
+        payload,
+        actor=sender,
+    )
+    log.info(
+        "mail #%s (tâche #%s) %s → %s: %s",
+        message_id,
+        task_id,
+        sender,
+        recipient,
+        "[question d'approbation e-mail]" if redacted else body.strip()[:160],
+    )
+
+
+def _emit_email_event(
+    db: Database,
+    kind: str,
+    send: dict[str, Any],
+    *,
+    ask_id: str,
+    actor: str | None = None,
+) -> None:
+    """Emit an email lifecycle event after the outer transaction committed.
+
+    Uses ``record_for`` because the operator listener and CLI are not inside
+    an activation context (where ``events.record`` is a no-op).
+    """
+    payload = {
+        "send_id": int(send["id"]),
+        "task_id": int(send["task_id"]),
+        "status": send["status"],
+        "message_hash": send["message_hash"],
+        "ask_id": ask_id,
+    }
+    events.record_for(
+        db,
+        events.task_session_id(int(send["task_id"])),
+        kind,
+        payload,
+        actor=actor or send.get("agent") or "system",
+    )
+
+
+def _open_task_for_ask(db: Database, task_id: int) -> dict:
+    task = db.get_task(int(task_id))
+    if task is None:
+        raise ValueError(f"tâche #{task_id} introuvable")
+    if str(task.get("status") or "") in TASK_TERMINAL:
+        raise ValueError(
+            f"tâche #{task_id} terminale ({task.get('status')}) : question refusée"
+        )
+    return task
+
+
+def _queued_position(pending: list[dict], agent: str, ask_id: str) -> bool:
+    agent_pending = [
+        ask for ask in pending if str(ask.get("agent") or "") == agent
+    ]
+    position = next(
+        (index for index, ask in enumerate(agent_pending) if ask["id"] == ask_id),
+        0,
+    )
+    return position > 0
+
+
 def register_ask(
     db: Database,
     *,
@@ -299,52 +400,37 @@ def register_ask(
     question: str,
     options: list[dict[str, Any]],
     image_url: str | None = None,
+    kind: str = "question",
+    ref_type: str | None = None,
+    ref_id: str | None = None,
+    expected_hash: str | None = None,
 ) -> dict[str, Any]:
     """Register an operator question without waiting; the task is parked.
 
-    The question is stored (`operator_asks`), posted in the task's mailbox
-    (`agent -> operator`) and delivered later by `send_due_asks` /
-    `next_ask_to_send`. No sleep or polling happens here: the agent's finish
-    tool ends its turn and the worker is free for another task.
-
-    Idempotent for a task that already has a pending question: the same
-    `ask_id` is returned without posting a second mailbox message. Questions
-    for the same agent are queued (`queued=True`) and only one is displayed at
-    a time until the previous one is answered.
+    Message, marker and ask row are written in one SQLite transaction: a
+    failure leaves no orphan `agent -> operator` message parking the task.
+    Idempotent for a task/agent that already has a pending question; a missing
+    or terminal task is refused. Delivery belongs to `send_due_asks`.
     """
+    _open_task_for_ask(db, task_id)
     pending = db.list_asks("pending")
     same_task = next(
         (
             ask
             for ask in pending
-            if int(ask.get("task_id") or 0) == task_id
+            if int(ask.get("task_id") or 0) == int(task_id)
             and str(ask.get("agent") or "") == agent
         ),
         None,
     )
     if same_task is not None:
-        agent_pending = [
-            ask for ask in pending if str(ask.get("agent") or "") == agent
-        ]
-        position = next(
-            (
-                index
-                for index, ask in enumerate(agent_pending)
-                if ask["id"] == same_task["id"]
-            ),
-            0,
-        )
         return {
             "ask_id": same_task["id"],
             "status": "pending",
-            "queued": position > 0,
+            "queued": _queued_position(pending, agent, same_task["id"]),
         }
 
-    agent_pending = [
-        ask for ask in pending if str(ask.get("agent") or "") == agent
-    ]
     ask_id = secrets.token_hex(5)
-    mailbox = Mailbox(db)
     body = question_text(
         {
             "agent": agent,
@@ -354,28 +440,139 @@ def register_ask(
             "image_url": image_url,
         }
     )
-    message_id = mailbox.post(agent, OPERATOR, body, task_id)
-    try:
-        db.create_ask(
-            ask_id,
-            task_id,
-            agent,
-            question,
-            options,
-            message_id=message_id,
-            image_url=image_url,
+    with db._lock:
+        try:
+            current = db._conn.execute(
+                "SELECT status FROM tasks WHERE id = ?", (int(task_id),)
+            ).fetchone()
+            if current is None or str(current["status"]) in TASK_TERMINAL:
+                raise ValueError(
+                    f"tâche #{task_id} terminale ou absente : question refusée"
+                )
+            message_id = db.post_message(agent, OPERATOR, body, task_id, commit=False)
+            db.create_ask(
+                ask_id,
+                task_id,
+                agent,
+                question,
+                options,
+                message_id=message_id,
+                image_url=image_url,
+                kind=kind,
+                ref_type=ref_type,
+                ref_id=ref_id,
+                expected_hash=expected_hash,
+                commit=False,
+            )
+            db._conn.commit()
+        except Exception:
+            db._conn.rollback()
+            raise
+    _record_mailbox_event(db, agent, OPERATOR, body, message_id, int(task_id))
+    queued = bool(
+        [ask for ask in pending if str(ask.get("agent") or "") == agent]
+    )
+    return {"ask_id": ask_id, "status": "pending", "queued": queued}
+
+
+def register_email_approval_ask(
+    db: Database,
+    *,
+    send_id: int,
+    task_id: int,
+    agent: str,
+    question: str,
+    options: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Atomically move a draft to `pending_approval` and ask the operator.
+
+    The send transition, the approval question and its mailbox marker are one
+    transaction (full rollback on failure).  Labels are imposed:
+    `Valide — envoyer` / `Refuse`.  One pending approval question per send.
+    """
+    _open_task_for_ask(db, task_id)
+    send = email_store.get_send(db, int(send_id))
+    if send is None:
+        raise ValueError(f"envoi e-mail #{send_id} introuvable")
+    if int(send["task_id"]) != int(task_id):
+        raise ValueError(
+            f"envoi e-mail #{send_id} n'appartient pas à la tâche #{task_id}"
         )
-    except Exception:
-        # Never leave an orphan agent -> operator message parking the task.
-        mailbox.mark(
-            message_id, "failed", note="création de la question opérateur échouée"
+    pending = db.list_asks("pending")
+    existing = next(
+        (
+            ask
+            for ask in pending
+            if ask.get("kind") == "email_approval"
+            and ask.get("ref_type") == "email_send"
+            and str(ask.get("ref_id") or "") == str(send_id)
+        ),
+        None,
+    )
+    if existing is not None:
+        return {
+            "ask_id": existing["id"],
+            "status": "pending",
+            "queued": _queued_position(pending, agent, existing["id"]),
+        }
+    if send["status"] != "draft":
+        raise ValueError(
+            f"envoi e-mail #{send_id} ne peut pas demander approbation au statut "
+            f"{send['status']}"
         )
-        raise
-    return {
-        "ask_id": ask_id,
-        "status": "pending",
-        "queued": bool(agent_pending),
-    }
+
+    approval_options = email_approval_options(options)
+    ask_id = secrets.token_hex(5)
+    body = question_text(
+        {
+            "agent": agent,
+            "task_id": task_id,
+            "question": question,
+            "options": json.dumps(approval_options),
+            "image_url": None,
+        }
+    )
+    with db._lock:
+        try:
+            current = db._conn.execute(
+                "SELECT status FROM tasks WHERE id = ?", (int(task_id),)
+            ).fetchone()
+            if current is None or str(current["status"]) in TASK_TERMINAL:
+                raise ValueError(
+                    f"tâche #{task_id} terminale ou absente : approbation refusée"
+                )
+            updated = email_store.set_pending_approval(
+                db, int(send_id), commit=False
+            )
+            message_id = db.post_message(agent, OPERATOR, body, task_id, commit=False)
+            db.create_ask(
+                ask_id,
+                task_id,
+                agent,
+                question,
+                approval_options,
+                message_id=message_id,
+                image_url=None,
+                kind="email_approval",
+                ref_type="email_send",
+                ref_id=str(int(send_id)),
+                expected_hash=updated["message_hash"],
+                commit=False,
+            )
+            db._conn.commit()
+        except Exception:
+            db._conn.rollback()
+            raise
+    _emit_email_event(
+        db, "email.submitted", updated, ask_id=ask_id, actor=agent
+    )
+    _record_mailbox_event(
+        db, agent, OPERATOR, body, message_id, int(task_id), redacted=True
+    )
+    queued = bool(
+        [ask for ask in pending if str(ask.get("agent") or "") == agent]
+    )
+    return {"ask_id": ask_id, "status": "pending", "queued": queued}
 
 
 def _awaiting_answer(ask: dict) -> bool:
@@ -399,6 +596,21 @@ def next_ask_to_send(
     pending = db.list_asks(status="pending")
     if since:
         pending = [ask for ask in pending if str(ask.get("created_at") or "") >= since]
+    # Only questions belonging to a currently running task can be delivered:
+    # task closure/migration closes the others, this join is the safety net.
+    runnable: list[dict] = []
+    task_running: dict[int, bool] = {}
+    for ask in pending:
+        try:
+            tid = int(ask.get("task_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if tid not in task_running:
+            task = db.get_task(tid)
+            task_running[tid] = task is not None and task.get("status") == "running"
+        if task_running[tid]:
+            runnable.append(ask)
+    pending = runnable
     skip = exclude_agents or set()
     busy = {
         str(ask.get("agent") or "")
@@ -484,13 +696,147 @@ async def send_next_ask(
     return ask if await _deliver_one(config, db, ask, vault_get) else None
 
 
-def _deliver(db: Database, ask: dict, answer: str) -> None:
-    """Deliver the operator's answer into the task mailbox and close the ask."""
-    mailbox = Mailbox(db)
-    mailbox.post(OPERATOR, ask["agent"], answer, ask["task_id"])
-    if ask.get("message_id"):
-        mailbox.mark(ask["message_id"], "handled", note="répondu par l'opérateur")
-    db.answer_ask(ask["id"], answer)
+def deliver_operator_answer(
+    db: Database,
+    ask_id: str,
+    answer: str,
+    *,
+    decision: str = "answer",
+    via: str = "telegram",
+) -> dict[str, Any] | None:
+    """Atomically deliver an operator answer and close the ask.
+
+    Requires a `pending` ask and a `running` task.  For an `email_approval`
+    question, only an exact `Valide — envoyer` approves and only when the send
+    is still `pending_approval` with the expected hash; any other answer rejects
+    it.  Stale/invalid calls return ``None`` without mutating anything.  The
+    mailbox answer, marker closure and ask status commit together, so a double
+    tap or CLI retry never duplicates the answer.
+    """
+    cleaned = str(answer if answer is not None else "").strip()
+    if not cleaned:
+        return None
+    now = utcnow_iso()
+    email_event_kind: str | None = None
+    approval_send: dict[str, Any] | None = None
+    with db._lock:
+        ask = db._conn.execute(
+            "SELECT * FROM operator_asks WHERE id = ?", (str(ask_id),)
+        ).fetchone()
+        if ask is None or ask["status"] != "pending":
+            return None
+        task = db._conn.execute(
+            "SELECT id, status FROM tasks WHERE id = ?", (int(ask["task_id"]),)
+        ).fetchone()
+        if task is None or task["status"] != "running":
+            return None
+        try:
+            if ask["kind"] == "email_approval":
+                ref_type = str(ask["ref_type"] or "")
+                ref_id_text = str(ask["ref_id"] or "").strip()
+                expected_hash = str(ask["expected_hash"] or "")
+                if ref_type != "email_send" or not ref_id_text or not expected_hash:
+                    return None
+                try:
+                    send_id = int(ref_id_text)
+                except ValueError:
+                    return None
+                send = db._conn.execute(
+                    "SELECT * FROM email_sends WHERE id = ?", (send_id,)
+                ).fetchone()
+                if send is None or int(send["task_id"]) != int(ask["task_id"]):
+                    return None
+                approve = cleaned == EMAIL_APPROVAL_APPROVE_LABEL
+                applied = email_store.apply_approval(
+                    db,
+                    send_id,
+                    ask_id=str(ask["id"]),
+                    expected_hash=expected_hash,
+                    decision=(
+                        EMAIL_APPROVAL_APPROVE_LABEL if approve else "Refuse"
+                    ),
+                    commit=False,
+                )
+                if not applied:
+                    if db._conn.in_transaction:
+                        db._conn.rollback()
+                    return None
+                approval_send = dict(
+                    db._conn.execute(
+                        "SELECT * FROM email_sends WHERE id = ?", (send_id,)
+                    ).fetchone()
+                )
+                email_event_kind = (
+                    "email.approved" if approve else "email.rejected"
+                )
+            cur = db._conn.execute(
+                """INSERT INTO messages
+                   (task_id, sender, recipient, body, status, created_at)
+                   VALUES (?, 'operator', ?, ?, 'pending', ?)""",
+                (int(ask["task_id"]), str(ask["agent"]), cleaned, now),
+            )
+            message_id = int(cur.lastrowid)
+            if ask["message_id"] is not None:
+                db._conn.execute(
+                    """UPDATE messages
+                       SET status = 'handled', handled_at = ?, note = ?
+                       WHERE id = ? AND status = 'pending'""",
+                    (
+                        now,
+                        f"répondu par l'opérateur ({via})",
+                        int(ask["message_id"]),
+                    ),
+                )
+            cur = db._conn.execute(
+                """UPDATE operator_asks
+                   SET status = 'answered', answer = ?, answered_at = ?
+                   WHERE id = ? AND status = 'pending'""",
+                (cleaned, now, str(ask["id"])),
+            )
+            if not cur.rowcount:
+                db._conn.rollback()
+                return None
+            db._conn.commit()
+        except Exception:
+            db._conn.rollback()
+            raise
+        result: dict[str, Any] = {
+            "ask_id": str(ask["id"]),
+            "task_id": int(ask["task_id"]),
+            "agent": str(ask["agent"]),
+            "answer": cleaned,
+            "status": "answered",
+            "decision": decision,
+            "via": via,
+            "kind": str(ask["kind"] or "question"),
+            "message_id": message_id,
+        }
+        if approval_send is not None:
+            result["send_id"] = int(approval_send["id"])
+            result["email_status"] = approval_send["status"]
+    if email_event_kind is not None and approval_send is not None:
+        _emit_email_event(
+            db,
+            email_event_kind,
+            approval_send,
+            ask_id=str(ask_id),
+            actor=str(ask["agent"]),
+        )
+    _record_mailbox_event(
+        db,
+        "operator",
+        str(ask["agent"]),
+        cleaned,
+        message_id,
+        int(ask["task_id"]),
+    )
+    log.info(
+        "operator: réponse à la question %s (tâche #%s, via %s)",
+        ask_id,
+        ask["task_id"],
+        via,
+    )
+    return result
 
 
 def handle_update(db: Database, agent: str, update: dict) -> dict | None:
@@ -513,8 +859,17 @@ def handle_update(db: Database, agent: str, update: dict) -> dict | None:
         if not parts[2].isdigit() or int(parts[2]) >= len(options):
             return None
         answer = options[int(parts[2])]["label"]
-        _deliver(db, ask, answer)
-        return {"kind": "answered", "ask": ask, "answer": answer, "callback_id": query.get("id")}
+        delivered = deliver_operator_answer(
+            db, ask["id"], answer, via="telegram"
+        )
+        if delivered is None:
+            return {"kind": "stale", "callback_id": query.get("id")}
+        return {
+            "kind": "answered",
+            "ask": ask,
+            "answer": answer,
+            "callback_id": query.get("id"),
+        }
 
     message = update.get("message")
     if message:
@@ -533,7 +888,11 @@ def handle_update(db: Database, agent: str, update: dict) -> dict | None:
                 continue
             if replied_to in (ask.get("tg_message_id"), ask.get("tg_prompt_id")):
                 answer = text[:_MAX_ANSWER]
-                _deliver(db, ask, answer)
+                delivered = deliver_operator_answer(
+                    db, ask["id"], answer, via="telegram"
+                )
+                if delivered is None:
+                    return None
                 return {"kind": "answered", "ask": ask, "answer": answer, "custom": True}
     return None
 

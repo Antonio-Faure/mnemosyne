@@ -277,11 +277,13 @@ class OperatorConfig(BaseModel):
 
 
 class EmailConfig(BaseModel):
-    """IMAP mailbox watched for the browser agent's `wait_for_email` tool.
+    """IMAP mailbox watched for the browser agent's ``wait_for_email`` tool.
 
     The watcher is deliberately keyless at the app level: credentials come from
     the environment (or the vault under the lowercased env name), never from
-    `config.yaml`. `enabled: false` keeps the heartbeat from opening a socket.
+    ``config.yaml``. ``enabled: false`` keeps the heartbeat from opening a
+    socket. ``watcher_ready()`` also requires the IMAP username to match
+    ``identity.agent_email`` and refuses early otherwise.
     """
 
     enabled: bool = False

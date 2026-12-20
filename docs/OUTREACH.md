@@ -28,6 +28,10 @@ par e-mail.
 
 ## Avant d'écrire — checklist obligatoire
 
+- [ ] **Préflight Gmail** : dans Chrome, le compte Gmail connecté est le compte
+      unique `identity.agent_email` (`config/config.yaml`), et la veille IMAP
+      est prête (même compte, `docs/EMAIL-WAIT.md`). Sinon : pas de brouillon,
+      pas de demande d'approbation, pas d'attente — signale le blocage.
 - [ ] **Adresse trouvée sur le site officiel** (page contact, footer, mentions
       légales), pas seulement dans un annuaire.
 - [ ] **Domaine officiel vérifié** (le site répond ; le domaine a des MX).
@@ -42,9 +46,33 @@ par e-mail.
 - [ ] Signature **Archivist — système autonome du projet Mnemosyne**. Pas
       d'autre nom.
 - [ ] **Cc vérifiés un par un** (chaque adresse doit être vivante).
-- [ ] **Brouillon validé par l'opérateur** : destinataire, Cc, objet et corps
-      exacts présentés via `ask_operator`, réponse « Valide — envoyer ».
+- [ ] **Brouillon validé par l'opérateur** : le brouillon exact (À, Cc, objet,
+      corps complet) est soumis via `request_email_approval(send_id)` et
+      l'opérateur répond exactement **« Valide — envoyer »**. Toute autre
+      réponse est un refus.
 - [ ] Journal : destinataire, objet, date, canal.
+
+### Flux d'envoi outil (durable)
+
+1. `draft_email(to, cc, subject, body)` — crée l'unique brouillon actif et son
+   `message_hash` ; aucun envoi. Toute modification invalide une approbation.
+2. `request_email_approval(send_id)` — **outil de fin**, gare la tâche et affiche
+   à l'opérateur le brouillon exact avec **`Valide — envoyer`** / **`Refuse`**.
+   Ne rappelle jamais `finish` après ; n'utilise pas `ask_operator` pour cela.
+3. Après `Valide — envoyer` : `begin_email_send(send_id)` puis envoi immédiat du
+   brouillon exact dans Gmail via Chrome, vérification « Envoyés », fermeture de
+   la composition, puis `record_email_sent(send_id, message_id=...)`.
+4. En cas de crash en `sending` : **jamais de renvoi aveugle**. Vérifie d'abord
+   « Envoyés » dans Gmail : présent → `record_email_sent` ; absent →
+   `mark_email_send_failed(send_id, reason=...)`, puis nouveau brouillon et
+   nouvelle approbation.
+5. `wait_for_email(send_id=...)` — **outil de fin** pour attendre la réponse via
+   la veille IMAP (ou critères explicites `from_address` / `in_reply_to`).
+   `timeout_s=0` par défaut = aucun timeout. Ne rappelle pas `finish` après.
+
+Tout e-mail **rédigé par un agent** exige la validation du brouillon exact ; seuls
+les e-mails transactionnels générés par un site (code de vérification,
+confirmation d'inscription) en sont exclus.
 
 ## Personnalisation obligatoire
 
@@ -194,13 +222,21 @@ Nom officiel : « **Musée français du Pétrole** » (adjectif en minuscule) ou
 
 ## Après l'envoi
 
-1. Vérifier « Messages envoyés » (destinataire, objet, pièces jointes).
-2. Fermer la fenêtre de composition (aucun brouillon parasite).
-3. Surveiller les **rebonds** dans les 24 h.
-4. Consigner dans le journal : envoyé / délivré / rebond / formulaire.
-5. En cas de **550 / destinataire invalide** : ne jamais renvoyer à la même
+1. `record_email_sent(send_id, ...)` atteste l'envoi dans la base.
+2. Fermer la fenêtre de composition (aucun brouillon parasite) et vérifier
+   « Envoyés » dans Gmail (destinataire, objet, pièces jointes).
+3. Appeler `wait_for_email(send_id=...)` (**outil de fin**) pour attendre la
+   réponse de l'institution ; sans timeout (`timeout_s=0`, défaut), la tâche
+   reste garée jusqu'à la réponse ou l'annulation par l'opérateur.
+4. Surveiller les **rebonds** dans les 24 h ; un rebond DSN fiable lié à l'envoi
+   marque l'envoi `bounced`.
+5. Consigner dans le journal : envoyé / délivré / rebond / formulaire.
+6. En cas de **550 / destinataire invalide** : ne jamais renvoyer à la même
    adresse. Chercher un autre canal vivant (formulaire du site, institution de
    tutelle, réseau régional), et le documenter.
+7. Crash ou session interrompue pendant `sending` : vérifier Gmail
+   « Envoyés » avant tout `record_email_sent` ou `mark_email_send_failed` —
+   jamais de renvoi aveugle.
 
 ## Interdits
 
@@ -213,3 +249,5 @@ Nom officiel : « **Musée français du Pétrole** » (adjectif en minuscule) ou
   **Antonio Faure**, gestionnaire du projet.
 - Pas de secret, de clé ou de donnée personnelle dans un message.
 - Pas d'envoi à une adresse non vérifiée.
+- Pas d'envoi sans validation opérateur du brouillon exact ; pas de renvoi
+  aveugle après un crash en `sending`.

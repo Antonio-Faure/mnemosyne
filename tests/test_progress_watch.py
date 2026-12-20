@@ -130,10 +130,14 @@ async def test_every_browser_tool_goes_through_the_single_watch(config):
     from stirrup.core.models import EmptyParams
 
     from mnemosyne.agents.browser_agent import (
+        BeginEmailSendParams,
         BrowserAgentToolProvider,
         BrowserCodeParams,
+        DraftEmailParams,
         HelperNameParams,
+        MarkEmailSendFailedParams,
         PublishParams,
+        RecordEmailSentParams,
         RememberParams,
         SendMessageParams,
         WriteHelperParams,
@@ -141,7 +145,6 @@ async def test_every_browser_tool_goes_through_the_single_watch(config):
     )
     from mnemosyne.agents.mailbox import Mailbox
     from mnemosyne.db import Database
-    from mnemosyne.operator.models import WaitForEmailParams
 
     db = Database(config.db_file())
     provider = BrowserAgentToolProvider(config, Mailbox(db))
@@ -153,10 +156,13 @@ async def test_every_browser_tool_goes_through_the_single_watch(config):
         expected = {
             "browser", "list_helpers", "read_helper", "write_helper",
             "publish_helpers", "remember", "send_message",
-            "wait_for_email",
+            "draft_email", "begin_email_send", "record_email_sent",
+            "mark_email_send_failed",
         }
         assert set(tools) == expected
         assert "ask_operator" not in tools
+        assert "wait_for_email" not in tools
+        assert "request_email_approval" not in tools
         params = {
             "browser": BrowserCodeParams(code="pass"),
             "list_helpers": EmptyParams(),
@@ -165,7 +171,14 @@ async def test_every_browser_tool_goes_through_the_single_watch(config):
             "publish_helpers": PublishParams(summary="test"),
             "send_message": SendMessageParams(to="coder", body="hello"),
             "remember": RememberParams(key="pytest_probe", value="v"),
-            "wait_for_email": WaitForEmailParams(from_address="person@example.org"),
+            "draft_email": DraftEmailParams(
+                to=["person@example.org"], subject="Test", body="Corps"
+            ),
+            "begin_email_send": BeginEmailSendParams(send_id=1),
+            "record_email_sent": RecordEmailSentParams(send_id=1),
+            "mark_email_send_failed": MarkEmailSendFailedParams(
+                send_id=1, reason="test"
+            ),
         }
         for name, p in params.items():
             await tools[name].executor(p)

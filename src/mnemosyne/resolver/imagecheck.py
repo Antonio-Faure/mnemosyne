@@ -12,12 +12,13 @@ import asyncio
 import io
 import ipaddress
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from mnemosyne.browser.cookies import host_allowed, session_for
+from mnemosyne.browser.session import with_cookie_retry
 from mnemosyne.logger import get_logger
 
 log = get_logger("resolver.image")
@@ -127,6 +128,16 @@ def _valid_url(url: str) -> bool:
     )
 
 
+@dataclass
+class _FetchOutcome:
+    status_code: int
+    error: str | None = None
+    final_url: str | None = None
+    content_type: str | None = None
+    content_length: int | None = None
+    success: bool = False
+
+
 def _preview(data: bytes, max_dim: int) -> bytes | None:
     try:
         with Image.open(io.BytesIO(data)) as image:
@@ -210,57 +221,73 @@ async def inspect_image(
     success = False
     last_error: str | None = None
     used_fallback = False
-    cookie_tried = False
+
+    async def attempt_request(candidate: str, session) -> _FetchOutcome:
+        request_headers = dict(headers)
+        if session is not None:
+            request_headers.update(session.headers())
+        data.clear()
+        outcome = _FetchOutcome(status_code=0)
+        try:
+            async with client.stream(
+                "GET", candidate, headers=request_headers
+            ) as response:
+                outcome.status_code = response.status_code
+                outcome.final_url = str(response.url)
+                content_type = (response.headers.get("content-type") or "").split(";")[0]
+                outcome.content_type = content_type.strip() or None
+                if response.status_code >= 400:
+                    outcome.error = f"HTTP {response.status_code}"
+                    return outcome
+                content_length = response.headers.get("content-length")
+                if content_length and content_length.isdigit():
+                    outcome.content_length = int(content_length)
+                async for chunk in response.aiter_bytes():
+                    remaining = max_fetch_bytes - len(data)
+                    if remaining <= 0:
+                        break
+                    data.extend(chunk[:remaining])
+                    if len(data) >= max_fetch_bytes:
+                        break
+                outcome.success = True
+        except (httpx.HTTPError, ValueError) as exc:
+            outcome.error = str(exc) or type(exc).__name__
+        return outcome
+
     try:
         for candidate in candidates:
             for attempt in range(_MAX_ATTEMPTS):
-                data.clear()
-                retryable = False
-                attempt_limit = _MAX_ATTEMPTS
-                try:
-                    async with client.stream("GET", candidate, headers=headers) as response:
-                        result["final_url"] = str(response.url)
-                        content_type = (response.headers.get("content-type") or "").split(";")[0]
-                        result["content_type"] = content_type.strip() or None
-                        if response.status_code >= 400:
-                            last_error = f"HTTP {response.status_code}"
-                            retryable = response.status_code in _RETRY_STATUS
-                            if response.status_code == 403:
-                                # A denial gets one polite retry, not three.
-                                attempt_limit = 2
-                        else:
-                            content_length = response.headers.get("content-length")
-                            if content_length and content_length.isdigit():
-                                result["image_bytes"] = int(content_length)
-                            async for chunk in response.aiter_bytes():
-                                remaining = max_fetch_bytes - len(data)
-                                if remaining <= 0:
-                                    break
-                                data.extend(chunk[:remaining])
-                                if len(data) >= max_fetch_bytes:
-                                    break
-                            success = True
-                            used_fallback = candidate != normalized
-                            break
-                except (httpx.HTTPError, ValueError) as exc:
-                    last_error = str(exc) or type(exc).__name__
-                    retryable = True
-                if (
-                    last_error == "HTTP 403"
-                    and not cookie_tried
-                    and host_allowed(candidate)
-                ):
-                    cookie_tried = True
-                    session = await session_for(candidate)
-                    if session is not None:
-                        headers.update(session.headers())
-                        log.info(
-                            "image 403 on %s: retrying with the local Chrome session",
-                            host,
-                        )
-                        retryable = True
-                        attempt_limit = attempt + 2
-                if not retryable or attempt + 1 >= attempt_limit:
+                async def request(
+                    session, _candidate: str = candidate
+                ) -> _FetchOutcome:
+                    return await attempt_request(_candidate, session)
+
+                outcome = await with_cookie_retry(
+                    candidate,
+                    request,
+                    is_403=lambda item: item.status_code == 403,
+                    retry_without_cookie=True,
+                )
+                if outcome.final_url is not None:
+                    result["final_url"] = outcome.final_url
+                if outcome.content_type is not None:
+                    result["content_type"] = outcome.content_type
+                if outcome.content_length is not None:
+                    result["image_bytes"] = outcome.content_length
+                last_error = outcome.error
+                if outcome.success:
+                    success = True
+                    used_fallback = candidate != normalized
+                    break
+                if outcome.status_code == 403:
+                    # with_cookie_retry already made the single polite/cookie
+                    # retry; a persistent 403 is terminal for this candidate.
+                    break
+                retryable = (
+                    outcome.status_code == 0
+                    or outcome.status_code in _RETRY_STATUS
+                )
+                if not retryable or attempt + 1 >= _MAX_ATTEMPTS:
                     break
                 log.debug(
                     "image fetch %s failed (%s), retry %d/%d",

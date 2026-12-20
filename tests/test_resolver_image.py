@@ -8,7 +8,7 @@ import httpx
 import pytest
 from PIL import Image
 
-from mnemosyne.browser.cookies import BrowserSession
+from mnemosyne.browser.session import BrowserCookieSession
 from mnemosyne.db import Database
 from mnemosyne.resolver import imagecheck
 from mnemosyne.resolver.imagecheck import inspect_image, normalise_image_url
@@ -284,8 +284,8 @@ async def test_inspect_image_retries_a_gallica_403_with_the_browser_session(monk
             content=payload,
         )
 
-    async def fake_session(_url, force=False):
-        return BrowserSession(
+    async def fake_session(_url, *, force=False, lease_timeout_s=0.5):
+        return BrowserCookieSession(
             host="gallica.bnf.fr",
             user_agent="Chrome-test",
             cookies={"cf_clearance": "token"},
@@ -295,7 +295,7 @@ async def test_inspect_image_retries_a_gallica_403_with_the_browser_session(monk
     async def no_sleep(_seconds):
         return None
 
-    monkeypatch.setattr("mnemosyne.resolver.imagecheck.session_for", fake_session)
+    monkeypatch.setattr("mnemosyne.browser.session.cookies_for", fake_session)
     monkeypatch.setattr("mnemosyne.resolver.imagecheck.asyncio.sleep", no_sleep)
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     result = await inspect_image(

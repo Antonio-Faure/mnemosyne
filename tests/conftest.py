@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from mnemosyne.browser import cookies as browser_cookies
+from mnemosyne.browser import session as browser_session
 from mnemosyne.config import AppConfig, Config
 
 
@@ -13,9 +13,21 @@ from mnemosyne.config import AppConfig, Config
 def _no_real_browser_cookie_harvest(monkeypatch):
     """Tests never talk to the developer's Chrome; fallback tests stub it."""
     monkeypatch.setenv("MNEMOSYNE_BROWSER_COOKIES", "0")
-    browser_cookies.clear()
+    browser_session.clear()
     yield
-    browser_cookies.clear()
+    browser_session.clear()
+
+
+@pytest.fixture(autouse=True)
+def _cdp_ready_by_default(monkeypatch):
+    """Offline suite: browser activations see a ready local Chrome unless the
+    test explicitly exercises the CDP-down path."""
+
+    async def _ready(timeout_s: float = 3.0) -> bool:
+        return True
+
+    monkeypatch.setattr(browser_session, "cdp_ready", _ready)
+    yield
 
 
 @pytest.fixture(autouse=True)

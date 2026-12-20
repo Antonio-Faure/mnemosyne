@@ -139,6 +139,69 @@ def _short(text: str, limit: int = 170) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def _age_seconds(raw: Any, now: datetime) -> int | None:
+    if not raw:
+        return None
+    try:
+        created = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
+    return max(0, int((now - created.astimezone(UTC)).total_seconds()))
+
+
+def _ask_waiting_item(ask: dict, now: datetime) -> dict:
+    """Structured operator wait item; approval questions never expose email text."""
+    kind = str(ask.get("kind") or "question")
+    item: dict[str, Any] = {
+        "type": "operator",
+        "label": WAITING_LABELS["operator"],
+        "detail": _short(ask.get("question") or "", 140),
+        "kind": kind,
+        "ask_id": ask.get("id"),
+        "status": ask.get("status"),
+        "created_at": ask.get("created_at"),
+        "age_s": _age_seconds(ask.get("created_at"), now),
+    }
+    if kind == "email_approval":
+        ref_id = ask.get("ref_id")
+        item["detail"] = (
+            f"Approbation e-mail — envoi #{ref_id}"
+            if ref_id not in (None, "")
+            else "Approbation e-mail"
+        )
+        item["ref_type"] = ask.get("ref_type")
+        item["ref_id"] = ref_id
+        try:
+            send_id = int(ref_id) if ref_id not in (None, "") else None
+        except (TypeError, ValueError):
+            send_id = None
+        item["approval"] = {
+            "send_id": send_id,
+            "expected_hash": ask.get("expected_hash"),
+        }
+    return item
+
+
+def _email_wait_item(wait: dict, now: datetime) -> dict:
+    item: dict[str, Any] = {
+        "type": "email",
+        "label": WAITING_LABELS["email"],
+        "detail": _short(
+            wait.get("reason") or wait.get("subject_contains") or "",
+            140,
+        ),
+        "kind": "email_wait",
+        "wait_id": wait.get("id"),
+        "status": wait.get("status"),
+        "created_at": wait.get("created_at"),
+        "age_s": _age_seconds(wait.get("created_at"), now),
+        "timeout_at": wait.get("timeout_at"),
+    }
+    return item
+
+
 def _resolver_text(task: dict) -> tuple[str, str, float | None]:
     """(phrase, segment_id, start_s) from the frozen task payload."""
     payload = _payload(task)
@@ -196,28 +259,16 @@ def _request_summary(request: dict) -> dict:
 
 def _mission_waiting(db: Database, task: dict) -> tuple[list[dict], str | None]:
     waiting: list[dict] = []
+    now = datetime.now(UTC)
+    if str(task.get("status") or "") != "running":
+        return waiting, None
     asks = db.pending_asks_for(int(task["id"]))
     if asks:
-        waiting.append(
-            {
-                "type": "operator",
-                "label": WAITING_LABELS["operator"],
-                "detail": _short(asks[-1].get("question") or "", 140),
-            }
-        )
+        waiting.append(_ask_waiting_item(asks[-1], now))
     email_wait = db.task_email_wait(int(task["id"]))
     if email_wait is not None:
-        waiting.append(
-            {
-                "type": "email",
-                "label": WAITING_LABELS["email"],
-                "detail": _short(
-                    email_wait.get("reason") or email_wait.get("subject_contains") or "",
-                    140,
-                ),
-            }
-        )
-    if db.task_message_count(int(task["id"])):
+        waiting.append(_email_wait_item(email_wait, now))
+    if db.task_has_agent_message(int(task["id"])):
         waiting.append(
             {
                 "type": "message",
@@ -293,7 +344,7 @@ def _mission_resolutions(
         if status == "running" and (
             db.pending_asks_for(int(task_id))
             or db.pending_resolver_requests(int(task_id))
-            or db.task_message_count(int(task_id))
+            or db.task_has_agent_message(int(task_id))
         ):
             status = "waiting"
         out.append(
@@ -408,15 +459,12 @@ def _resolver_card(
         if str(request.get("status") or "") in ACTIVE_REQUEST_STATES
     ]
     waiting: list[dict] = []
-    asks = db.pending_asks_for(int(task["id"]))
-    if asks:
-        waiting.append(
-            {
-                "type": "operator",
-                "label": WAITING_LABELS["operator"],
-                "detail": _short(asks[-1].get("question") or "", 140),
-            }
-        )
+    now = datetime.now(UTC)
+    status = str(task.get("status") or "")
+    if status == "running":
+        asks = db.pending_asks_for(int(task["id"]))
+        if asks:
+            waiting.append(_ask_waiting_item(asks[-1], now))
     if active_requests:
         detail_parts: list[str] = []
         pr_urls: list[str] = []
@@ -457,7 +505,7 @@ def _resolver_card(
             item["pr_state"] = pr_states[0] if pr_states else None
             item["badge"] = "PR en revue"
         waiting.append(item)
-    if db.task_message_count(int(task["id"])):
+    if status == "running" and db.task_has_agent_message(int(task["id"])):
         waiting.append(
             {
                 "type": "message",
@@ -466,7 +514,6 @@ def _resolver_card(
             }
         )
 
-    status = str(task.get("status") or "")
     result = db.get_resolver_result(int(task["id"]))
     outcome = _resolver_outcome(result) if status == "done" else None
     if status == "failed":

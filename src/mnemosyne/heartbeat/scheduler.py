@@ -175,7 +175,9 @@ class Heartbeat:
             self.engine.db.enqueue(
                 Job(kind="watchdog", payload={"interval_s": WATCHDOG_INTERVAL_S}, priority=99)
             )
-        if self.config.email.enabled and not self.engine.db.has_open_job("email_watch"):
+        if (
+            self.config.email.enabled or self.engine.db.pending_email_waits()
+        ) and not self.engine.db.has_open_job("email_watch"):
             self.engine.db.enqueue(
                 Job(
                     kind="email_watch",

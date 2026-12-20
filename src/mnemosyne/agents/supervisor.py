@@ -30,6 +30,7 @@ from mnemosyne.agents.session_cache import (
     drop_session_cache,
     inject_reply,
 )
+from mnemosyne.browser import session as browser_session
 from mnemosyne.config import Config
 from mnemosyne.db import LEASE_TTL_S, NOTE_MAX_CHARS, Database
 from mnemosyne.journal import Journal
@@ -296,6 +297,35 @@ def _acquire_agent_lease(db: Database, agent: str) -> bool | None:
     return None
 
 
+#: consecutive failed CDP readiness checks before journaling an alert
+_CDP_ALERT_THRESHOLD = 3
+_CDP_UNAVAILABLE_KEY = "browser_cdp_unavailable"
+
+
+async def _browser_cdp_ready(db: Database, journal, task_id: int) -> bool:
+    """Gate a browser activation on a live CDP endpoint; leave the task queued
+    when Chrome is down and raise visibility after a few consecutive ticks."""
+    if await browser_session.cdp_ready():
+        db.delete_kv(_CDP_UNAVAILABLE_KEY)
+        return True
+    attempts = int(db.get_kv(_CDP_UNAVAILABLE_KEY, 0) or 0) + 1
+    db.set_kv(_CDP_UNAVAILABLE_KEY, attempts)
+    message = (
+        f"tâche #{task_id} : Chrome CDP injoignable — activation navigateur reportée"
+    )
+    if attempts >= _CDP_ALERT_THRESHOLD:
+        log.error("%s (%d essais consécutifs)", message, attempts)
+        if journal and attempts == _CDP_ALERT_THRESHOLD:
+            journal.append(
+                f"{message} ({attempts} essais consécutifs)",
+                level="error",
+                source="agency",
+            )
+    else:
+        log.warning("%s (%d/%d)", message, attempts, _CDP_ALERT_THRESHOLD)
+    return False
+
+
 def _turns_of(outcome: object) -> int | None:
     """Turn count of a finished activation (attribute or outcome dict)."""
     turns = getattr(outcome, "turns", None)
@@ -410,8 +440,6 @@ async def _activate_session(
             error = f"{error} — abandon après {attempts} tentatives transitoires"
         db.delete_kv(transient_key)
         drop_session_cache(config, task)
-        db.delete_task_messages(task_id)
-        db.delete_task_email_waits(task_id)
         _settle_discovery(config, db, task, getattr(outcome, "branch", None))
         close_status = _finalize_source_mission(
             config, db, task_id, close_status="failed", note=error
@@ -435,8 +463,6 @@ async def _activate_session(
         close_note = finish[:NOTE_MAX_CHARS] or None
         db.delete_kv(f"transient:{task_id}")
         drop_session_cache(config, task)
-        db.delete_task_messages(task_id)
-        db.delete_task_email_waits(task_id)
         _settle_discovery(config, db, task, getattr(outcome, "branch", None))
         status = _finalize_source_mission(
             config, db, task_id, close_status=status, note=finish
@@ -623,6 +649,7 @@ async def run_pending_once(
         return None
     held_agent: bool | None = False
     renew: asyncio.Task | None = None
+    activation_lock = contextlib.AsyncExitStack()
     try:
         task = db.next_task(agents=agents, warmup=warmup_only)
         if task is None:
@@ -662,6 +689,21 @@ async def run_pending_once(
                 task["id"],
             )
             return None
+        if agent == "browser":
+            if not await _browser_cdp_ready(db, journal, task["id"]):
+                return None
+            try:
+                await activation_lock.enter_async_context(
+                    browser_session.cdp_activation_lock(
+                        config.data_path, timeout_s=0.0
+                    )
+                )
+            except TimeoutError:
+                log.warning(
+                    "tâche #%s : verrou CDP déjà tenu — activation navigateur reportée",
+                    task["id"],
+                )
+                return None
         if task["status"] == "pending":
             # only now is the task really being worked on: a refused lease must
             # not leave a lying 'running' status behind
@@ -748,6 +790,8 @@ async def run_pending_once(
         finally:
             events.reset_context(token)
     finally:
+        with contextlib.suppress(Exception):
+            await activation_lock.aclose()
         if renew is not None:
             renew.cancel()
             with contextlib.suppress(asyncio.CancelledError):

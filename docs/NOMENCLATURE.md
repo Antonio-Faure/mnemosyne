@@ -45,6 +45,10 @@ navigateur » et « l'agent résolveur ». On ne dit pas « le système résolve
 | **Une exécution** | l'occurrence d'un job système ou d'une activation | run |
 | **La file** | la liste des tâches en attente | queue (sauf code) |
 | **La boîte aux lettres** | la boîte de messages d'une tâche entre agents | mailbox (sauf code) |
+| **Un brouillon d'e-mail** | le message sortant structuré d'une tâche (À, Cc, objet, corps) et son empreinte exacte, avant envoi | draft (sauf code), modèle |
+| **Une approbation d'e-mail** | la validation par l'opérateur du brouillon exact (`Valide — envoyer` / `Refuse`), liée à son empreinte | validation libre, question e-mail |
+| **Un envoi e-mail** | le cycle durable d'un brouillon (`draft`, `pending_approval`, `approved`, `sending`, `sent`, `bounced`, `failed`, `rejected`, `cancelled`) | envoi simple, mail |
+| **Une attente d'e-mail** | une tâche garée jusqu'à la réception d'un message correspondant par la veille IMAP | polling mail, boucle webmail |
 | **Le backlog** | les tâches accumulées à traiter avant la refonte ; ne pas confondre avec la file active | arriéré (comme terme principal) |
 
 ## 3. Sources et objets
@@ -122,7 +126,7 @@ marquée en échec par le superviseur.
 
 | Kanban | Type | Couleur | Sens |
 |---|---|---|---|
-| Les deux | **Opérateur** | ambre | une question attend une réponse humaine |
+| Les deux | **Opérateur** | ambre | une question ou une approbation d'e-mail attend une réponse humaine |
 | Résolveur | **Sources** | rose | attend une ou plusieurs missions de source |
 | Les deux | **Reprise** | violet | un message attend dans la boîte aux lettres |
 | Atelier | **E-mail** | bleu | attend une réponse d'institution (navigateur) |
@@ -253,6 +257,8 @@ Les types sont des **badges et des filtres**, pas des colonnes.
 | `outcome` | issue |
 | `operator` | opérateur |
 | `ask` | question |
+| `email_send` | envoi e-mail |
+| `email_approval` | approbation d'e-mail |
 | `email_wait` | attente d'e-mail |
 | `onboarding` | intégration d'une source |
 | `connect` | intégration |
