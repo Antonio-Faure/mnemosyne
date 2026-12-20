@@ -123,6 +123,12 @@ CREATE TABLE IF NOT EXISTS operator_asks (
     delivery_attempts INTEGER NOT NULL DEFAULT 0,
     delivery_error TEXT,
     delivery_next_at TEXT,
+    kind          TEXT NOT NULL DEFAULT 'question',
+    ref_type      TEXT,
+    ref_id        TEXT,
+    expected_hash TEXT,
+    closed_at     TEXT,
+    close_reason  TEXT,
     created_at    TEXT NOT NULL,
     answered_at   TEXT
 );
@@ -139,16 +145,72 @@ CREATE TABLE IF NOT EXISTS email_waits (
     reason            TEXT,
     marker_message_id INTEGER,
     status            TEXT NOT NULL DEFAULT 'pending',
-    created_at        TEXT NOT NULL,
-    matched_at        TEXT,
+    send_id           INTEGER,
+    account           TEXT,
+    scan_since        TEXT,
+    last_checked_uid  INTEGER NOT NULL DEFAULT 0,
+    matched_uidvalidity TEXT,
     matched_uid       TEXT,
     matched_from      TEXT,
     matched_subject   TEXT,
     matched_message_id TEXT,
-    note              TEXT
+    matched_at        TEXT,
+    timeout_at        TEXT,
+    closed_by         TEXT,
+    note              TEXT,
+    created_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_email_waits_status
     ON email_waits(status, task_id);
+
+-- Durable outgoing email draft: one active send per task (partial unique index).
+CREATE TABLE IF NOT EXISTS email_sends (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id           INTEGER NOT NULL,
+    agent             TEXT NOT NULL,
+    account           TEXT NOT NULL,
+    to_addresses      TEXT NOT NULL,
+    cc_addresses      TEXT NOT NULL DEFAULT '[]',
+    subject           TEXT NOT NULL,
+    body              TEXT NOT NULL,
+    message_hash      TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'draft',
+    approval_ask_id   TEXT,
+    approved_at       TEXT,
+    approved_hash     TEXT,
+    send_started_at   TEXT,
+    message_id        TEXT,
+    sent_at           TEXT,
+    bounce_at         TEXT,
+    bounce_info       TEXT,
+    failure_reason    TEXT,
+    closed_at         TEXT,
+    closed_by         TEXT,
+    close_reason      TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_email_sends_task
+    ON email_sends(task_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_sends_active_unique
+    ON email_sends(task_id)
+    WHERE status IN ('draft', 'pending_approval', 'approved', 'sending');
+
+-- Idempotence keys for email wait delivery: one row per (wait, UIDVALIDITY, UID)
+-- and one per (wait, Message-ID) when known.
+CREATE TABLE IF NOT EXISTS email_deliveries (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    wait_id      INTEGER NOT NULL,
+    uidvalidity  TEXT,
+    uid          TEXT,
+    message_id   TEXT,
+    delivered_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_uid_unique
+    ON email_deliveries(wait_id, uidvalidity, uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_message_unique
+    ON email_deliveries(wait_id, message_id)
+    WHERE message_id IS NOT NULL;
 
 -- Observatory: the sidebar lists sessions (one queue task OR one job run);
 -- agent activations/handoffs are EVENTS inside a session, never sessions.
@@ -512,6 +574,21 @@ class Database:
                 "delivery_attempts": "INTEGER NOT NULL DEFAULT 0",
                 "delivery_error": "TEXT",
                 "delivery_next_at": "TEXT",
+                "kind": "TEXT NOT NULL DEFAULT 'question'",
+                "ref_type": "TEXT",
+                "ref_id": "TEXT",
+                "expected_hash": "TEXT",
+                "closed_at": "TEXT",
+                "close_reason": "TEXT",
+            },
+            "email_waits": {
+                "send_id": "INTEGER",
+                "account": "TEXT",
+                "scan_since": "TEXT",
+                "last_checked_uid": "INTEGER NOT NULL DEFAULT 0",
+                "matched_uidvalidity": "TEXT",
+                "timeout_at": "TEXT",
+                "closed_by": "TEXT",
             },
             "resolver_reviews": {"asset_id": "TEXT", "image_url": "TEXT"},
             "resolver_illustrations": {"image_hash": "TEXT"},
@@ -562,6 +639,18 @@ class Database:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_active_source_unique "
             "ON tasks(source_id) "
             "WHERE source_id IS NOT NULL AND status IN ('pending', 'running')"
+        )
+        # email waits / operator asks indexes depend on migrated columns
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_email_waits_send ON email_waits(send_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_operator_asks_task "
+            "ON operator_asks(task_id, status)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_operator_asks_ref "
+            "ON operator_asks(kind, ref_type, ref_id)"
         )
         # messages rebuilt by the task model: the old claim columns are dropped
         # from the schema; leave them in place (SQLite cannot easily drop), they
