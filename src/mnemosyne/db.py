@@ -201,8 +201,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_email_sends_active_unique
 CREATE TABLE IF NOT EXISTS email_deliveries (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     wait_id      INTEGER NOT NULL,
-    uidvalidity  TEXT,
-    uid          TEXT,
+    uidvalidity  TEXT NOT NULL,
+    uid          TEXT NOT NULL,
     message_id   TEXT,
     delivered_at TEXT NOT NULL
 );
@@ -652,9 +652,69 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_operator_asks_ref "
             "ON operator_asks(kind, ref_type, ref_id)"
         )
+        self._migrate_email_deliveries_not_null()
         # messages rebuilt by the task model: the old claim columns are dropped
         # from the schema; leave them in place (SQLite cannot easily drop), they
         # are simply never written again.
+
+    def _migrate_email_deliveries_not_null(self) -> None:
+        """Rebuild an early email_deliveries table with nullable idempotence keys.
+
+        The table was introduced with this email model; an early build created
+        ``uidvalidity``/``uid`` nullable, which lets NULL rows bypass the unique
+        ``(wait_id, uidvalidity, uid)`` index.  New tables already carry NOT
+        NULL; this rebuild is only for databases that opened with that early
+        draft and preserves any rows with placeholder keys.
+        """
+        exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'email_deliveries'"
+        ).fetchone()
+        if exists is None:
+            return
+        cols = {
+            row["name"]: row
+            for row in self._conn.execute("PRAGMA table_info(email_deliveries)")
+        }
+        assert "uidvalidity" in cols and "uid" in cols
+        if cols["uidvalidity"]["notnull"] and cols["uid"]["notnull"]:
+            return
+        self._conn.execute(
+            "ALTER TABLE email_deliveries RENAME TO email_deliveries_legacy"
+        )
+        self._conn.execute("DROP INDEX IF EXISTS idx_email_deliveries_uid_unique")
+        self._conn.execute(
+            "DROP INDEX IF EXISTS idx_email_deliveries_message_unique"
+        )
+        self._conn.execute(
+            """CREATE TABLE email_deliveries (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                wait_id      INTEGER NOT NULL,
+                uidvalidity  TEXT NOT NULL,
+                uid          TEXT NOT NULL,
+                message_id   TEXT,
+                delivered_at TEXT NOT NULL
+            )"""
+        )
+        self._conn.execute(
+            """INSERT INTO email_deliveries
+               (id, wait_id, uidvalidity, uid, message_id, delivered_at)
+               SELECT id, wait_id,
+                      COALESCE(uidvalidity, 'legacy'),
+                      COALESCE(uid, 'legacy-' || id),
+                      message_id, delivered_at
+               FROM email_deliveries_legacy"""
+        )
+        self._conn.execute("DROP TABLE email_deliveries_legacy")
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_uid_unique "
+            "ON email_deliveries(wait_id, uidvalidity, uid)"
+        )
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_email_deliveries_message_unique "
+            "ON email_deliveries(wait_id, message_id) "
+            "WHERE message_id IS NOT NULL"
+        )
 
     def _catalog_available_sources(self) -> set[str]:
         """Ids/aliases available in the persisted catalog (enabled, unflagged)."""

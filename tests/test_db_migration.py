@@ -485,6 +485,14 @@ def test_old_email_schema_migrates_additively_and_reopens_idempotently(tmp_path)
         assert "WHERE" in active_idx.upper()
         assert "task_id" in active_idx
 
+        delivery_cols = {
+            row["name"]: row
+            for row in db._conn.execute("PRAGMA table_info(email_deliveries)")
+        }
+        assert delivery_cols["wait_id"]["notnull"] == 1
+        assert delivery_cols["uidvalidity"]["notnull"] == 1
+        assert delivery_cols["uid"]["notnull"] == 1
+
         delivery_indexes = {
             row["name"]: row["sql"]
             for row in db._conn.execute(
@@ -539,5 +547,90 @@ def test_old_email_schema_migrates_additively_and_reopens_idempotently(tmp_path)
                            's', 'b', 'h', 'pending_approval', 'now', 'now')"""
             )
         reopened._conn.rollback()
+    finally:
+        reopened.close()
+
+
+def test_early_nullable_email_deliveries_is_rebuilt_not_null_idempotently(tmp_path):
+    path = tmp_path / "early-deliveries.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE email_deliveries (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            wait_id      INTEGER NOT NULL,
+            uidvalidity  TEXT,
+            uid          TEXT,
+            message_id   TEXT,
+            delivered_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_email_deliveries_uid_unique
+            ON email_deliveries(wait_id, uidvalidity, uid);
+        CREATE UNIQUE INDEX idx_email_deliveries_message_unique
+            ON email_deliveries(wait_id, message_id)
+            WHERE message_id IS NOT NULL;
+        INSERT INTO email_deliveries
+            (wait_id, uidvalidity, uid, message_id, delivered_at)
+        VALUES (4, NULL, '42', '<legacy@example.org>',
+                '2026-01-01T00:00:00+00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(path)
+    try:
+        cols = {
+            row["name"]: row
+            for row in db._conn.execute("PRAGMA table_info(email_deliveries)")
+        }
+        assert cols["uidvalidity"]["notnull"] == 1
+        assert cols["uid"]["notnull"] == 1
+        row = db._conn.execute(
+            "SELECT * FROM email_deliveries WHERE wait_id = 4"
+        ).fetchone()
+        assert row["uidvalidity"] == "legacy"
+        assert row["uid"] == "42"
+        assert row["message_id"] == "<legacy@example.org>"
+
+        insert = (
+            "INSERT INTO email_deliveries "
+            "(wait_id, uidvalidity, uid, message_id, delivered_at) "
+            "VALUES (?, ?, ?, ?, '2026-01-01T00:00:00+00:00')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            db._conn.execute(insert, (4, None, "43", None))
+        with pytest.raises(sqlite3.IntegrityError):
+            db._conn.execute(insert, (4, "legacy", "42", "<second@example.org>"))
+        with pytest.raises(sqlite3.IntegrityError):
+            db._conn.execute(insert, (4, "u", "43", "<legacy@example.org>"))
+        db._conn.rollback()
+    finally:
+        db.close()
+
+    # Reopening is a no-op (table already has NOT NULL keys).
+    reopened = Database(path)
+    try:
+        cols = {
+            row["name"]: row
+            for row in reopened._conn.execute("PRAGMA table_info(email_deliveries)")
+        }
+        assert cols["uidvalidity"]["notnull"] == 1
+        assert cols["uid"]["notnull"] == 1
+        row = reopened._conn.execute(
+            "SELECT * FROM email_deliveries WHERE wait_id = 4"
+        ).fetchone()
+        assert row["uidvalidity"] == "legacy"
+        indexes = {
+            r["name"]
+            for r in reopened._conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'index' AND tbl_name = 'email_deliveries'"
+            )
+        }
+        assert {
+            "idx_email_deliveries_uid_unique",
+            "idx_email_deliveries_message_unique",
+        } <= indexes
     finally:
         reopened.close()

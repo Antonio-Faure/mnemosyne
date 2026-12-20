@@ -630,6 +630,45 @@ def test_close_active_sends_keeps_history_and_records_proof(config):
         db.close()
 
 
+def test_email_deliveries_reject_null_keys_and_enforce_uniques(config):
+    db = _db(config)
+    try:
+        cols = {
+            row["name"]: row
+            for row in db._conn.execute("PRAGMA table_info(email_deliveries)")
+        }
+        assert cols["uidvalidity"]["notnull"] == 1
+        assert cols["uid"]["notnull"] == 1
+        insert = (
+            "INSERT INTO email_deliveries "
+            "(wait_id, uidvalidity, uid, message_id, delivered_at) "
+            "VALUES (?, ?, ?, ?, '2026-12-20T00:00:00+00:00')"
+        )
+        db._conn.execute(insert, (1, "100", "7", "<first@example.org>"))
+        db._conn.commit()
+
+        with pytest.raises(sqlite3.IntegrityError):
+            db._conn.execute(insert, (1, "100", "7", "<other@example.org>"))
+        with pytest.raises(sqlite3.IntegrityError):
+            db._conn.execute(insert, (1, None, "8", None))
+        with pytest.raises(sqlite3.IntegrityError):
+            db._conn.execute(insert, (1, "100", None, None))
+        # same Message-ID for the same wait is rejected even with another UID
+        with pytest.raises(sqlite3.IntegrityError):
+            db._conn.execute(insert, (1, "100", "8", "<first@example.org>"))
+
+        # same Message-ID for another wait, and multiple NULL Message-IDs with
+        # distinct UID keys, are allowed
+        db._conn.execute(insert, (2, "100", "8", "<first@example.org>"))
+        db._conn.execute(insert, (1, "100", "9", None))
+        db._conn.execute(insert, (1, "100", "10", None))
+        db._conn.commit()
+        count = db._conn.execute("SELECT COUNT(*) FROM email_deliveries").fetchone()[0]
+        assert count == 4
+    finally:
+        db.close()
+
+
 def test_commit_false_composes_and_can_rollback(config):
     db = _db(config)
     try:
