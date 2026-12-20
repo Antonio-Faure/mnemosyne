@@ -11,9 +11,8 @@ Lis d’abord `AGENTS.md` (règles du dépôt) et le design/plan du chantier act
 
 1. **Recherche live d’images** — terminé, fusionné et poussé.
 2. **Dialogue Résolveur ↔ Atelier** — terminé, fusionné et poussé (`7ae9da6`).
-3. **Sessions navigateur/e-mail durables** — implémenté sur la branche
-   `browser-email-sessions` (worktree `/tmp/opencode/mnemosyne-browser-email`),
-   en revue finale/fix wave ; pas encore fusionné dans `main`.
+3. **Sessions navigateur/e-mail durables** — terminé, fusionné dans `main`
+   (`abc426a`, 1410 tests, `ruff` OK) ; non poussé au moment de la clôture.
 
 Optionnel / hors ordre : ranking des images par modèle de décision dans la
 recherche publique (aujourd’hui purement lexical + date ; le modèle de décision
@@ -21,12 +20,12 @@ ne sert qu’au Résolveur sur les descriptions et au triage web).
 
 ## État courant (20/12/2026)
 
-- `main` reste à `7ae9da6` (chantiers 1 et 2).
-- Chantier 3 actif sur la branche `browser-email-sessions` dans le worktree
-  `/tmp/opencode/mnemosyne-browser-email` : revue finale/fix wave en cours,
-  pas encore fusionné dans `main`.
-- Dernière suite complète sur `main` : **1271 tests passés**, `ruff` OK, build
-  web OK. Branche chantier 3 après fix wave : **1410 tests passés**, `ruff` OK.
+- `main` est à `abc426a` (chantiers 1, 2 et 3), en avance sur `origin/main`
+  (non poussé).
+- Branche `browser-email-sessions` fusionnée en local puis supprimée ; worktree
+  `/tmp/opencode/mnemosyne-browser-email` nettoyé.
+- Dernière suite complète sur `main` fusionné : **1410 tests passés**, `ruff`
+  OK. Pas de changement `web/` dans le chantier 3.
 - Le skill de reprise est la référence d’état ; ne pas rouvrir les décisions
   ci-dessous sans demande explicite.
 
@@ -85,14 +84,13 @@ Ce qui est en place :
   `cancelled` avec preuve, `done` → `added`/`abandoned`, missions liées
   annulées.
 
-## Chantier 3 — Sessions navigateur/e-mail durables (branche `browser-email-sessions`)
+## Chantier 3 — Sessions navigateur/e-mail durables (terminé)
 
 - Design : `docs/superpowers/specs/2026-12-20-browser-email-sessions-design.md`
 - Plan : `docs/superpowers/plans/2026-12-20-browser-email-sessions.md`
 
-Statut : implémenté sur la branche `browser-email-sessions` (worktree
-`/tmp/opencode/mnemosyne-browser-email`), en revue finale/fix wave, **pas
-encore fusionné** dans `main`.
+Statut : fusionné dans `main` (`abc426a`), 1410 tests et `ruff` OK ; en avance
+locale sur `origin/main` (à pousser si demandé). Branche et worktree nettoyés.
 
 Périmètre :
 - sessions Chrome/CDP durables et supervisées, session unique
