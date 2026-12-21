@@ -121,8 +121,9 @@ resolver:
   # Texte uniquement : le juge lit les descriptions, pas les images.
   judge_enabled: true
   judge_model: perplexity/pplx-decider-v1.3:free
-  # Si l'API Decisions refuse le suffixe :free, utiliser le slug de base
-  # `perplexity/pplx-decider-v1.3` (vérifier le coût avant).
+  # En cas de HTTP 429 sur le slug :free, DecisionClient bascule
+  # automatiquement vers le slug payant `perplexity/pplx-decider-v1.3`
+  # (clé OpenRouter créditée requise).
   judge_batch_size: 10
   judge_max_candidates: 200
   judge_top_k: 30

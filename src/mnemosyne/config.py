@@ -323,7 +323,7 @@ class ResolverConfig(BaseModel):
     #: The judge reads descriptions only, never images; the resolver still
     #: previews the top candidates visually.
     judge_enabled: bool = True
-    #: Free slug; if the Decisions API rejects `:free`, use the base slug.
+    #: Free slug; on HTTP 429 DecisionClient falls back to the paid base slug.
     judge_model: str = "perplexity/pplx-decider-v1.3:free"
     #: Live benchmark (18 candidates, 5 keywords): labels identical to batch 1,
     #: probability MAE ~0.005. Batch 10 keeps quality and halves the calls.

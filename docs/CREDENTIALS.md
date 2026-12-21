@@ -72,8 +72,10 @@ lue en lecture seule ; aucun scraping de webmail et aucune API Gmail/OAuth.
 ### OpenRouter (juge de mots-clés)
 
 Le mode juge de `catalog_search` (`brief` + `keywords`) utilise l'API Decisions
-d'OpenRouter (`perplexity/pplx-decider-v1.3:free`). La clé se lit dans
-`OPENROUTER_API_KEY` (ou `openrouter_api_key`), puis dans le vault sous
+d'OpenRouter (`perplexity/pplx-decider-v1.3:free`). En cas de HTTP 429 sur le
+slug `:free`, le client bascule automatiquement sur le slug payant
+`perplexity/pplx-decider-v1.3` (compte OpenRouter crédité requis). La clé se lit
+dans `OPENROUTER_API_KEY` (ou `openrouter_api_key`), puis dans le vault sous
 `openrouter_api_key` :
 
 ```bash

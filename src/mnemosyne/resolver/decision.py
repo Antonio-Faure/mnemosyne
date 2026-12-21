@@ -27,6 +27,23 @@ class DecisionError(RuntimeError):
     """The decision endpoint refused or failed; callers can fall back."""
 
 
+#: free slug -> paid slug learned after an HTTP 429 during this process.
+_MODEL_FALLBACKS: dict[str, str] = {}
+
+
+def _paid_fallback_model(model: str) -> str | None:
+    text = str(model or "").strip()
+    if not text.endswith(":free"):
+        return None
+    paid = text[:-5]
+    return paid or None
+
+
+def reset_model_fallbacks() -> None:
+    """Forget learned 429 fallbacks (tests / explicit reset)."""
+    _MODEL_FALLBACKS.clear()
+
+
 def resolve_openrouter_key(vault_get=None) -> str | None:
     """OpenRouter key from env (upper or lower case), then the vault."""
     for name in ("OPENROUTER_API_KEY", "openrouter_api_key"):
@@ -60,7 +77,8 @@ class DecisionClient:
         retries: int = 2,
     ):
         self.api_key = api_key
-        self.model = model
+        self.requested_model = model
+        self.model = _MODEL_FALLBACKS.get(model, model)
         self.timeout = timeout
         self.retries = retries
         self.calls = 0
@@ -94,8 +112,9 @@ class DecisionClient:
         }
         last_error: str | None = None
         started = time.monotonic()
+        attempt = 0
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            for attempt in range(self.retries + 1):
+            while True:
                 try:
                     response = await client.post(
                         DECISIONS_URL,
@@ -113,10 +132,25 @@ class DecisionClient:
                     last_error = str(exc) or type(exc).__name__
                     if attempt < self.retries:
                         await asyncio.sleep(0.8 * (2**attempt))
+                        attempt += 1
                         continue
                     raise DecisionError(
                         f"juge de décision injoignable : {last_error}"
                     ) from exc
+
+                if response.status_code == 429:
+                    paid = _paid_fallback_model(str(payload["model"]))
+                    if paid:
+                        log.warning(
+                            "decision HTTP 429 on free model %s; switching to paid "
+                            "model %s",
+                            payload["model"],
+                            paid,
+                        )
+                        _MODEL_FALLBACKS[self.requested_model] = paid
+                        self.model = paid
+                        payload["model"] = paid
+                        continue
 
                 if response.status_code in RETRY_STATUS and attempt < self.retries:
                     retry_after = response.headers.get("retry-after")
@@ -127,10 +161,11 @@ class DecisionClient:
                     log.warning(
                         "decision HTTP %s on %s; retry in %.1fs",
                         response.status_code,
-                        self.model,
+                        payload["model"],
                         delay,
                     )
                     await asyncio.sleep(delay)
+                    attempt += 1
                     continue
                 if response.status_code >= 400:
                     detail = _error_detail(response)
