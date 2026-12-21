@@ -130,6 +130,10 @@ async def handle_warmup(ctx: JobContext, job: Job) -> dict | None:
     )
 
     cfg = ctx.config
+    if not cfg.reputation.account_created_at:
+        # Warmup disabled (trusted/aged account): drain any stale job instead
+        # of posting automatic missions.
+        return {"interval_s": None}
     now = datetime.now()
     today = now.date().isoformat()
     key = f"warmup:{today}"
@@ -251,7 +255,6 @@ def _connexion_candidate(ctx: JobContext):
     return None
 
 
-@handler("agency")
 async def _run_agent_family(
     ctx: JobContext,
     *,
@@ -291,6 +294,8 @@ async def handle_agency(ctx: JobContext, _job: Job) -> dict | None:
 @handler("warmup_worker")
 async def handle_warmup_worker(ctx: JobContext, _job: Job) -> dict | None:
     """Warmup worker: browser-only, can run beside an Atelier coder session."""
+    if not ctx.config.reputation.account_created_at:
+        return {"interval_s": None}
     return await _run_agent_family(
         ctx,
         agents=("browser",),
@@ -312,7 +317,7 @@ async def handle_resolver(ctx: JobContext, job: Job) -> dict | None:
     from mnemosyne.db import Database
 
     if not ctx.config.resolver.enabled:
-        return {"interval_s": 300}
+        return {"interval_s": None}
     db = Database(ctx.config.db_file())
     try:
         woke = wake_next_resolver(db, Mailbox(db))
@@ -384,15 +389,6 @@ def _feed_resolver(ctx: JobContext) -> dict | None:
     return {"_activity": f"résolveur : phrase suivante #{task_id} en file"}
 
 
-@handler("telegram")
-async def handle_telegram(ctx: JobContext, job: Job) -> dict | None:
-    """Legacy job: the live bridge is the long-poll listener in Heartbeat.
-
-    Kept so an old pending `telegram` job drains harmlessly after an upgrade.
-    """
-    return {"interval_s": 0}
-
-
 @handler("email_watch")
 async def handle_email_watch(ctx: JobContext, job: Job) -> dict | None:
     """IMAP watcher: wake tasks parked on a matching email.
@@ -414,7 +410,7 @@ async def handle_email_watch(ctx: JobContext, job: Job) -> dict | None:
 @handler("discover")
 async def handle_discover(ctx: JobContext, job: Job) -> dict | None:
     """P3: find candidate providers and store the new ones."""
-    from mnemosyne.discovery import host_of, run_discovery
+    from mnemosyne.discovery import host_is_known, host_of, run_discovery
 
     cfg = ctx.config
     if not cfg.discovery.enabled or cfg.dev.sources_freeze:
@@ -426,12 +422,7 @@ async def handle_discover(ctx: JobContext, job: Job) -> dict | None:
     known = {host_of(d.base_url) for d in ctx.engine.catalog.list()}
     known.discard("")
 
-    def is_known(host: str) -> bool:
-        return any(
-            host == k or host.endswith("." + k) or k.endswith("." + host) for k in known
-        )
-
-    fresh = [r for r in records if not is_known(r.host)]
+    fresh = [r for r in records if not host_is_known(r.host, known)]
     added = ctx.engine.db.save_discoveries(fresh)
     total = ctx.engine.db.count_discoveries()
     note = f"discovery: {len(records)} candidats, {added} nouveaux (total {total})"

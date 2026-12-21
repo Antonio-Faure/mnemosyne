@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +22,36 @@ log = get_logger("resolver.decision")
 
 DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
 RETRY_STATUS = {429, 500, 502, 503, 504}
+
+
+def batches(items: list[Any], size: int) -> Iterable[list[Any]]:
+    """Split items into bounded consecutive batches."""
+    size = max(1, int(size))
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def noul_probability(answer: Any) -> float | None:
+    """Extract a calibrated probability from a `noul` decision answer."""
+    if not isinstance(answer, dict) or answer.get("type") != "noul":
+        return None
+    value = answer.get("noul")
+    if isinstance(value, (int, float)):
+        return max(0.0, min(1.0, float(value)))
+    return None
+
+
+def probability_bucket(
+    probability: float | None, present_threshold: float, absent_threshold: float
+) -> str:
+    """Classify a probability as present, absent or ambiguous."""
+    if probability is None:
+        return "ambiguous"
+    if probability >= present_threshold:
+        return "present"
+    if probability < absent_threshold:
+        return "absent"
+    return "ambiguous"
 
 
 class DecisionError(RuntimeError):

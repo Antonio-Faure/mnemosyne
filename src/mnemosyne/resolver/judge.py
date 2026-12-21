@@ -11,12 +11,20 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from mnemosyne.models import Asset
-from mnemosyne.resolver.decision import DecisionClient
+from mnemosyne.resolver.decision import (
+    DecisionClient,
+    probability_bucket,
+)
+from mnemosyne.resolver.decision import (
+    batches as _batches,
+)
+from mnemosyne.resolver.decision import (
+    noul_probability as _probability,
+)
 from mnemosyne.util import parse_year
 
 Label = Literal["present", "absent", "incertain"]
@@ -122,19 +130,9 @@ def keyword_in_text(keyword: str, text: str) -> bool:
 
 def _bucket(probability: float | None, config: JudgeConfig) -> str:
     """present / absent / ambiguous for pass 1; incertain is a final label."""
-    if probability is None:
-        return "ambiguous"
-    if probability >= config.present_threshold:
-        return "present"
-    if probability < config.absent_threshold:
-        return "absent"
-    return "ambiguous"
-
-
-def _batches(items: list[Any], size: int) -> Iterable[list[Any]]:
-    size = max(1, int(size))
-    for start in range(0, len(items), size):
-        yield items[start : start + size]
+    return probability_bucket(
+        probability, config.present_threshold, config.absent_threshold
+    )
 
 
 def _date_window_label(date_from: int | None, date_to: int | None) -> str:
@@ -215,17 +213,6 @@ def _questions(
                 },
             }
     return questions
-
-
-def _probability(answer: Any) -> float | None:
-    if not isinstance(answer, dict):
-        return None
-    if answer.get("type") != "noul":
-        return None
-    value = answer.get("noul")
-    if isinstance(value, (int, float)):
-        return max(0.0, min(1.0, float(value)))
-    return None
 
 
 async def judge_candidates(

@@ -8,6 +8,28 @@ counterparts there.
 
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
+
+
+def localname(tag: str) -> str:
+    """Local XML tag name (namespace stripped)."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def texts(elem: ET.Element, name: str) -> list[str]:
+    """All non-empty text values of tags named `name` below `elem`."""
+    out: list[str] = []
+    for child in elem.iter():
+        if localname(child.tag) == name and child.text:
+            out.append(child.text.strip())
+    return out
+
+
+def first_text(elem: ET.Element, name: str) -> str:
+    values = texts(elem, name)
+    return values[0] if values else ""
+
+
 GALLICA_SRU_URL = "https://openapi.bnf.fr/recherche/sru/gallica/1.0.0/sru"
 GALLICA_CONTENT_SEARCH_URL = (
     "https://openapi.bnf.fr/occurence/texte/gallica/1.0.0/ContentSearch"

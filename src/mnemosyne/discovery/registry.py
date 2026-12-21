@@ -17,6 +17,19 @@ def discoverers() -> list[Discoverer]:
     return [WikidataIIIFDiscoverer()]
 
 
+def host_is_known(host: str, known_hosts: set[str]) -> bool:
+    """True when host equals or is a parent/subdomain of a catalog host."""
+    candidate = (host or "").strip().lower()
+    if not candidate:
+        return False
+    return any(
+        candidate == known
+        or candidate.endswith("." + known)
+        or known.endswith("." + candidate)
+        for known in known_hosts
+    )
+
+
 async def run_discovery(http: HttpClient, limit: int = 50) -> list[DiscoveryRecord]:
     results = await asyncio.gather(
         *(d.discover(http, limit=limit) for d in discoverers()),

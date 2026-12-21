@@ -19,6 +19,10 @@ from mnemosyne.notify import Notifier
 
 
 def _ctx(config) -> JobContext:
+    if config.reputation.account_created_at is None:
+        # Tests of the mission cycle run with warmup enabled; the disabled
+        # case is covered in test_heartbeat_agents.py.
+        config.reputation.account_created_at = "2026-01-01"
     engine = Engine(config)
     engine.catalog.sync()
     return JobContext(

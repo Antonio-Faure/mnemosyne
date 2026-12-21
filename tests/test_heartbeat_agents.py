@@ -8,7 +8,9 @@ from mnemosyne.engine import Engine
 from mnemosyne.heartbeat.jobs import (
     JobContext,
     handle_agency,
+    handle_resolver,
     handle_source_requests,
+    handle_warmup,
     handle_warmup_worker,
 )
 from mnemosyne.journal import Control, Journal
@@ -146,6 +148,7 @@ async def test_operator_question_parks_task_frees_queue_and_resumes_on_answer(
 async def test_coder_and_warmup_workers_run_together(config, monkeypatch):
     import asyncio
 
+    config.reputation.account_created_at = "2026-01-01"
     started: list[tuple[tuple[str, ...], str, bool | None]] = []
     both = asyncio.Event()
 
@@ -271,6 +274,7 @@ async def test_a_second_browser_session_is_refused(config):
 
 @pytest.mark.asyncio
 async def test_warmup_worker_runs_only_warmup_tasks(config, monkeypatch):
+    config.reputation.account_created_at = "2026-01-01"
     calls: list[str] = []
 
     async def fake_browser(
@@ -551,3 +555,119 @@ async def test_coder_runs_when_browser_head_task_hits_busy_cdp_lock(
         assert ctx.engine.db.get_task(coder_id)["status"] == "done"
     finally:
         await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_disabled_resolver_job_drains_instead_of_rescheduling(config):
+    ctx = _ctx(config)
+    try:
+        ctx.config.resolver.enabled = False
+        result = await handle_resolver(ctx, Job(kind="resolver", payload={}))
+        assert result == {"interval_s": None}
+    finally:
+        await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_disabled_warmup_job_drains_instead_of_posting_a_task(config):
+    ctx = _ctx(config)
+    try:
+        ctx.config.reputation.account_created_at = None
+        result = await handle_warmup(ctx, Job(kind="warmup", payload={}))
+        assert result == {"interval_s": None}
+        assert ctx.engine.db.list_tasks() == []
+    finally:
+        await ctx.engine.aclose()
+
+
+@pytest.mark.asyncio
+async def test_disabled_warmup_worker_job_drains(config):
+    ctx = _ctx(config)
+    try:
+        ctx.config.reputation.account_created_at = None
+        result = await handle_warmup_worker(
+            ctx, Job(kind="warmup_worker", payload={"interval_s": 90})
+        )
+        assert result == {"interval_s": None}
+    finally:
+        await ctx.engine.aclose()
+
+
+def test_bootstrap_prunes_jobs_for_disabled_features(config):
+    from mnemosyne.heartbeat import Heartbeat
+    from mnemosyne.models import Job
+
+    config.resolver.enabled = False
+    config.reputation.account_created_at = None
+    hb = Heartbeat(config)
+    try:
+        for kind in ("resolver", "warmup", "warmup_worker"):
+            hb.engine.db.enqueue(Job(kind=kind, payload={"interval_s": 300}))
+        hb.bootstrap()
+        assert hb.engine.db.has_open_job("resolver") is False
+        assert hb.engine.db.has_open_job("warmup") is False
+        assert hb.engine.db.has_open_job("warmup_worker") is False
+    finally:
+        import asyncio
+
+        asyncio.run(hb.aclose())
+
+
+@pytest.mark.asyncio
+async def test_operator_wake_accelerates_the_scheduled_job_not_a_parallel_call(
+    config, monkeypatch
+):
+    from mnemosyne.heartbeat import Heartbeat
+    from mnemosyne.models import Job
+    from mnemosyne.util import utcnow_iso
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("operator wake must go through the heartbeat job")
+
+    monkeypatch.setattr("mnemosyne.agents.supervisor.run_pending_once", forbidden)
+    hb = Heartbeat(config)
+    try:
+        job_id = hb.engine.db.enqueue(
+            Job(
+                kind="agency",
+                payload={"interval_s": 300},
+                run_at="2099-01-01T00:00:00+00:00",
+            )
+        )
+        hb._wake_from_operator({"ask": {"agent": "browser"}})
+        job = hb.engine.db.get_job(job_id)
+        assert job is not None
+        assert job.run_at <= utcnow_iso()
+        assert job.state.value == "pending"
+    finally:
+        await hb.aclose()
+
+
+def test_disabled_resolver_wake_is_ignored(config):
+    from mnemosyne.heartbeat import Heartbeat
+    from mnemosyne.models import Job
+
+    config.resolver.enabled = False
+    hb = Heartbeat(config)
+    try:
+        job_id = hb.engine.db.enqueue(
+            Job(
+                kind="resolver",
+                payload={"interval_s": 300},
+                run_at="2099-01-01T00:00:00+00:00",
+            )
+        )
+        hb._wake_from_operator({"ask": {"agent": "resolver"}})
+        job = hb.engine.db.get_job(job_id)
+        assert job is not None
+        assert job.run_at == "2099-01-01T00:00:00+00:00"
+    finally:
+        import asyncio
+
+        asyncio.run(hb.aclose())
+
+
+def test_legacy_telegram_job_handler_is_gone():
+    from mnemosyne.heartbeat.jobs import HANDLERS
+
+    assert "telegram" not in HANDLERS

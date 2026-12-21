@@ -47,7 +47,6 @@ class Heartbeat:
             notifier=self.notifier,
         )
         self._stop = asyncio.Event()
-        self._wake_tasks: set[asyncio.Task] = set()
         # Jobs run OUTSIDE the tick: a long agent session (agency, resolver) must
         # never freeze the heartbeat and starve the other permanent loop.
         self._inflight: dict[int, asyncio.Task] = {}
@@ -61,30 +60,37 @@ class Heartbeat:
         return Vault(self.config.vault_file).get
 
     def _wake_from_operator(self, order: dict) -> None:
-        """After an answer, nudge the right supervisor instead of waiting a tick."""
+        """After an answer, bring the scheduled worker job forward.
+
+        The wake goes through the durable job queue like every other
+        activation: one scheduler, job sessions and max_workers apply.
+        """
         ask = order.get("ask") or {}
         agent = str(ask.get("agent") or "")
         if agent == "resolver":
             if not self.config.resolver.enabled:
                 return
-            agents: tuple[str, ...] = ("resolver",)
-            lease = "resolver"
+            kind = "resolver"
+            interval = max(30, self.config.resolver.interval_s)
+            priority = 35
         else:
-            agents = ("coder", "browser")
-            lease = "agency"
-        from mnemosyne.agents.supervisor import run_pending_once
-
-        task = asyncio.create_task(
-            run_pending_once(
-                self.config,
-                journal=self.journal,
-                vault_get=self._vault_get(),
-                agents=agents,
-                lease=lease,
+            kind = "agency"
+            interval = AGENCY_INTERVAL_S
+            priority = 30
+        db = self.engine.db
+        now = utcnow_iso()
+        if db.accelerate_pending_job(kind, now):
+            return
+        if db.has_open_job(kind):
+            return
+        db.enqueue(
+            Job(
+                kind=kind,
+                payload={"interval_s": interval},
+                priority=priority,
+                run_at=now,
             )
         )
-        self._wake_tasks.add(task)
-        task.add_done_callback(self._wake_tasks.discard)
 
     async def _listen_loop(self) -> None:
         """Persistent Telegram bridge; restart it if a bug ever escapes the loops."""
@@ -110,6 +116,18 @@ class Heartbeat:
         pruned = self.engine.db.prune_duplicate_jobs()
         if pruned:
             log.warning("pruned %d duplicate pending jobs", pruned)
+        disabled_kinds: list[str] = []
+        if not self.config.resolver.enabled:
+            disabled_kinds.append("resolver")
+        if not self.config.reputation.account_created_at:
+            disabled_kinds.extend(("warmup", "warmup_worker"))
+        stale = sum(self.engine.db.delete_pending_jobs(k) for k in disabled_kinds)
+        if stale:
+            log.info(
+                "pruned %d pending job(s) for disabled features: %s",
+                stale,
+                ", ".join(disabled_kinds),
+            )
         done_cutoff = (datetime.now(UTC) - timedelta(days=7)).isoformat()
         old = self.engine.db.prune_done_jobs(done_cutoff)
         if old:
@@ -268,11 +286,6 @@ class Heartbeat:
                 listener.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await listener
-            for task in list(self._wake_tasks):
-                task.cancel()
-            for task in list(self._wake_tasks):
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
 
     async def _renew_loop(self, interval_s: float = 60.0) -> None:
         """Keep our leases and job locks fresh while we work.
@@ -388,8 +401,11 @@ class Heartbeat:
             self.engine.db.fail_job(job.id, f"no handler for kind={job.kind}")
             return
         db = self.engine.db
-        # one job RUN = one observatory session (the row is unique per execution)
-        db.open_job_session(job.id, job.kind, payload=job.payload)
+        # Wrapper jobs (agency, warmup, warmup_worker, resolver) share the task
+        # session: only mechanical jobs get their own observatory job session.
+        track_session = job.kind not in SILENT_JOB_KINDS
+        if track_session:
+            db.open_job_session(job.id, job.kind, payload=job.payload)
         started = time.monotonic()
         try:
             if job.kind in ("agency", "warmup_worker", "resolver"):
@@ -406,21 +422,23 @@ class Heartbeat:
                 )
         except GovernorBlocked as exc:
             log.warning("job %s blocked: %s", job.kind, exc)
-            db.close_job_session(
-                job.id,
-                status="blocked",
-                error=str(exc),
-                extra={"duration_s": round(time.monotonic() - started, 1)},
-            )
+            if track_session:
+                db.close_job_session(
+                    job.id,
+                    status="blocked",
+                    error=str(exc),
+                    extra={"duration_s": round(time.monotonic() - started, 1)},
+                )
             self._reschedule(job, in_seconds=60, error=str(exc))
             return
         except Exception as exc:  # noqa: BLE001
-            db.close_job_session(
-                job.id,
-                status="failed",
-                error=str(exc),
-                extra={"duration_s": round(time.monotonic() - started, 1)},
-            )
+            if track_session:
+                db.close_job_session(
+                    job.id,
+                    status="failed",
+                    error=str(exc),
+                    extra={"duration_s": round(time.monotonic() - started, 1)},
+                )
             if job.attempts + 1 >= job.max_attempts:
                 self.engine.db.fail_job(job.id, str(exc))
                 self.journal.append(f"job {job.kind} échoué définitivement : {exc}", level="error")
@@ -432,18 +450,18 @@ class Heartbeat:
         # `_activity` is a session title/relevance hint, never a payload field
         activity = updates.pop("_activity", None) if updates else None
         self.engine.db.complete_job(job.id)
-        db.close_job_session(
-            job.id,
-            status="done",
-            activity=activity,
-            # wrappers always silent; other jobs keep the activity rule
-            # (no activity = silent run, never a sidebar entry)
-            notable=False if job.kind in SILENT_JOB_KINDS else None,
-            extra={
-                "duration_s": round(time.monotonic() - started, 1),
-                "updates": updates or {},
-            },
-        )
+        if track_session:
+            db.close_job_session(
+                job.id,
+                status="done",
+                activity=activity,
+                # no activity = silent run, never a sidebar entry
+                notable=None,
+                extra={
+                    "duration_s": round(time.monotonic() - started, 1),
+                    "updates": updates or {},
+                },
+            )
 
         payload = dict(job.payload)
         if updates:

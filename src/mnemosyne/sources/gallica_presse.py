@@ -38,6 +38,15 @@ from mnemosyne.sources.gallica_common import (
     GALLICA_VIEWER_BASE,
     iiif_page_urls,
 )
+from mnemosyne.sources.gallica_common import (
+    first_text as _first_text,
+)
+from mnemosyne.sources.gallica_common import (
+    localname as _localname,
+)
+from mnemosyne.sources.gallica_common import (
+    texts as _texts,
+)
 from mnemosyne.util import parse_year
 
 _ARK_RE = re.compile(r"(ark:/12148/[A-Za-z0-9._-]+)")
@@ -141,21 +150,6 @@ def _periodical_key(meta: dict) -> str:
     return " ".join(str(meta.get("title") or "").lower().split())[:80]
 
 
-def _localname(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1]
-
-
-def _texts(elem: ET.Element, name: str) -> list[str]:
-    out: list[str] = []
-    for child in elem.iter():
-        if _localname(child.tag) == name and child.text:
-            out.append(child.text.strip())
-    return out
-
-
-def _first_text(elem: ET.Element, name: str) -> str:
-    values = _texts(elem, name)
-    return values[0] if values else ""
 
 
 def _is_document_ark(ark: str) -> bool:

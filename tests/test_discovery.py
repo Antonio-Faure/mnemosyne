@@ -1,7 +1,12 @@
 import pytest
 
 from mnemosyne.db import Database
-from mnemosyne.discovery import WikidataIIIFDiscoverer, host_of, run_discovery
+from mnemosyne.discovery import (
+    WikidataIIIFDiscoverer,
+    host_is_known,
+    host_of,
+    run_discovery,
+)
 
 PAYLOAD = {
     "results": {
@@ -33,6 +38,14 @@ class FakeHttp:
 def test_host_of():
     assert host_of("https://www.nga.gov/iiif/x") == "www.nga.gov"
     assert host_of("") == ""
+
+
+def test_host_is_known_matches_subdomains_and_parents():
+    known = {"nga.gov", "gallica.bnf.fr"}
+    assert host_is_known("www.nga.gov", known) is True
+    assert host_is_known("gallica.bnf.fr", known) is True
+    assert host_is_known("example.org", known) is False
+    assert host_is_known("", known) is False
 
 
 @pytest.mark.asyncio

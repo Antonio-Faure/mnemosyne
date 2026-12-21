@@ -105,7 +105,7 @@ def _cmd_discover(args: argparse.Namespace) -> int:
     cfg = get_config()
     from mnemosyne.catalog import Catalog
     from mnemosyne.db import Database
-    from mnemosyne.discovery import host_of, run_discovery
+    from mnemosyne.discovery import host_is_known, host_of, run_discovery
 
     db = Database(cfg.db_file())
     catalog = Catalog(cfg.sources_path, db)
@@ -122,10 +122,7 @@ def _cmd_discover(args: argparse.Namespace) -> int:
 
     records = asyncio.run(run())
 
-    def is_known(host: str) -> bool:
-        return any(host == k or host.endswith("." + k) or k.endswith("." + host) for k in known)
-
-    fresh = [r for r in records if not is_known(r.host)]
+    fresh = [r for r in records if not host_is_known(r.host, known)]
     added = db.save_discoveries(fresh)
     total = db.count_discoveries()
     db.close()
@@ -561,7 +558,7 @@ def _cmd_connect_next(args: argparse.Namespace) -> int:
     from mnemosyne.agents.supervisor import run_agency
     from mnemosyne.catalog import Catalog
     from mnemosyne.db import Database
-    from mnemosyne.discovery import host_of
+    from mnemosyne.discovery import host_is_known, host_of
 
     db = Database(cfg.db_file())
     pending = db.list_discoveries(status="new")
@@ -578,14 +575,9 @@ def _cmd_connect_next(args: argparse.Namespace) -> int:
     known = {host_of(d.base_url) for d in catalog.list()}
     known.discard("")
 
-    def is_known(host: str) -> bool:
-        return any(
-            host == k or host.endswith("." + k) or k.endswith("." + host) for k in known
-        )
-
     record = None
     for candidate in reversed(pending):  # list is DESC by date -> oldest first
-        if is_known(candidate.host):
+        if host_is_known(candidate.host, known):
             db.set_discovery_status(candidate.id, "connected")
             print(f"{candidate.host} : déjà couvert par le catalogue — découverte close")
             continue

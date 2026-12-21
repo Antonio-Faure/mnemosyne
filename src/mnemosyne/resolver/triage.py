@@ -10,12 +10,20 @@ judge.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from mnemosyne.http import domain_of
-from mnemosyne.resolver.decision import DecisionClient
+from mnemosyne.resolver.decision import (
+    DecisionClient,
+    probability_bucket,
+)
+from mnemosyne.resolver.decision import (
+    batches as _batches,
+)
+from mnemosyne.resolver.decision import (
+    noul_probability as _probability,
+)
 
 TriageLabel = Literal["present", "incertain", "absent"]
 TriageKind = Literal["source", "context"]
@@ -48,29 +56,10 @@ class TriageResult:
     model: str = ""
 
 
-def _batches(items: list[Any], size: int) -> Iterable[list[Any]]:
-    size = max(1, int(size))
-    for start in range(0, len(items), size):
-        yield items[start : start + size]
-
-
-def _probability(answer: Any) -> float | None:
-    if not isinstance(answer, dict) or answer.get("type") != "noul":
-        return None
-    value = answer.get("noul")
-    if isinstance(value, (int, float)):
-        return max(0.0, min(1.0, float(value)))
-    return None
-
-
 def _bucket(probability: float | None, config: TriageConfig) -> str:
-    if probability is None:
-        return "ambiguous"
-    if probability >= config.present_threshold:
-        return "present"
-    if probability < config.absent_threshold:
-        return "absent"
-    return "ambiguous"
+    return probability_bucket(
+        probability, config.present_threshold, config.absent_threshold
+    )
 
 
 def _lead_payload(index: int, lead: dict[str, str]) -> dict[str, str]:

@@ -156,10 +156,12 @@ async def test_scheduler_titles_the_job_session_with_activity(config, monkeypatc
         await heartbeat.aclose()
 
 
-@pytest.mark.parametrize("kind", ["agency", "warmup"])
+@pytest.mark.parametrize("kind", ["agency", "warmup", "warmup_worker", "resolver"])
 @pytest.mark.asyncio
-async def test_task_wrapper_job_sessions_stay_silent(config, monkeypatch, kind):
-    """Agency/warmup job runs are wrappers: the task session has the real trace."""
+async def test_task_wrapper_jobs_do_not_create_observatory_sessions(
+    config, monkeypatch, kind
+):
+    """Wrapper jobs share the task session: no ephemeral `job:*` row."""
     from mnemosyne.heartbeat import scheduler as sch
     from mnemosyne.heartbeat.jobs import HANDLERS
     from mnemosyne.models import Job
@@ -181,15 +183,11 @@ async def test_task_wrapper_job_sessions_stay_silent(config, monkeypatch, kind):
         job = next(j for j in claimed if j.id == job_id)
         await heartbeat._run_job(job)
 
-        session = heartbeat.engine.db.get_session(f"job:{job_id}")
-        assert session["notable"] == 0
-        assert session["title"] == f"{kind} wrapper"
-        visible = {s["id"] for s in heartbeat.engine.db.list_sessions()}
-        assert f"job:{job_id}" not in visible
+        assert heartbeat.engine.db.get_session(f"job:{job_id}") is None
         everything = {
             s["id"] for s in heartbeat.engine.db.list_sessions(include_silent=True)
         }
-        assert f"job:{job_id}" in everything
+        assert f"job:{job_id}" not in everything
     finally:
         await heartbeat.aclose()
 

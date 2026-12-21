@@ -25,7 +25,16 @@ import xml.etree.ElementTree as ET
 
 from mnemosyne.connectors.base import Connector
 from mnemosyne.models import Asset
-from mnemosyne.sources.gallica_common import date_clause, iiif_page_urls
+from mnemosyne.sources.gallica_common import (
+    date_clause,
+    iiif_page_urls,
+)
+from mnemosyne.sources.gallica_common import (
+    localname as _localname,
+)
+from mnemosyne.sources.gallica_common import (
+    texts as _texts,
+)
 from mnemosyne.util import parse_year
 
 _ARK_RE = re.compile(r"(ark:/12148/[A-Za-z0-9._-]+)")
@@ -40,16 +49,6 @@ _DEFAULT_DOC_TYPES = ("image",)
 _GENRES = ("affiche", "estampe")
 
 
-def _localname(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1]
-
-
-def _texts(elem: ET.Element, name: str) -> list[str]:
-    out = []
-    for child in elem.iter():
-        if _localname(child.tag) == name and child.text:
-            out.append(child.text.strip())
-    return out
 
 
 class GallicaEstampesAffichesConnector(Connector):

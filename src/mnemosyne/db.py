@@ -2125,6 +2125,34 @@ class Database:
             self._conn.commit()
             return recovered
 
+    def accelerate_pending_job(self, kind: str, run_at: str | None = None) -> bool:
+        """Bring the oldest pending job of `kind` forward; False if none."""
+        when = run_at or utcnow_iso()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id FROM jobs WHERE kind = ? AND state = ? "
+                "ORDER BY run_at ASC, id ASC LIMIT 1",
+                (kind, JobState.PENDING.value),
+            ).fetchone()
+            if row is None:
+                return False
+            cur = self._conn.execute(
+                "UPDATE jobs SET run_at = ? WHERE id = ? AND state = ?",
+                (when, int(row["id"]), JobState.PENDING.value),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_pending_jobs(self, kind: str) -> int:
+        """Delete pending jobs of `kind` (disabled feature cleanup)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM jobs WHERE kind = ? AND state = ?",
+                (kind, JobState.PENDING.value),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
     def has_open_job(self, kind: str, source_id: str | None = None) -> bool:
         """True if a pending/running job of `kind` exists.
 
