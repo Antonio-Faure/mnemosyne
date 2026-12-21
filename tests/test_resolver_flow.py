@@ -573,6 +573,8 @@ def test_resolver_prompt_contains_the_method_and_source_funnel():
     assert "Demander à l'Atelier" in prompt
     assert "enquête historiographique" in prompt
     assert "même page" in prompt.lower()
+    assert "année de l'énoncé" in prompt
+    assert "absorption" in prompt
 
 
 def test_infer_document_type_prefers_explicit_metadata():

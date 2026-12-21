@@ -110,6 +110,7 @@ _CHALLENGE_BODY_MARKERS = (
     "verification you are not a robot",
     "checking your browser before accessing",
     "enable javascript and cookies to continue",
+    "this website requires js enabled and cookies",
     "making sure you're not a bot",
     "making sure you are not a bot",
 )
@@ -137,6 +138,11 @@ def is_challenge_text(text: str, title: str = "") -> bool:
         return True
     if len(body.strip()) < 8000:
         if any(marker in body for marker in _CHALLENGE_BODY_MARKERS):
+            return True
+        if re.search(
+            r"window\.location\.href\s*=\s*['\"]/?redirect_[a-z0-9_=-]+",
+            body,
+        ):
             return True
         if "anubis" in body and any(
             word in body for word in ("challenge", "bot", "proof", "vérif", "verif")

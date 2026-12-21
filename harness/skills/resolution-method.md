@@ -27,6 +27,17 @@ couverture. Demande la source qui détient le document, ou abstiens-toi.
 - Une page de journal peut citer deux acteurs dans un cours de la Bourse ou
   des publicités : **même page ≠ même article**. Vérifie le snippet et
   l'image avant de conclure.
+- Pour une phrase qui exprime une crainte, une motivation ou un argument, la
+  **date pivot est l'année de l'énoncé** dans la vidéo (et des faits qui y
+  sont rattachés), pas seulement l'événement plus célèbre qui suit (ex. une
+  faillite). Cherche la prémisse dans cette année et les 1–2 années
+  précédentes.
+- Si un acteur est anonyme (« un groupe étranger », « un concurrent »),
+  identifie dans le contexte historique de l'époque les groupes et banques
+  candidats, puis interroge le catalogue avec leurs noms et les termes
+  d'action de l'époque (« absorption », « prise de contrôle », « capitaux »,
+  « actions »). Une requête limitée au nom de l'entreprise cible ou à la
+  métaphore manque la prémisse.
 
 ## 0. Fiche de compréhension — avant toute recherche
 

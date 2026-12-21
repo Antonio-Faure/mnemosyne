@@ -297,6 +297,7 @@ class GallicaPresseConnector(Connector):
         # targeted pass has records, skip the generic SRU call: the openapi
         # gateway caps SRU at 10 requests/minute/IP.
         date_clause = self._date_clause(filters)
+        generic_records: list[tuple[str, dict]] | None = None
         if date_clause:
             targeted_cql = self._build_cql(
                 query, filters, title_clause=self._title_clause()
@@ -304,8 +305,20 @@ class GallicaPresseConnector(Connector):
             targeted = await self._sru_records(
                 targeted_cql, limit=50
             )
-            add(targeted)
-        if not records:
+            if len(_query_tokens(query)) >= 3:
+                # A specific multi-term query is better served by Gallica's
+                # relevance ranking (which surfaces economic/satirical press
+                # such as Les Échos or Le Canard clermontois) than by the
+                # curated national-dailies pass alone. Fetch both; prefer the
+                # generic matches while keeping one targeted daily as fallback.
+                generic_records = await self._sru_records(
+                    self._build_cql(query, filters), limit=fetch_limit
+                )
+                add(generic_records)
+                add(targeted)
+            else:
+                add(targeted)
+        if not records and generic_records is None:
             add(
                 await self._sru_records(
                     self._build_cql(query, filters), limit=fetch_limit

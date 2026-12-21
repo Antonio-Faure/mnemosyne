@@ -157,6 +157,11 @@ def test_challenge_detection_prefers_structured_markers_over_broad_text():
         + "Just a moment, disait le banquier. </body></html>"
     )
     assert not is_challenge_text(long_article)
+    assert is_challenge_text(
+        "<html><body><script>window.location.href='/redirect_ABC123====/';"
+        "</script><noscript>This website requires JS enabled and cookies"
+        "</noscript></body></html>"
+    )
     assert not is_challenge_response(
         BrowserFetchResult(
             status_code=200,

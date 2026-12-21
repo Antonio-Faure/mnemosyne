@@ -64,6 +64,33 @@ CONTENT = """<?xml version="1.0" encoding="UTF-8"?>
 
 CONTENT_EMPTY = """<?xml version="1.0" encoding="UTF-8"?><results><items/></results>"""
 
+CONTENT_BOTH = """<?xml version="1.0" encoding="UTF-8"?>
+<results>
+  <items>
+    <item>
+      <p_id>PAG_2</p_id>
+      <content>General Motors et Citroën : une absorption complète.</content>
+    </item>
+  </items>
+</results>"""
+
+ECHOS = "ark:/12148/bd6t51116589"
+SRU_ECHOS = f"""<?xml version="1.0" encoding="UTF-8"?>
+<searchRetrieveResponse xmlns="http://www.loc.gov/zing/srw/">
+  <records>
+    <record>
+      <recordData>
+        <dc xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>Les Échos</dc:title>
+          <dc:date>19290520</dc:date>
+          <dc:type>fascicule</dc:type>
+          <dc:identifier>https://gallica.bnf.fr/{ECHOS}</dc:identifier>
+        </dc>
+      </recordData>
+    </record>
+  </records>
+</searchRetrieveResponse>"""
+
 
 class _Response:
     def __init__(self, text: str) -> None:
@@ -193,6 +220,38 @@ async def test_search_survives_malformed_content_search():
         _descriptor(), FakeHttp(sru=SRU, content="<not-xml")
     )
     assert await connector.search("Citroën") == []
+
+
+@pytest.mark.asyncio
+async def test_dated_specific_query_surfaces_generic_press_match_before_title_pass():
+    class SplitHttp(FakeHttp):
+        async def get(self, url: str, **kwargs: Any) -> _Response:
+            self.calls.append((url, kwargs))
+            if "ContentSearch" in url:
+                return _Response(CONTENT_BOTH)
+            query = str((kwargs.get("params") or {}).get("query") or "")
+            if "dc.title all" in query:
+                return _Response(SRU)
+            return _Response(SRU_ECHOS)
+
+    http = SplitHttp()
+    connector = GallicaPresseConnector(_descriptor(), http)
+    assets = await connector.search(
+        "General Motors Lazard Morgan Citroën absorption",
+        limit=10,
+        date_from=1929,
+        date_to=1929,
+    )
+    ids = [asset.source_asset_id for asset in assets]
+    assert "bd6t51116589_f2" in ids
+    sru_queries = [
+        kwargs["params"]["query"]
+        for url, kwargs in http.calls
+        if "ContentSearch" not in url
+    ]
+    assert len(sru_queries) == 2
+    assert "dc.title all" in sru_queries[0]
+    assert "dc.title all" not in sru_queries[1]
 
 
 @pytest.mark.asyncio
