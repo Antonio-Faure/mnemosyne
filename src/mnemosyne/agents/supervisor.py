@@ -366,9 +366,16 @@ async def _activate_session(
     else:
         task_text = inject_reply(config, agent, task)
     db.touch_task_activation(task_id)
-    if agent == "resolver" and not messages and task["status"] == "running":
+    transient_key = f"transient:{task_id}"
+    if (
+        agent == "resolver"
+        and not messages
+        and task["status"] == "running"
+        and int(db.get_kv(transient_key, 0) or 0) == 0
+    ):
         # A process restart killed the previous activation: the counters were
         # for that attempt, not for a new one. Keep the assets, reset the caps.
+        # A transient provider retry is not a new attempt: keep its counters.
         db.reset_resolver_budgets(task_id)
         log.info(
             "resolver #%s : budgets réinitialisés après reprise interrompue",
@@ -414,7 +421,6 @@ async def _activate_session(
                 "branch": getattr(outcome, "branch", None), "error": error}
 
     if error:
-        transient_key = f"transient:{task_id}"
         if error_exc is not None and _is_transient_provider_error(error_exc):
             attempts = int(db.get_kv(transient_key, 0)) + 1
             if attempts <= _TRANSIENT_MAX_ATTEMPTS:
@@ -454,6 +460,10 @@ async def _activate_session(
                 # then the orchestrator closes the task (logical order)
                 "close_status": close_status, "close_note": error[:NOTE_MAX_CHARS]}
 
+    # a completed activation (even one parking on operator/email/sources) ends
+    # the transient-retry streak: the next interruption starts a fresh count
+    db.delete_kv(transient_key)
+
     if (
         mailbox.pending_count(task_id) == 0
         and not db.task_waiting_on_email(task_id)
@@ -461,7 +471,6 @@ async def _activate_session(
     ):
         status = "done" if finish else "review"
         close_note = finish[:NOTE_MAX_CHARS] or None
-        db.delete_kv(f"transient:{task_id}")
         drop_session_cache(config, task)
         _settle_discovery(config, db, task, getattr(outcome, "branch", None))
         status = _finalize_source_mission(

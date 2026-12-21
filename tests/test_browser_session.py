@@ -184,6 +184,29 @@ async def test_invalidate_and_clear_force_fresh_harvest(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_concurrent_cookies_for_share_one_harvest(tmp_path, monkeypatch):
+    """Concurrent 403 retries must share the CDP harvest, not race the lock."""
+    import asyncio
+
+    monkeypatch.setenv("MNEMOSYNE_BROWSER_COOKIES", "1")
+    harvested = {"n": 0}
+
+    async def fake_harvest(host: str) -> BrowserCookieSession:
+        harvested["n"] += 1
+        await asyncio.sleep(0.05)
+        return _session()
+
+    monkeypatch.setattr(browser_session, "_harvest", fake_harvest)
+    url = "https://gallica.bnf.fr/page"
+    sessions = await asyncio.gather(
+        *(cookies_for(url, data_path=tmp_path) for _ in range(4))
+    )
+    assert harvested["n"] == 1
+    assert all(session is sessions[0] and session is not None for session in sessions)
+    assert browser_session._IN_FLIGHT == {}
+
+
+@pytest.mark.asyncio
 async def test_with_cookie_retry_retries_once_then_invalidates_on_second_403(
     tmp_path, monkeypatch
 ):

@@ -72,7 +72,8 @@ async def test_403_on_gallica_retries_with_the_browser_session(monkeypatch):
         )
 
     monkeypatch.setattr("mnemosyne.browser.session.cookies_for", fake_session)
-    client = _client(handler)
+    governor = _Governor()
+    client = _client(handler, governor)
     try:
         payload = await client.get_json("https://gallica.bnf.fr/SRU?operation=searchRetrieve")
     finally:
@@ -80,6 +81,9 @@ async def test_403_on_gallica_retries_with_the_browser_session(monkeypatch):
 
     assert payload == {"ok": True}
     assert calls == [None, "cf_clearance=token"]
+    # the Chrome-session replay is the same attempt: pace once, no false block
+    assert governor.acquired == ["gallica.bnf.fr"]
+    assert governor.blocks == []
 
 
 @pytest.mark.asyncio

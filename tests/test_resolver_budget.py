@@ -85,3 +85,56 @@ async def test_crash_resume_resets_the_resolver_budget(config, monkeypatch):
         assert seen == [0]
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_transient_provider_retry_keeps_the_resolver_budget(config, monkeypatch):
+    """A provider blip resumes the same attempt: its counters are not reset."""
+    db = _db(config)
+    try:
+        task = db.enqueue_task(
+            "resolver",
+            "phrase",
+            payload={"kind": "resolver", "segment_id": "seg", "_search_calls": 2},
+        )
+        seen: list[int] = []
+        calls = {"n": 0}
+
+        async def flaky_resolver(
+            cfg,
+            task_text,
+            mailbox,
+            journal,
+            vault_get,
+            task_id=None,
+            max_turns=None,
+            **kwargs,
+        ):
+            import json
+
+            from mnemosyne.agents.outcome import AgentOutcome
+
+            calls["n"] += 1
+            payload = json.loads(db.get_task(task_id)["payload"])
+            seen.append(payload["_search_calls"])
+            if calls["n"] == 1:
+                payload["_search_calls"] = 5
+                db.update_task_payload(task_id, payload)
+                raise RuntimeError("Error code: 503")
+            return AgentOutcome(finish="ok après reprise", turns=2)
+
+        monkeypatch.setitem(supervisor._RUNNERS, "resolver", flaky_resolver)
+        first = await supervisor.run_pending_once(
+            config, agents=("resolver",), lease="resolver"
+        )
+        assert first is not None and first["error"]
+        assert db.get_kv(f"transient:{task}") == 1
+        second = await supervisor.run_pending_once(
+            config, agents=("resolver",), lease="resolver"
+        )
+        assert second is not None and second["finish"] == "ok après reprise"
+        assert seen == [2, 5]
+        assert db.get_kv(f"transient:{task}") is None
+        assert db.get_task(task)["status"] == "done"
+    finally:
+        db.close()

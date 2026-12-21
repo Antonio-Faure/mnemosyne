@@ -65,6 +65,8 @@ class BrowserCookieSession:
 
 #: host -> (expiry on the monotonic clock, session or None for a negative hit)
 _CACHE: dict[str, tuple[float, BrowserCookieSession | None]] = {}
+#: host -> in-flight harvest so concurrent 403 retries share one CDP trip
+_IN_FLIGHT: dict[str, asyncio.Task[BrowserCookieSession | None]] = {}
 
 
 def enabled() -> bool:
@@ -292,29 +294,13 @@ async def _harvest(host: str) -> BrowserCookieSession | None:
                 pass
 
 
-async def cookies_for(
-    url: str,
+async def _harvest_session(
+    host: str,
     *,
-    force: bool = False,
-    lease_timeout_s: float = 0.5,
-    data_path: str | Path | None = None,
+    force: bool,
+    lease_timeout_s: float,
+    data_path: str | Path | None,
 ) -> BrowserCookieSession | None:
-    """Return a cached or freshly harvested Chrome session for this URL's host.
-
-    Busy CDP lock => ``None`` without touching CDP and without caching a
-    negative hit (the next call retries cleanly).
-    """
-    if not enabled() or not host_allowed(url):
-        return None
-    host = _normalise_host(url)
-    if not host:
-        return None
-
-    now = time.monotonic()
-    cached = _CACHE.get(host)
-    if cached and not force and cached[0] > now:
-        return cached[1]
-
     try:
         async with cdp_activation_lock(data_path, timeout_s=lease_timeout_s):
             now = time.monotonic()
@@ -344,6 +330,57 @@ async def cookies_for(
     except OSError as exc:
         log.debug("browser cookie harvest for %s skipped: lock unavailable (%s)", host, exc)
         return None
+
+
+def _forget_harvest(host: str, task: asyncio.Task[BrowserCookieSession | None]) -> None:
+    if _IN_FLIGHT.get(host) is task:
+        _IN_FLIGHT.pop(host, None)
+    if not task.cancelled():
+        with contextlib.suppress(Exception):
+            task.exception()
+
+
+async def cookies_for(
+    url: str,
+    *,
+    force: bool = False,
+    lease_timeout_s: float = 0.5,
+    data_path: str | Path | None = None,
+) -> BrowserCookieSession | None:
+    """Return a cached or freshly harvested Chrome session for this URL's host.
+
+    Concurrent callers for the same host share one in-flight harvest instead
+    of fighting over the CDP lock (the losers used to return 403 immediately
+    and poison the governor's cooldown for everyone). Busy CDP lock => ``None``
+    without touching CDP and without caching a negative hit.
+    """
+    if not enabled() or not host_allowed(url):
+        return None
+    host = _normalise_host(url)
+    if not host:
+        return None
+
+    now = time.monotonic()
+    cached = _CACHE.get(host)
+    if cached and not force and cached[0] > now:
+        return cached[1]
+
+    task = _IN_FLIGHT.get(host)
+    if task is not None and task.done():
+        _IN_FLIGHT.pop(host, None)
+        task = None
+    if task is None:
+        task = asyncio.create_task(
+            _harvest_session(
+                host,
+                force=force,
+                lease_timeout_s=lease_timeout_s,
+                data_path=data_path,
+            )
+        )
+        _IN_FLIGHT[host] = task
+        task.add_done_callback(lambda done, h=host: _forget_harvest(h, done))
+    return await asyncio.shield(task)
 
 
 def _is_403_response(response: Any) -> bool:

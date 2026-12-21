@@ -74,8 +74,6 @@ class HttpClient:
         last_exc: Exception | None = None
 
         async def _request(session):
-            if self.governor is not None:
-                await self.governor.acquire(domain)
             request_headers = dict(merged)
             if session is not None:
                 request_headers.update(session.headers())
@@ -86,6 +84,10 @@ class HttpClient:
             return await self._client.get(url, params=params, headers=request_headers)
 
         for attempt in range(self.retries + 1):
+            # Pace once per logical attempt: the browser-cookie retry replays
+            # the same request and must not re-enter the governor's cooldown.
+            if self.governor is not None:
+                await self.governor.acquire(domain)
             # A browser-only filter (e.g. Gallica's Cloudflare WAF) refuses the
             # plain client even from the same IP. Retry once with the local
             # Chrome's cookies before treating the 403 as a real denial.
