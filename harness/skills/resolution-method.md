@@ -16,6 +16,18 @@ Pose-toi cette question avant d'enregistrer une image :
 Si c'est la deuxième réponse, ce n'est pas un résultat : c'est un trou de
 couverture. Demande la source qui détient le document, ou abstiens-toi.
 
+## Ce que tu ne cherches pas
+
+- Tu ne fais pas d'**enquête historiographique** : pas de livre, de PDF, ni
+  d'article secondaire pour retrouver l'origine d'une citation. Tu cherches
+  un document d'époque dans le catalogue.
+- Pour une phrase qui résume un argument, une crainte ou une formule de
+  l'époque, ne cherche pas la métaphore littérale dans l'OCR : cherche les
+  acteurs, les actes et le vocabulaire de l'époque.
+- Une page de journal peut citer deux acteurs dans un cours de la Bourse ou
+  des publicités : **même page ≠ même article**. Vérifie le snippet et
+  l'image avant de conclure.
+
 ## 0. Fiche de compréhension — avant toute recherche
 
 Lis la fiche de contexte vidéo, puis le fait s'il existe. Écris noir sur blanc :

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from mnemosyne.access import AccessIncident
 from mnemosyne.browser.session import (
     BrowserFetchResult,
     browser_fetch,
     browser_fetch_preferred,
+    is_challenge_response,
     with_cookie_retry,
 )
 from mnemosyne.logger import get_logger
@@ -23,6 +26,10 @@ if TYPE_CHECKING:
 log = get_logger("http")
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
+
+
+class ChallengeUnresolvedError(httpx.HTTPError):
+    """A JS/anti-bot challenge page persisted after the Chrome fallback."""
 
 
 def default_contact() -> str:
@@ -44,11 +51,19 @@ class HttpClient:
         timeout: float = 30.0,
         retries: int = 3,
         data_path: str | Path | None = None,
+        on_access_incident: (
+            Callable[[AccessIncident], Awaitable[Any]] | None
+        ) = None,
+        on_access_resolved: (
+            Callable[[str, str], Awaitable[Any]] | None
+        ) = None,
     ):
         self.contact = contact or default_contact()
         self.governor = governor
         self.retries = retries
         self.data_path = data_path
+        self.on_access_incident = on_access_incident
+        self.on_access_resolved = on_access_resolved
         self._client = httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=True,
@@ -120,25 +135,59 @@ class HttpClient:
                     await self._backoff(attempt)
                     continue
 
-            if resp.status_code == 403 and not used_browser:
+            # A 403 or an HTTP-200 JS challenge (Anubis, Cloudflare…) gets one
+            # local-Chrome attempt per logical request. Never call it twice.
+            if (
+                resp.status_code == 403
+                or is_challenge_response(resp)
+            ) and not used_browser:
                 fetched = await browser_fetch(
                     target_url, headers=merged, data_path=self.data_path
                 )
-                if fetched is not None:
+                if fetched is not None and (
+                    resp.status_code == 403
+                    or not is_challenge_response(fetched)
+                ):
                     log.info(
-                        "HTTP 403 on %s: fetched through the local Chrome page",
+                        "HTTP %s on %s: fetched through the local Chrome page",
+                        resp.status_code,
                         domain,
                     )
                     resp = _response_from_fetch(target_url, fetched)
+                    used_browser = True
+            if is_challenge_response(resp):
+                reason = (
+                    f"HTTP {resp.status_code} — challenge anti-bot non résolu après "
+                    "le fallback Chrome local"
+                )
+                if self.on_access_incident is not None:
+                    try:
+                        await self.on_access_incident(
+                            AccessIncident(
+                                host=domain,
+                                url=target_url,
+                                reason=reason,
+                                status_code=resp.status_code,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001 - incident reporting too
+                        log.warning("access incident callback failed on %s: %s", domain, exc)
+                else:
+                    log.warning("access incident on %s: %s", domain, reason)
+                if self.governor is not None:
+                    await self.governor.report_block(domain)
+                raise ChallengeUnresolvedError(
+                    f"challenge anti-bot non résolu sur {domain}"
+                )
 
             # 403 is not retried (an explicit denial is not transient), but the
             # governor must still learn about the block: it is reported *before*
             # the retry branch, otherwise the `(403, 429)` test below is dead.
+            retry_after = _retry_after(resp)
             if resp.status_code in (403, 429) and self.governor is not None:
-                await self.governor.report_block(domain)
+                await self.governor.report_block(domain, retry_after)
 
             if resp.status_code in RETRY_STATUS:
-                retry_after = _retry_after(resp)
                 log.debug("HTTP %s on %s (attempt %d)", resp.status_code, domain, attempt + 1)
                 await self._backoff(attempt, retry_after)
                 last_exc = httpx.HTTPStatusError(
@@ -150,6 +199,11 @@ class HttpClient:
             if self.governor is not None:
                 # the host is answering: relax its own penalty (AIMD recovery)
                 self.governor.report_success(domain)
+            if self.on_access_resolved is not None:
+                try:
+                    await self.on_access_resolved(domain, target_url)
+                except Exception as exc:  # noqa: BLE001 - resolution is best-effort
+                    log.warning("access resolution callback failed on %s: %s", domain, exc)
             return resp
 
         raise last_exc or RuntimeError(f"GET failed: {url}")

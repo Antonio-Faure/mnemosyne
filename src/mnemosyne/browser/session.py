@@ -24,6 +24,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -75,6 +76,142 @@ class BrowserFetchResult:
         return self.content.decode("utf-8", errors="replace")
 
 
+_CHALLENGE_TITLE_MARKERS = (
+    "just a moment",
+    "vérification que vous n'êtes pas un robot",
+    "vérification que vous n’êtes pas un robot",
+    "verification que vous n'etes pas un robot",
+    "verification that you are not a robot",
+    "verification you are not a robot",
+    "making sure you're not a bot",
+    "making sure you are not a bot",
+    "attention required! | cloudflare",
+    "checking your browser",
+)
+#: Structural HTML markers: vendor-specific script/endpoint/DOM names.
+_CHALLENGE_HTML_MARKERS = (
+    "/.within.website/x/cmd/anubis",
+    "anubis_challenge",
+    "anubis-auth",
+    "techaro.lol-anubis",
+    "cf-chl-",
+    "cf_chl_opt",
+    "cf_chl_",
+    "challenge-platform",
+    "cf-turnstile",
+    "challenges.cloudflare.com/turnstile",
+)
+#: Short-page text fallback only (interstitials, never long articles).
+_CHALLENGE_BODY_MARKERS = (
+    "vérification que vous n'êtes pas un robot",
+    "vérification que vous n’êtes pas un robot",
+    "verification que vous n'etes pas un robot",
+    "verification that you are not a robot",
+    "verification you are not a robot",
+    "checking your browser before accessing",
+    "enable javascript and cookies to continue",
+    "making sure you're not a bot",
+    "making sure you are not a bot",
+)
+
+
+def _html_title(text: str) -> str:
+    match = re.search(r"<title[^>]*>(.*?)</title>", text or "", re.I | re.S)
+    if not match:
+        return ""
+    return " ".join(match.group(1).split())
+
+
+def is_challenge_text(text: str, title: str = "") -> bool:
+    """True for a JS anti-bot interstitial (Anubis, Cloudflare, Turnstile…).
+
+    Structured markers (titles, vendor scripts/endpoints) are checked first;
+    the plain-text fallback only applies to short interstitials so a long
+    article mentioning "just a moment" cannot be misclassified.
+    """
+    body = (text or "").lower()
+    head = (title or _html_title(text or "") or "").lower()
+    if head and any(marker in head for marker in _CHALLENGE_TITLE_MARKERS):
+        return True
+    if any(marker in body for marker in _CHALLENGE_HTML_MARKERS):
+        return True
+    if len(body.strip()) < 8000:
+        if any(marker in body for marker in _CHALLENGE_BODY_MARKERS):
+            return True
+        if "anubis" in body and any(
+            word in body for word in ("challenge", "bot", "proof", "vérif", "verif")
+        ):
+            return True
+        if "turnstile" in body and any(
+            word in body
+            for word in ("challenge", "bot", "verify", "vérif", "verif", "checking")
+        ):
+            return True
+        if "captcha" in body and any(
+            word in body
+            for word in ("challenge", "robot", "human", "verify", "vérif", "verif")
+        ):
+            return True
+    return False
+
+
+def _challenge_headers(
+    status_code: int, headers: dict[str, str] | None
+) -> bool:
+    if status_code not in (200, 403, 503):
+        return False
+    for key, value in (headers or {}).items():
+        if str(key).lower() == "cf-mitigated" and "challenge" in str(value).lower():
+            return True
+    return False
+
+
+def is_challenge_payload(
+    status_code: int,
+    headers: dict[str, str] | None,
+    body: bytes | str,
+    *,
+    title: str = "",
+) -> bool:
+    if status_code not in (200, 403, 503):
+        return False
+    if _challenge_headers(status_code, headers):
+        return True
+    content_type = ""
+    for key, value in (headers or {}).items():
+        if str(key).lower() == "content-type":
+            content_type = str(value).lower()
+            break
+    if content_type and any(
+        content_type.startswith(prefix)
+        for prefix in ("image/", "audio/", "video/", "font/", "application/octet")
+    ):
+        return False
+    if isinstance(body, bytes):
+        text = body.decode("utf-8", errors="replace")
+    else:
+        text = str(body or "")
+    return is_challenge_text(text, title)
+
+
+def is_challenge_response(response: Any) -> bool:
+    """Detect a JS challenge served as a normal HTTP 200 (or 403/503) response."""
+    status = getattr(response, "status_code", None)
+    if not isinstance(status, int):
+        return False
+    headers = getattr(response, "headers", None) or {}
+    try:
+        clean_headers = {
+            str(key).lower(): str(value) for key, value in dict(headers).items()
+        }
+    except Exception:  # noqa: BLE001 - exotic response headers
+        clean_headers = {}
+    body = getattr(response, "content", None)
+    if body is None:
+        body = getattr(response, "text", "") or ""
+    return is_challenge_payload(status, clean_headers, body)
+
+
 #: host -> (expiry on the monotonic clock, session or None for a negative hit)
 _CACHE: dict[str, tuple[float, BrowserCookieSession | None]] = {}
 #: host -> in-flight harvest so concurrent 403 retries share one CDP trip
@@ -82,6 +219,7 @@ _IN_FLIGHT: dict[str, asyncio.Task[BrowserCookieSession | None]] = {}
 #: host -> expiry of a Chrome-page fetch preference after a persistent challenge
 _BROWSER_ONLY: dict[str, float] = {}
 _FETCH_LOCKS: dict[str, asyncio.Lock] = {}
+
 
 
 def enabled() -> bool:
@@ -219,6 +357,32 @@ async def _cdp_json(client: httpx.AsyncClient, method: str, path: str) -> Any:
     response = await client.request(method, cdp_url().rstrip("/") + path)
     response.raise_for_status()
     return response.json()
+
+
+def _same_host(href: str, host: str) -> bool:
+    try:
+        parsed = httpx.URL(href)
+    except (httpx.InvalidURL, ValueError):
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    target = host.lower().rstrip(".")
+    actual = (parsed.host or "").lower().rstrip(".")
+    if actual == target:
+        return True
+    return actual == f"www.{target}" or target == f"www.{actual}"
+
+
+def _page_info_ready(info: dict[str, Any], host: str) -> bool:
+    """True once the target page finished loading and is not a challenge."""
+    if info.get("state") != "complete":
+        return False
+    href = str(info.get("href") or "")
+    if not _same_host(href, host):
+        return False
+    title = str(info.get("title") or "")
+    text = str(info.get("text") or "")
+    return not is_challenge_text(text, title)
 
 
 async def _wait_for_load(ws: Any, timeout: float) -> bool:
@@ -469,15 +633,21 @@ async def _browser_fetch_page(
                 if message.get("id") == want:
                     return message
 
+        deadline = time.monotonic() + timeout_s
+
+        def remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
         await call("Runtime.enable", call_timeout=5.0)
-        deadline = time.monotonic() + min(timeout_s, 10.0)
-        while time.monotonic() < deadline:
+
+        async def page_state() -> dict[str, Any]:
             res = await call(
                 "Runtime.evaluate",
                 {
                     "expression": (
                         "JSON.stringify({state:document.readyState,"
-                        "title:document.title,href:location.href})"
+                        "title:document.title,href:location.href,"
+                        "text:(document.body?document.body.innerText:'').slice(0,2000)})"
                     ),
                     "returnByValue": True,
                 },
@@ -485,18 +655,16 @@ async def _browser_fetch_page(
             )
             raw_info = res.get("result", {}).get("result", {}).get("value")
             try:
-                info = json.loads(raw_info) if isinstance(raw_info, str) else {}
+                return json.loads(raw_info) if isinstance(raw_info, str) else {}
             except ValueError:
-                info = {}
-            title = str(info.get("title") or "").strip().lower()
-            href = str(info.get("href") or "")
-            if (
-                info.get("state") == "complete"
-                and href.startswith(f"https://{host}")
-                and "just a moment" not in title
-            ):
-                break
-            await asyncio.sleep(0.2)
+                return {}
+
+        async def wait_until_ready(cap: float) -> None:
+            until = time.monotonic() + min(cap, remaining())
+            while time.monotonic() < until:
+                if _page_info_ready(await page_state(), host):
+                    break
+                await asyncio.sleep(0.25)
 
         # Fetch from the page context: the request then uses Chrome's own TLS,
         # HTTP/2 fingerprint, cookies and clearance instead of httpx's.
@@ -526,41 +694,64 @@ async def _browser_fetch_page(
             " return JSON.stringify({status: r.status, headers: rh, body: body});"
             " } catch (e) { return JSON.stringify({error: String(e)}); } })()"
         )
-        res = await call(
-            "Runtime.evaluate",
-            {
-                "expression": expression,
-                "awaitPromise": True,
-                "returnByValue": True,
-            },
-            call_timeout=timeout_s,
-        )
-        raw = res.get("result", {}).get("result", {}).get("value")
-        if not isinstance(raw, str):
-            log.debug("browser fetch for %s failed: no result", host)
-            return None
-        payload = json.loads(raw)
-        if payload.get("error"):
-            log.debug("browser fetch for %s failed: %s", host, payload["error"])
-            return None
-        content = base64.b64decode(payload.get("body") or "")
-        # Chrome's fetch decodes Content-Encoding already; replaying the raw
-        # header would make httpx try to gunzip plain bytes a second time.
-        dropped = {
-            "content-encoding",
-            "content-length",
-            "transfer-encoding",
-            "connection",
-        }
-        return BrowserFetchResult(
-            status_code=int(payload.get("status") or 0),
-            headers={
-                str(key).lower(): str(value)
-                for key, value in (payload.get("headers") or {}).items()
-                if str(key).lower() not in dropped
-            },
-            content=content,
-        )
+
+        async def fetch_from_page() -> BrowserFetchResult | None:
+            res = await call(
+                "Runtime.evaluate",
+                {
+                    "expression": expression,
+                    "awaitPromise": True,
+                    "returnByValue": True,
+                },
+                call_timeout=max(0.2, min(timeout_s, remaining())),
+            )
+            raw = res.get("result", {}).get("result", {}).get("value")
+            if not isinstance(raw, str):
+                log.debug("browser fetch for %s failed: no result", host)
+                return None
+            payload = json.loads(raw)
+            if payload.get("error"):
+                log.debug("browser fetch for %s failed: %s", host, payload["error"])
+                return None
+            content = base64.b64decode(payload.get("body") or "")
+            # Chrome's fetch decodes Content-Encoding already; replaying the raw
+            # header would make httpx try to gunzip plain bytes a second time.
+            dropped = {
+                "content-encoding",
+                "content-length",
+                "transfer-encoding",
+                "connection",
+            }
+            return BrowserFetchResult(
+                status_code=int(payload.get("status") or 0),
+                headers={
+                    str(key).lower(): str(value)
+                    for key, value in (payload.get("headers") or {}).items()
+                    if str(key).lower() not in dropped
+                },
+                content=content,
+            )
+
+        await wait_until_ready(10.0)
+        result = await fetch_from_page()
+        if result is None or not is_challenge_response(result):
+            return result
+
+        # A JS challenge can be served as HTTP 200. Navigate the tab to the
+        # target URL so Chrome executes the challenge script, wait for it to
+        # clear within the same overall budget, then retry the fetch.
+        if remaining() > 0.25:
+            await call(
+                "Page.enable",
+                call_timeout=max(0.2, min(5.0, remaining())),
+            )
+            await call(
+                "Page.navigate",
+                {"url": url},
+                call_timeout=max(0.2, min(5.0, remaining())),
+            )
+            await wait_until_ready(timeout_s)
+        return await fetch_from_page()
     except Exception as exc:  # noqa: BLE001 - best-effort browser fallback
         log.debug("browser fetch for %s unavailable: %s", host, exc)
         return None
@@ -608,7 +799,11 @@ async def browser_fetch(
                 result = await _browser_fetch_page(
                     host, url, headers=headers, timeout_s=timeout_s
                 )
-                if result is not None and result.status_code < 400:
+                if (
+                    result is not None
+                    and result.status_code < 400
+                    and not is_challenge_response(result)
+                ):
                     _BROWSER_ONLY[host] = time.monotonic() + _COOKIE_TTL
                 return result
         except TimeoutError:

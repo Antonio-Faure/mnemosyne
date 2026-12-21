@@ -27,11 +27,11 @@ from stirrup.core.models import (
 )
 from stirrup.tools.finish import SIMPLE_FINISH_TOOL
 
+from mnemosyne.access import AccessIncidentService, access_scope
 from mnemosyne.agents.mailbox import Mailbox
 from mnemosyne.agents.outcome import AgentOutcome
 from mnemosyne.agents.progress import ProgressWatch, watch_provider
 from mnemosyne.agents.session_cache import cache_base_dir, persist_session
-from mnemosyne.browser.session import with_cookie_retry
 from mnemosyne.browser.stirrup_client import build_agent_client
 from mnemosyne.config import Config
 from mnemosyne.db import Database
@@ -39,8 +39,10 @@ from mnemosyne.engine import Engine, SourceSearchStatus, sanitize_search_error
 from mnemosyne.http import HttpClient, domain_of
 from mnemosyne.journal import Journal
 from mnemosyne.logger import get_logger
+from mnemosyne.notify import Notifier
 from mnemosyne.operator.models import AskOperatorParams
 from mnemosyne.operator.telegram import register_ask
+from mnemosyne.reputation import Governor
 from mnemosyne.resolver.decision import (
     DecisionClient,
     DecisionError,
@@ -248,33 +250,38 @@ def _normalise_source_results(rows: list[dict[str, str]]) -> list[dict[str, str]
 
 
 async def _fetch_page_text(
-    url: str, max_chars: int = 1200, *, data_path: str | Path | None = None
+    url: str,
+    max_chars: int = 1200,
+    *,
+    data_path: str | Path | None = None,
+    governor: Governor | None = None,
+    on_access_incident=None,
+    on_access_resolved=None,
 ) -> str:
-    """Fetch the visible text of one public page (bounded, no images)."""
+    """Fetch the visible text of one public page via the harness HttpClient."""
     headers = {
         "User-Agent": _BROWSER_UA,
-        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
         "Accept-Language": "fr,en;q=0.8",
     }
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-
-            async def _request(session):
-                request_headers = dict(headers)
-                if session is not None:
-                    request_headers.update(session.headers())
-                return await client.get(url, headers=request_headers)
-
-            if data_path is None:
-                response = await with_cookie_retry(url, _request)
-            else:
-                response = await with_cookie_retry(
-                    url, _request, data_path=data_path
-                )
-            response.raise_for_status()
+        async with HttpClient(
+            timeout=15.0,
+            governor=governor,
+            data_path=data_path,
+            on_access_incident=on_access_incident,
+            on_access_resolved=on_access_resolved,
+        ) as client:
+            response = await client.get(
+                url,
+                headers=headers,
+                accept="text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+            )
+        page_text = response.text
     except Exception:  # noqa: BLE001 - context is best-effort
         return ""
-    text = re.sub(r"<script.*?</script>|<style.*?</style>", " ", response.text, flags=re.S | re.I)
+    text = re.sub(
+        r"<script.*?</script>|<style.*?</style>", " ", page_text, flags=re.S | re.I
+    )
     text = re.sub(r"<[^>]+>", " ", text)
     return " ".join(html_lib.unescape(text).split())[:max_chars]
 
@@ -617,6 +624,10 @@ class ResolverToolProvider(ToolProvider):
         self.task_id = task_id
         self.journal = journal
         self.vault_get = vault_get
+        self.access_incidents = AccessIncidentService(
+            self.db, Notifier(config.notify.telegram)
+        )
+        self._access_governor = Governor(config.reputation, self.db)
         # inspect_image -> record_illustration should not download twice.
         self._image_cache: dict[str, dict[str, Any]] = {}
         # Search perimeter for this session. Empty = no source selected: the
@@ -1217,13 +1228,14 @@ class ResolverToolProvider(ToolProvider):
                 self._catalog_synced = True
             engine = Engine(self.config)
             try:
-                report = await engine.search_report(
-                    p.query,
-                    source_ids=scope,
-                    limit=per_source_limit,
-                    date_from=p.date_from,
-                    date_to=p.date_to,
-                )
+                with access_scope(task_id=self.task_id):
+                    report = await engine.search_report(
+                        p.query,
+                        source_ids=scope,
+                        limit=per_source_limit,
+                        date_from=p.date_from,
+                        date_to=p.date_to,
+                    )
             except Exception as exc:  # noqa: BLE001 - a search failure is recoverable
                 return _fail(f"{attempt} — recherche catalogue impossible : {exc}")
             finally:
@@ -1622,15 +1634,20 @@ class ResolverToolProvider(ToolProvider):
             attempt = f"vérification de source {attempt_number}/{MAX_SOURCE_PROBES}"
             try:
                 async with HttpClient(
-                    timeout=20.0, data_path=self.config.data_path
+                    timeout=20.0,
+                    governor=self._access_governor,
+                    data_path=self.config.data_path,
+                    on_access_incident=self.access_incidents.report,
+                    on_access_resolved=self.access_incidents.resolved,
                 ) as client:
-                    resp = await client.get(
-                        url,
-                        accept=(
-                            "text/html,application/json,application/xml;q=0.9,"
-                            "*/*;q=0.5"
-                        ),
-                    )
+                    with access_scope(task_id=self.task_id):
+                        resp = await client.get(
+                            url,
+                            accept=(
+                                "text/html,application/json,application/xml;q=0.9,"
+                                "*/*;q=0.5"
+                            ),
+                        )
             except Exception as exc:  # noqa: BLE001 - a probe failure is recoverable
                 return _fail(f"{attempt} — endpoint inaccessible : {exc}")
             self._source_probe_calls = attempt_number
@@ -1772,10 +1789,14 @@ class ResolverToolProvider(ToolProvider):
                     if page is not None:
                         snippet = page.text
                     else:
-                        fetched = await _fetch_page_text(
-                            str(row.get("url") or ""),
-                            data_path=self.config.data_path,
-                        )
+                        with access_scope(task_id=self.task_id):
+                            fetched = await _fetch_page_text(
+                                str(row.get("url") or ""),
+                                data_path=self.config.data_path,
+                                governor=self._access_governor,
+                                on_access_incident=self.access_incidents.report,
+                                on_access_resolved=self.access_incidents.resolved,
+                            )
                         if fetched:
                             snippet = fetched
                 if snippet:

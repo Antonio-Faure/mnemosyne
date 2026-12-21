@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
 import pytest
 
 from mnemosyne.models import Protocol, SourceDescriptor
@@ -192,6 +193,21 @@ async def test_search_survives_malformed_content_search():
         _descriptor(), FakeHttp(sru=SRU, content="<not-xml")
     )
     assert await connector.search("Citroën") == []
+
+
+@pytest.mark.asyncio
+async def test_content_search_http_error_is_not_swallowed():
+    """A 429/HTTP failure must surface as a source error, not a false empty page."""
+
+    class FlakyHttp(FakeHttp):
+        async def get(self, url: str, **kwargs: Any) -> _Response:
+            if "ContentSearch" in url:
+                raise httpx.HTTPError("429 Too Many Requests")
+            return await super().get(url, **kwargs)
+
+    connector = GallicaPresseConnector(_descriptor(), FlakyHttp())
+    with pytest.raises(httpx.HTTPError, match="429"):
+        await connector.search("Citroën", limit=1)
 
 
 @pytest.mark.asyncio

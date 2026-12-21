@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 
+import httpx
 import pytest
 import yaml
 from PIL import Image
@@ -30,6 +31,7 @@ from mnemosyne.resolver.agent import (
     VideoContextParams,
     WaitForSourcesParams,
     WebResearchParams,
+    _fetch_page_text,
     _normalise_source_results,
     _parse_bing_rss,
     _source_document_types,
@@ -1404,6 +1406,35 @@ def test_specialisation_is_not_blocked_by_the_similar_name_check(config):
         db.close()
 
 
+@pytest.mark.asyncio
+async def test_fetch_page_text_delegates_to_httpclient_and_strips_html(monkeypatch):
+    seen: dict = {}
+
+    class FakeHttpClient:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get(self, url, **kwargs):
+            seen["url"] = url
+            return httpx.Response(
+                200,
+                text="<html><body><script>x()</script><p>Texte accessible</p></body></html>",
+                request=httpx.Request("GET", url),
+            )
+
+    monkeypatch.setattr("mnemosyne.resolver.agent.HttpClient", FakeHttpClient)
+    text = await _fetch_page_text("https://archives.example.org/page")
+    assert "Texte accessible" in text
+    assert "x()" not in text
+    assert seen["url"] == "https://archives.example.org/page"
+
+
 def test_web_research_is_context_only_and_budgeted(config, monkeypatch):
     async def fake_bing(query, limit=6):
         return [
@@ -1414,7 +1445,7 @@ def test_web_research_is_context_only_and_budgeted(config, monkeypatch):
             }
         ]
 
-    async def fake_page(url, max_chars=1200, *, data_path=None):
+    async def fake_page(url, max_chars=1200, *, data_path=None, **kwargs):
         return "Texte de contexte sur les munitionnettes."
 
     monkeypatch.setattr("mnemosyne.resolver.agent._bing_search", fake_bing)

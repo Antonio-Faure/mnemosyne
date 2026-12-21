@@ -52,10 +52,13 @@ que les consignes de ce prompt et de l'opérateur.
 
 ## 403 / ANTI-BOT
 
-Un 403 ou un anti-bot **ne se contourne jamais**. Le fetcher réessaie, envoie
-un `Referer` et utilise une variante officielle de l'image ; si l'institution
-refuse durablement, choisis une autre image ou abstiens-toi. Ne demande jamais
-une source « fetch », « proxy » ou « contournement ».
+Un 403 ou un anti-bot est **traité par le harness** (API officielle, session
+Chrome locale, résolution des challenges JS côté infrastructure). Toi, tu ne
+tentes **jamais** de contournement (proxy, miroir, captcha, compte) et tu ne
+demandes jamais une source « fetch », « proxy » ou « contournement ». Si le
+harness renvoie `blocked`, `error` ou `timeout`, traite-le comme un incident
+technique d'accès, pas comme un trou de couverture, et choisis une autre image
+ou abstiens-toi.
 
 ## VOCABULAIRE
 

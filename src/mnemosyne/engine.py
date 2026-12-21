@@ -13,6 +13,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from mnemosyne.access import AccessIncidentService, access_scope
 from mnemosyne.catalog import Catalog
 from mnemosyne.config import Config
 from mnemosyne.db import Database
@@ -20,6 +21,7 @@ from mnemosyne.http import HttpClient, domain_of
 from mnemosyne.logger import get_logger
 from mnemosyne.models import Asset, SourceDescriptor, SourceState
 from mnemosyne.normalize import DedupIndex, dedup_across_sources, normalize
+from mnemosyne.notify import Notifier
 from mnemosyne.reputation import Governor, GovernorBlocked
 from mnemosyne.secrets import export_vault_secrets
 from mnemosyne.source_flags import active_flags, active_source_ids, flag_summary
@@ -111,8 +113,15 @@ class Engine:
         self.catalog = Catalog(config.sources_path, self.db)
         export_vault_secrets(config.vault_file, self.catalog.list())
         self.governor = Governor(config.reputation, self.db)
+        self.access_incidents = AccessIncidentService(
+            self.db, Notifier(config.notify.telegram)
+        )
         self.http = HttpClient(
-            governor=self.governor, contact=None, data_path=config.data_path
+            governor=self.governor,
+            contact=None,
+            data_path=config.data_path,
+            on_access_incident=self.access_incidents.report,
+            on_access_resolved=self.access_incidents.resolved,
         )
 
     async def aclose(self) -> None:
@@ -433,15 +442,16 @@ class Engine:
             self.governor.set_domain_interval(domain_of(descriptor.base_url), 1.0 / float(rate))
         index = DedupIndex()
         try:
-            raw_assets = await asyncio.wait_for(
-                connector.search(
-                    query,
-                    limit=limit,
-                    date_from=date_from,
-                    date_to=date_to,
-                ),
-                timeout=SOURCE_SEARCH_TIMEOUT_S,
-            )
+            with access_scope(source_id=descriptor.id):
+                raw_assets = await asyncio.wait_for(
+                    connector.search(
+                        query,
+                        limit=limit,
+                        date_from=date_from,
+                        date_to=date_to,
+                    ),
+                    timeout=SOURCE_SEARCH_TIMEOUT_S,
+                )
         except TimeoutError:
             log.warning(
                 "%s search timed out after %.0fs; skipping it",

@@ -23,6 +23,8 @@ from mnemosyne.browser.session import (
     cdp_ready,
     cookies_for,
     invalidate,
+    is_challenge_response,
+    is_challenge_text,
     with_cookie_retry,
 )
 
@@ -120,6 +122,91 @@ async def test_cdp_lock_busy_skips_cdp_and_harvests_once_released(
     # positive cache: a second lookup does not harvest again
     assert await cookies_for("https://gallica.bnf.fr/other") is session
     assert harvested == ["gallica.bnf.fr"]
+
+
+def test_challenge_detection_prefers_structured_markers_over_broad_text():
+    assert is_challenge_text(
+        "<html><title>Just a moment...</title></html>", ""
+    )
+    assert is_challenge_text(
+        "<title>Making sure you're not a bot!</title>"
+        "<script src='/.within.website/x/cmd/anubis/static/main.mjs'></script>"
+    )
+    assert is_challenge_response(
+        BrowserFetchResult(
+            status_code=200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            content=b"<title>V\xc3\xa9rification que vous n'\xc3\xaates pas un robot !</title>",
+        )
+    )
+    assert is_challenge_response(
+        BrowserFetchResult(
+            status_code=200,
+            headers={
+                "content-type": "text/html",
+                "cf-mitigated": "challenge",
+            },
+            content=b"<html><body>Please wait</body></html>",
+        )
+    )
+    assert not is_challenge_text("Citroën annonce son plan de remboursement.")
+    # A long article containing the words "just a moment" is not a challenge.
+    long_article = (
+        "<html><title>Le Temps — 20 mai 1929</title><body>"
+        + "Citroën et General Motors. " * 300
+        + "Just a moment, disait le banquier. </body></html>"
+    )
+    assert not is_challenge_text(long_article)
+    assert not is_challenge_response(
+        BrowserFetchResult(
+            status_code=200,
+            headers={"content-type": "application/xml"},
+            content=b"<results><item>Citroen</item></results>",
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_browser_fetch_returns_challenge_without_marking_host_preferred(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MNEMOSYNE_BROWSER_COOKIES", "1")
+    monkeypatch.setenv("MNEMOSYNE_BROWSER_COOKIE_HOSTS", "archives.example.org")
+
+    async def fake_page(host, url, *, headers=None, timeout_s=20.0):
+        return BrowserFetchResult(
+            status_code=200,
+            headers={"content-type": "text/html"},
+            content=b"<title>V\xc3\xa9rification que vous n'\xc3\xaates pas un robot !</title>",
+        )
+
+    monkeypatch.setattr(browser_session, "_browser_fetch_page", fake_page)
+    url = "https://archives.example.org/notice/42"
+    result = await browser_fetch(url, data_path=tmp_path)
+
+    assert result is not None and is_challenge_response(result)
+    assert browser_fetch_preferred(url) is False
+
+
+def test_page_info_ready_rejects_challenge_pages_and_accepts_redirects():
+    info = {
+        "state": "complete",
+        "title": "Vérification que vous n'êtes pas un robot !",
+        "href": "https://archives.example.org/notice/42",
+        "text": "Vérification que vous n'êtes pas un robot !",
+    }
+    assert browser_session._page_info_ready(
+        info, "archives.example.org"
+    ) is False
+    info["title"] = "Notice descriptive"
+    info["text"] = "Notice descriptive — Archives"
+    assert browser_session._page_info_ready(
+        info, "archives.example.org"
+    ) is True
+    info["href"] = "https://www.archives.example.org/notice/42"
+    assert browser_session._page_info_ready(
+        info, "archives.example.org"
+    ) is True
 
 
 @pytest.mark.asyncio

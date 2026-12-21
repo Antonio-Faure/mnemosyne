@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,29 @@ CREATE TABLE IF NOT EXISTS sources (
     last_checked_at TEXT,
     updated_at    TEXT NOT NULL
 );
+
+-- Durable access blockers (anti-bot challenge unresolved after the local Chrome
+-- fallback). The operator/agent unblock workflow reads and resolves these rows;
+-- notification throttling is derived from notified_at, never from a dict TTL.
+CREATE TABLE IF NOT EXISTS access_incidents (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    host         TEXT NOT NULL,
+    url          TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    status_code  INTEGER,
+    source_id    TEXT,
+    task_id      INTEGER,
+    status       TEXT NOT NULL DEFAULT 'open',
+    attempts     INTEGER NOT NULL DEFAULT 1,
+    first_seen   TEXT NOT NULL,
+    last_seen    TEXT NOT NULL,
+    notified_at  TEXT,
+    resolved_at  TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_access_incidents_host_url
+    ON access_incidents(host, url);
+CREATE INDEX IF NOT EXISTS idx_access_incidents_status
+    ON access_incidents(status);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1309,6 +1333,144 @@ class Database:
             ).fetchone()
             self._conn.commit()
         return bool(row and row["state"] == SourceState.DEGRADED.value)
+
+    # ── access incidents (harness blockers) ──────────────────────────────
+    @staticmethod
+    def _iso_age_seconds(value: str | None, now: str) -> float | None:
+        if not value:
+            return None
+        try:
+            then = datetime.fromisoformat(value)
+            current = datetime.fromisoformat(now)
+        except ValueError:
+            return None
+        if then.tzinfo is None:
+            then = then.replace(tzinfo=UTC)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=UTC)
+        return (current - then).total_seconds()
+
+    def record_access_incident(
+        self,
+        *,
+        host: str,
+        url: str,
+        reason: str,
+        status_code: int | None = None,
+        source_id: str | None = None,
+        task_id: int | None = None,
+        notify_ttl_s: float = 3600.0,
+        now: str | None = None,
+    ) -> tuple[dict, bool]:
+        """Upsert an access blocker and decide whether to notify the operator.
+
+        The row is the durable source of truth: attempts, first/last seen,
+        source/task context and notification time survive restarts.
+        """
+        now = now or utcnow_iso()
+        host = (host or "").strip().lower()
+        url = (url or "").strip()
+        reason = (reason or "")[:2000]
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM access_incidents WHERE host = ? AND url = ?",
+                (host, url),
+            ).fetchone()
+            if row is None:
+                cur = self._conn.execute(
+                    """INSERT INTO access_incidents
+                       (host, url, reason, status_code, source_id, task_id,
+                        status, attempts, first_seen, last_seen)
+                       VALUES (?, ?, ?, ?, ?, ?, 'open', 1, ?, ?)""",
+                    (host, url, reason, status_code, source_id, task_id, now, now),
+                )
+                incident_id = int(cur.lastrowid)
+                should_notify = True
+            else:
+                incident_id = int(row["id"])
+                age = self._iso_age_seconds(row["notified_at"], now)
+                expired = age is None or age >= max(0.0, float(notify_ttl_s))
+                was_resolved = str(row["status"] or "") == "resolved"
+                should_notify = expired or was_resolved
+                status = "open" if (should_notify or was_resolved) else str(row["status"])
+                self._conn.execute(
+                    """UPDATE access_incidents
+                       SET reason = ?, status_code = ?,
+                           source_id = COALESCE(?, source_id),
+                           task_id = COALESCE(?, task_id),
+                           status = ?, resolved_at = NULL, attempts = attempts + 1,
+                           last_seen = ?
+                       WHERE id = ?""",
+                    (
+                        reason,
+                        status_code,
+                        source_id,
+                        task_id,
+                        status,
+                        now,
+                        incident_id,
+                    ),
+                )
+            self._conn.commit()
+            updated = self._conn.execute(
+                "SELECT * FROM access_incidents WHERE id = ?", (incident_id,)
+            ).fetchone()
+        return dict(updated), should_notify
+
+    def get_access_incident(self, incident_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM access_incidents WHERE id = ?", (int(incident_id),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def mark_access_incident_notified(self, incident_id: int, sent: bool) -> None:
+        now = utcnow_iso()
+        status = "notified" if sent else "open"
+        with self._lock:
+            self._conn.execute(
+                """UPDATE access_incidents
+                   SET notified_at = ?, status = ? WHERE id = ?""",
+                (now, status, int(incident_id)),
+            )
+            self._conn.commit()
+
+    def resolve_access_incident(self, incident_id: int) -> bool:
+        now = utcnow_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """UPDATE access_incidents
+                   SET status = 'resolved', resolved_at = ?
+                   WHERE id = ? AND status != 'resolved'""",
+                (now, int(incident_id)),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def resolve_access_incident_url(self, host: str, url: str) -> bool:
+        now = utcnow_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """UPDATE access_incidents
+                   SET status = 'resolved', resolved_at = ?
+                   WHERE host = ? AND url = ? AND status != 'resolved'""",
+                (now, (host or "").strip().lower(), (url or "").strip()),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_access_incidents(self, *, status: str | None = None) -> list[dict]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM access_incidents WHERE status = ? ORDER BY last_seen DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM access_incidents ORDER BY last_seen DESC"
+                ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_source(self, source_id: str) -> dict | None:
         with self._lock:

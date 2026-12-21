@@ -28,8 +28,6 @@ import re
 import unicodedata
 import xml.etree.ElementTree as ET
 
-import httpx
-
 from mnemosyne.connectors.base import Connector
 from mnemosyne.models import Asset
 from mnemosyne.sources.gallica_common import (
@@ -414,15 +412,14 @@ class GallicaPresseConnector(Connector):
         return short, meta
 
     async def _locate_pages(self, short: str, query: str) -> list[tuple[int, str]]:
-        try:
-            resp = await self.http.get(
-                self._content_search_url,
-                params={"ark": short, "query": query},
-                accept="application/xml, text/xml;q=0.9, */*;q=0.5",
-            )
-        except httpx.HTTPError:
-            # A secondary ContentSearch failure must not discard the other issues.
-            return []
+        # HTTP failures (429 after retries, timeout, challenge) must propagate:
+        # swallowing them here turns a rate-limited search into a false empty
+        # result, which the resolver would mistake for a coverage gap.
+        resp = await self.http.get(
+            self._content_search_url,
+            params={"ark": short, "query": query},
+            accept="application/xml, text/xml;q=0.9, */*;q=0.5",
+        )
         try:
             root = ET.fromstring(resp.text)
         except ET.ParseError:
