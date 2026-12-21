@@ -88,8 +88,14 @@ async def test_search_parses_photo_records():
     assert asset.description == "Vue de l'usine automobile"
     assert asset.rights == "Domaine public"
     assert asset.page_url == f"https://gallica.bnf.fr/{ARK}"
-    assert asset.image_url == f"https://gallica.bnf.fr/iiif/{ARK}/f1/full/full/0/native.jpg"
-    assert asset.thumbnail_url == f"https://gallica.bnf.fr/iiif/{ARK}/f1/full/384,/0/native.jpg"
+    assert asset.image_url == (
+        f"https://openapi.bnf.fr/image/iiif/gallica/1.0.0/image/v3/"
+        f"{ARK}/f1/full/max/0/default.jpg"
+    )
+    assert asset.thumbnail_url == (
+        f"https://openapi.bnf.fr/image/iiif/gallica/1.0.0/image/v3/"
+        f"{ARK}/f1/full/384,/0/default.jpg"
+    )
     assert asset.iiif_id == ARK
     # Détection de l'agence de presse exposée côté asset.
     assert asset.extra.get("agence") == "Agence Mondial"

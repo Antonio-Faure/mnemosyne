@@ -15,8 +15,10 @@ Chaîne 100 % officielle et programmatique :
    ``<item><p_id>PAG_4</p_id><content>…</content></item>``.
 3. **IIIF** pour exposer l'image de la page trouvée (``/f4/full/full/…``).
 
-Aucun scraping HTML, aucun proxy, aucun miroir. Le 403 Cloudflare est traité par
-la session Chrome locale (``HttpClient``), jamais contourné.
+Aucun scraping HTML, aucun proxy, aucun miroir. BnF a migré ses API
+publiques vers la passerelle ``openapi.bnf.fr`` ; les anciens hôtes
+``gallica.bnf.fr`` sont bloqués par le challenge Cloudflare. Les points
+d'accès officiels sont utilisés directement, avec le quota SRU respecté.
 """
 
 from __future__ import annotations
@@ -30,6 +32,12 @@ import httpx
 
 from mnemosyne.connectors.base import Connector
 from mnemosyne.models import Asset
+from mnemosyne.sources.gallica_common import (
+    GALLICA_CONTENT_SEARCH_URL,
+    GALLICA_IIIF_BASE,
+    GALLICA_VIEWER_BASE,
+    iiif_page_urls,
+)
 from mnemosyne.util import parse_year
 
 _ARK_RE = re.compile(r"(ark:/12148/[A-Za-z0-9._-]+)")
@@ -38,10 +46,10 @@ _DIGITS_RE = re.compile(r"(\d+)")
 
 _DEFAULT_DOC_TYPE = "fascicule"
 _DEFAULT_COLLAPSING = "false"
-_DEFAULT_CONTENT_SEARCH_URL = "https://gallica.bnf.fr/services/ContentSearch"
-_DEFAULT_IIIF_BASE = "https://gallica.bnf.fr/iiif"
-_DEFAULT_VIEWER_BASE = "https://gallica.bnf.fr"
-_DEFAULT_MAX_ISSUES = 6
+_DEFAULT_CONTENT_SEARCH_URL = GALLICA_CONTENT_SEARCH_URL
+_DEFAULT_IIIF_BASE = GALLICA_IIIF_BASE
+_DEFAULT_VIEWER_BASE = GALLICA_VIEWER_BASE
+_DEFAULT_MAX_ISSUES = 2
 _DEFAULT_MAX_PAGES_PER_ISSUE = 3
 
 #: National dailies to query by title. Gallica's full-text SRU ranking is
@@ -293,7 +301,9 @@ class GallicaPresseConnector(Connector):
         # Title-scoped pass first: national dailies carry the actual news
         # pages, while the generic full-text ranking is swamped by trade-paper
         # advertisements. Only with a date window, otherwise the title query
-        # spans every digitised year and returns the earliest issues.
+        # spans every digitised year and returns the earliest issues. When the
+        # targeted pass has records, skip the generic SRU call: the openapi
+        # gateway caps SRU at 10 requests/minute/IP.
         date_clause = self._date_clause(filters)
         if date_clause:
             targeted_cql = self._build_cql(
@@ -303,7 +313,12 @@ class GallicaPresseConnector(Connector):
                 targeted_cql, limit=50
             )
             add(targeted)
-        add(await self._sru_records(self._build_cql(query, filters), limit=fetch_limit))
+        if not records:
+            add(
+                await self._sru_records(
+                    self._build_cql(query, filters), limit=fetch_limit
+                )
+            )
         if not records:
             return []
 
@@ -458,6 +473,8 @@ class GallicaPresseConnector(Connector):
         )
         iiif = self._iiif_base
         viewer = self._viewer_base
+        ark = meta.get("ark") or f"ark:/12148/{short}"
+        image_url, thumbnail_url = iiif_page_urls(ark, page, iiif_base=iiif)
         extra: dict[str, object] = {
             "source": "gallica-sru-contentsearch",
             "doc_type": self._doc_type(),
@@ -483,9 +500,9 @@ class GallicaPresseConnector(Connector):
             rights=meta.get("rights") or self.descriptor.rights,
             license=self.descriptor.license,
             page_url=f"{viewer}/ark:/12148/{short}/f{page}.item",
-            image_url=f"{iiif}/ark:/12148/{short}/f{page}/full/full/0/native.jpg",
-            thumbnail_url=f"{iiif}/ark:/12148/{short}/f{page}/full/384,/0/native.jpg",
-            iiif_id=meta.get("ark") or f"ark:/12148/{short}",
+            image_url=image_url,
+            thumbnail_url=thumbnail_url,
+            iiif_id=ark,
             tags=["presse:page"],
             extra=extra,
         )

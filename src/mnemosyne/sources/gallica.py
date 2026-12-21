@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 from mnemosyne.connectors.base import Connector
 from mnemosyne.models import Asset
-from mnemosyne.sources.gallica_common import date_clause
+from mnemosyne.sources.gallica_common import date_clause, iiif_page_urls
 from mnemosyne.util import parse_year
 
 _ARK_RE = re.compile(r"(ark:/12148/[A-Za-z0-9._-]+)")
@@ -75,7 +75,7 @@ class GallicaConnector(Connector):
         descriptions = _texts(record, "description")
         rights = _texts(record, "rights")
 
-        base = f"https://gallica.bnf.fr/iiif/{ark}/f1"
+        image_url, thumbnail_url = iiif_page_urls(ark)
         return Asset.build(
             self.id,
             source_asset_id,
@@ -87,8 +87,8 @@ class GallicaConnector(Connector):
             rights=rights[0] if rights else self.descriptor.rights,
             license=self.descriptor.license,
             page_url=page_url if page_url.startswith("http") else f"https://gallica.bnf.fr/{page_url}",
-            image_url=f"{base}/full/full/0/native.jpg",
-            thumbnail_url=f"{base}/full/384,/0/native.jpg",
+            image_url=image_url,
+            thumbnail_url=thumbnail_url,
             iiif_id=ark,
             extra={"source": "gallica-sru"},
         )

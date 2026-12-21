@@ -128,10 +128,12 @@ async def test_search_returns_pages_with_ocr_snippets():
         f"https://gallica.bnf.fr/ark:/12148/{ISSUE.rsplit('/', 1)[-1]}/f4.item"
     )
     assert first.image_url == (
-        f"https://gallica.bnf.fr/iiif/{ISSUE}/f4/full/full/0/native.jpg"
+        "https://openapi.bnf.fr/image/iiif/gallica/1.0.0/image/v3/"
+        f"{ISSUE}/f4/full/max/0/default.jpg"
     )
     assert first.thumbnail_url == (
-        f"https://gallica.bnf.fr/iiif/{ISSUE}/f4/full/384,/0/native.jpg"
+        "https://openapi.bnf.fr/image/iiif/gallica/1.0.0/image/v3/"
+        f"{ISSUE}/f4/full/384,/0/default.jpg"
     )
     assert "Citroën" in first.description
     assert "<span" not in first.description
@@ -319,8 +321,8 @@ async def test_dated_query_targets_national_dailies_and_intersects_entities():
         for url, kwargs in http.calls
         if "ContentSearch" not in url
     ]
+    assert len(sru_queries) == 1
     assert 'dc.title all "Le Temps"' in sru_queries[0]
-    assert sru_queries[0] != sru_queries[1]
 
     content_queries = [
         kwargs["params"]["query"]

@@ -14,7 +14,7 @@ numéro daté** (coupure de presse), pas la notice d'un périodique.
 
 ## Chaîne d'accès (100 % API officielle)
 
-1. **SRU** `https://gallica.bnf.fr/SRU` — `(gallica all "<requête>") and
+1. **SRU** `https://openapi.bnf.fr/recherche/sru/gallica/1.0.0/sru` — `(gallica all "<requête>") and
    (dc.type all "fascicule")`, fenêtre `dc.date`, et `collapsing=false` : Gallica
    renvoie alors un enregistrement par **numéro** (ark `bpt6k…`) au lieu de la
    notice de titre repliée.
@@ -26,7 +26,7 @@ numéro daté** (coupure de presse), pas la notice d'un périodique.
      (L'Officiel de l'automobile…) qui répètent les marques dans leurs publicités.
    - **Un numéro par périodique** : six pages du même titre valent moins que six
      titres différents sur le même événement.
-2. **ContentSearch** `https://gallica.bnf.fr/services/ContentSearch?ark=<ark>&query=<requête>`
+2. **ContentSearch** `https://openapi.bnf.fr/occurence/texte/gallica/1.0.0/ContentSearch?ark=<ark>&query=<requête>`
    — localise les pages OCR. Schéma réel :
    `<item><p_id>PAG_4</p_id><content>…</content></item>`.
    - Pour une requête à **deux noms propres** (« Citroën Michelin »), le
@@ -34,16 +34,17 @@ numéro daté** (coupure de presse), pas la notice d'un périodique.
      seules les pages qui mentionnent les deux entités sont retenues, avec le
      snippet du premier nom (souvent le début de l'article, pas le tableau
      boursier).
-3. **IIIF** `https://gallica.bnf.fr/iiif/ark:/12148/<ark>/f4/full/full/0/native.jpg`
-   — image de la page trouvée. Vignette : `…/full/384,/0/native.jpg`.
+3. **IIIF** `https://openapi.bnf.fr/image/iiif/gallica/1.0.0/image/v3/ark:/12148/<ark>/f4/full/max/0/default.jpg`
+   — image de la page trouvée. Vignette : `…/full/384,/0/default.jpg`.
 4. **ALTO** (vérification ponctuelle) —
-   `https://gallica.bnf.fr/RequestDigitalElement?O=ark:/12148/<ark>&E=ALTO&Deb=4&Fin=4`
+   `https://openapi.bnf.fr/texte/ocr/gallica/1.0.0/RequestDigitalElement?O=<ark>&E=ALTO&Deb=4`
    renvoie le texte OCR complet de la page. Utilisé pour vérifier un article
    précis, pas dans la recherche courante (1 à 2 Mo par page).
 
 
-Aucun scraping HTML, aucun proxy, aucun miroir. Le 403 Cloudflare est traité par
-la session Chrome locale (`HttpClient`), comme pour les autres sources Gallica.
+Aucun scraping HTML, aucun proxy, aucun miroir. Les API sont appelées sur la
+passerelle officielle `openapi.bnf.fr` (migration BnF documentée), avec le quota
+SRU de 10 requêtes/minute/IP.
 
 ## Garde-fous
 

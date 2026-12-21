@@ -16,6 +16,9 @@ import pytest
 from mnemosyne.browser import session as browser_session
 from mnemosyne.browser.session import (
     BrowserCookieSession,
+    BrowserFetchResult,
+    browser_fetch,
+    browser_fetch_preferred,
     cdp_activation_lock,
     cdp_ready,
     cookies_for,
@@ -204,6 +207,32 @@ async def test_concurrent_cookies_for_share_one_harvest(tmp_path, monkeypatch):
     assert harvested["n"] == 1
     assert all(session is sessions[0] and session is not None for session in sessions)
     assert browser_session._IN_FLIGHT == {}
+
+
+@pytest.mark.asyncio
+async def test_browser_fetch_marks_the_host_preferred_after_success(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MNEMOSYNE_BROWSER_COOKIES", "1")
+    calls: list[tuple[str, str, dict | None]] = []
+
+    async def fake_page(host, url, *, headers=None, timeout_s=20.0):
+        calls.append((host, url, headers))
+        return BrowserFetchResult(
+            status_code=200,
+            headers={"content-type": "text/xml"},
+            content=b"<ok/>",
+        )
+
+    monkeypatch.setattr(browser_session, "_browser_fetch_page", fake_page)
+    url = "https://gallica.bnf.fr/SRU?operation=searchRetrieve"
+    result = await browser_fetch(
+        url, headers={"Accept": "application/xml"}, data_path=tmp_path
+    )
+    assert result is not None and result.text == "<ok/>"
+    assert calls == [("gallica.bnf.fr", url, {"Accept": "application/xml"})]
+    assert browser_fetch_preferred("https://gallica.bnf.fr/other") is True
+    assert await browser_fetch("https://example.org/x", data_path=tmp_path) is None
 
 
 @pytest.mark.asyncio

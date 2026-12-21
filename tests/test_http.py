@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from mnemosyne.browser.session import BrowserCookieSession
+from mnemosyne.browser.session import BrowserCookieSession, BrowserFetchResult
 from mnemosyne.http import HttpClient
 
 
@@ -120,6 +120,81 @@ async def test_403_with_browser_session_retries_once_then_gives_up_and_invalidat
 
     assert calls == [None, "cf_clearance=token"]
     assert invalidated == [url]
+
+
+@pytest.mark.asyncio
+async def test_403_challenge_falls_back_to_the_chrome_page(monkeypatch):
+    calls: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.headers.get("cookie"))
+        return httpx.Response(
+            403,
+            headers={"cf-mitigated": "challenge"},
+            content=b"<html>Just a moment...</html>",
+            request=request,
+        )
+
+    async def fake_session(_url, *, force=False, lease_timeout_s=0.5):
+        return BrowserCookieSession(
+            host="gallica.bnf.fr",
+            user_agent="Chrome-test",
+            cookies={"cf_clearance": "token"},
+            fetched_at=0.0,
+        )
+
+    async def fake_fetch(url, *, headers=None, data_path=None, **kwargs):
+        return BrowserFetchResult(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            content=b'{"ok": true}',
+        )
+
+    monkeypatch.setattr("mnemosyne.browser.session.cookies_for", fake_session)
+    monkeypatch.setattr("mnemosyne.http.browser_fetch", fake_fetch)
+    monkeypatch.setattr("mnemosyne.http.browser_fetch_preferred", lambda _url: False)
+    governor = _Governor()
+    client = _client(handler, governor)
+    try:
+        payload = await client.get_json(
+            "https://gallica.bnf.fr/SRU?operation=searchRetrieve"
+        )
+    finally:
+        await client.aclose()
+
+    assert payload == {"ok": True}
+    assert calls == [None, "cf_clearance=token"]
+    assert governor.blocks == []
+    assert governor.successes == ["gallica.bnf.fr"]
+
+
+@pytest.mark.asyncio
+async def test_preferred_chrome_host_skips_the_plain_requests(monkeypatch):
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, json={"from": "httpx"}, request=request)
+
+    async def fake_fetch(url, *, headers=None, data_path=None, **kwargs):
+        return BrowserFetchResult(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            content=b'{"from": "chrome"}',
+        )
+
+    monkeypatch.setattr("mnemosyne.http.browser_fetch_preferred", lambda _url: True)
+    monkeypatch.setattr("mnemosyne.http.browser_fetch", fake_fetch)
+    client = _client(handler)
+    try:
+        payload = await client.get_json(
+            "https://gallica.bnf.fr/SRU?operation=searchRetrieve"
+        )
+    finally:
+        await client.aclose()
+
+    assert payload == {"from": "chrome"}
+    assert calls == []
 
 
 @pytest.mark.asyncio

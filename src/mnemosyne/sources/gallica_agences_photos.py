@@ -11,10 +11,10 @@ Cible éditoriale : photographies de presse 1929-1934 de la Grande Dépression
 conservées par la BnF sur Gallica (collections Agence Rol / Meurisse / Mondial,
 arks `btv1b…`).
 
-Accès : l'hôte `gallica.bnf.fr` renvoie HTTP 403 (WAF Cloudflare) depuis l'IP
-d'exécution de l'agent — même blocage infrastructurel que la source `gallica`
-(voir son descripteur et docs/SOURCES.md). Le connecteur frappe bien l'API
-officielle ; il est sans effet côté contournement (règle 403 respectée).
+Accès : API officielle BnF sur la passerelle openapi.bnf.fr (SRU + IIIF Image
+v3), quota SRU 10 requêtes/minute/IP ; les anciennes URL gallica.bnf.fr sont
+protégées par un challenge Cloudflare. Le connecteur frappe l'API officielle,
+sans scraping HTML ni miroir.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 
 from mnemosyne.connectors.base import Connector
 from mnemosyne.models import Asset
-from mnemosyne.sources.gallica_common import date_clause
+from mnemosyne.sources.gallica_common import date_clause, iiif_page_urls
 from mnemosyne.util import parse_year
 
 _ARK_RE = re.compile(r"(ark:/12148/[A-Za-z0-9._-]+)")
@@ -117,7 +117,7 @@ class GallicaAgencesPhotosConnector(Connector):
 
         agency = self._detect_agency(record)
 
-        base = f"https://gallica.bnf.fr/iiif/{ark}/f1"
+        image_url, thumbnail_url = iiif_page_urls(ark)
         extra: dict[str, object] = {"source": "gallica-sru"}
         if agency:
             extra["agence"] = agency
@@ -136,8 +136,8 @@ class GallicaAgencesPhotosConnector(Connector):
                 if page_url.startswith("http")
                 else f"https://gallica.bnf.fr/{page_url}"
             ),
-            image_url=f"{base}/full/full/0/native.jpg",
-            thumbnail_url=f"{base}/full/384,/0/native.jpg",
+            image_url=image_url,
+            thumbnail_url=thumbnail_url,
             iiif_id=ark,
             tags=[f"agence:{agency}"] if agency else [],
             extra=extra,

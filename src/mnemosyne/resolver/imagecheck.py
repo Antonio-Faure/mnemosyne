@@ -19,7 +19,12 @@ from typing import Any
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from mnemosyne.browser.session import with_cookie_retry
+from mnemosyne.browser.session import (
+    BrowserFetchResult,
+    browser_fetch,
+    browser_fetch_preferred,
+    with_cookie_retry,
+)
 from mnemosyne.logger import get_logger
 
 log = get_logger("resolver.image")
@@ -256,6 +261,24 @@ async def inspect_image(
             outcome.error = str(exc) or type(exc).__name__
         return outcome
 
+    def apply_browser_fetch(
+        candidate: str, fetched: BrowserFetchResult
+    ) -> _FetchOutcome:
+        data.clear()
+        content_type = (fetched.headers.get("content-type") or "").split(";")[0]
+        outcome = _FetchOutcome(
+            status_code=fetched.status_code,
+            final_url=candidate,
+            content_type=content_type.strip() or None,
+            content_length=len(fetched.content),
+            success=fetched.status_code < 400,
+        )
+        if fetched.status_code >= 400:
+            outcome.error = f"HTTP {fetched.status_code}"
+        else:
+            data.extend(fetched.content[:max_fetch_bytes])
+        return outcome
+
     try:
         for candidate in candidates:
             for attempt in range(_MAX_ATTEMPTS):
@@ -264,21 +287,41 @@ async def inspect_image(
                 ) -> _FetchOutcome:
                     return await attempt_request(_candidate, session)
 
-                if data_path is None:
-                    outcome = await with_cookie_retry(
+                outcome: _FetchOutcome | None = None
+                if browser_fetch_preferred(candidate):
+                    fetched = await browser_fetch(
                         candidate,
-                        request,
-                        is_403=lambda item: item.status_code == 403,
-                        retry_without_cookie=True,
-                    )
-                else:
-                    outcome = await with_cookie_retry(
-                        candidate,
-                        request,
-                        is_403=lambda item: item.status_code == 403,
-                        retry_without_cookie=True,
+                        headers=headers,
                         data_path=data_path,
+                        timeout_s=30.0,
                     )
+                    if fetched is not None:
+                        outcome = apply_browser_fetch(candidate, fetched)
+                if outcome is None:
+                    if data_path is None:
+                        outcome = await with_cookie_retry(
+                            candidate,
+                            request,
+                            is_403=lambda item: item.status_code == 403,
+                            retry_without_cookie=True,
+                        )
+                    else:
+                        outcome = await with_cookie_retry(
+                            candidate,
+                            request,
+                            is_403=lambda item: item.status_code == 403,
+                            retry_without_cookie=True,
+                            data_path=data_path,
+                        )
+                    if outcome.status_code == 403:
+                        fetched = await browser_fetch(
+                            candidate,
+                            headers=headers,
+                            data_path=data_path,
+                            timeout_s=30.0,
+                        )
+                        if fetched is not None:
+                            outcome = apply_browser_fetch(candidate, fetched)
                 if outcome.final_url is not None:
                     result["final_url"] = outcome.final_url
                 if outcome.content_type is not None:

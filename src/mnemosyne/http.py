@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from mnemosyne.browser.session import with_cookie_retry
+from mnemosyne.browser.session import (
+    BrowserFetchResult,
+    browser_fetch,
+    browser_fetch_preferred,
+    with_cookie_retry,
+)
 from mnemosyne.logger import get_logger
 
 if TYPE_CHECKING:
@@ -71,6 +76,7 @@ class HttpClient:
         if headers:
             merged.update(headers)
         domain = domain_of(url)
+        target_url = str(httpx.URL(url, params=params)) if params else url
         last_exc: Exception | None = None
 
         async def _request(session):
@@ -89,19 +95,41 @@ class HttpClient:
             if self.governor is not None:
                 await self.governor.acquire(domain)
             # A browser-only filter (e.g. Gallica's Cloudflare WAF) refuses the
-            # plain client even from the same IP. Retry once with the local
-            # Chrome's cookies before treating the 403 as a real denial.
-            try:
-                if self.data_path is None:
-                    resp = await with_cookie_retry(url, _request)
-                else:
-                    resp = await with_cookie_retry(
-                        url, _request, data_path=self.data_path
+            # plain client even from the same IP. Once the host has required a
+            # real Chrome page, use it directly; otherwise retry on 403 with
+            # the local Chrome's cookies, then with its page context.
+            resp: httpx.Response | None = None
+            used_browser = False
+            if browser_fetch_preferred(url):
+                fetched = await browser_fetch(
+                    target_url, headers=merged, data_path=self.data_path
+                )
+                if fetched is not None:
+                    resp = _response_from_fetch(target_url, fetched)
+                    used_browser = True
+            if resp is None:
+                try:
+                    if self.data_path is None:
+                        resp = await with_cookie_retry(url, _request)
+                    else:
+                        resp = await with_cookie_retry(
+                            url, _request, data_path=self.data_path
+                        )
+                except httpx.HTTPError as exc:  # network error
+                    last_exc = exc
+                    await self._backoff(attempt)
+                    continue
+
+            if resp.status_code == 403 and not used_browser:
+                fetched = await browser_fetch(
+                    target_url, headers=merged, data_path=self.data_path
+                )
+                if fetched is not None:
+                    log.info(
+                        "HTTP 403 on %s: fetched through the local Chrome page",
+                        domain,
                     )
-            except httpx.HTTPError as exc:  # network error
-                last_exc = exc
-                await self._backoff(attempt)
-                continue
+                    resp = _response_from_fetch(target_url, fetched)
 
             # 403 is not retried (an explicit denial is not transient), but the
             # governor must still learn about the block: it is reported *before*
@@ -139,6 +167,15 @@ class HttpClient:
             return
         delay = retry_after if retry_after is not None else min(2.0 * (attempt + 1), 15.0)
         await asyncio.sleep(min(delay, 30.0))
+
+
+def _response_from_fetch(url: str, result: BrowserFetchResult) -> httpx.Response:
+    return httpx.Response(
+        status_code=result.status_code,
+        headers=result.headers,
+        content=result.content,
+        request=httpx.Request("GET", url),
+    )
 
 
 def _retry_after(resp: httpx.Response) -> float | None:

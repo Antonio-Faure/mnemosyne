@@ -12,11 +12,10 @@ XIXe au début du XXe siècle — en premier lieu la publicité du pneu
 d'usines et de produits industriels conservées par la BnF (Département des
 Estampes et de la photographie, arks `btv1b…`).
 
-Accès : l'hôte `gallica.bnf.fr` renvoie HTTP 403 (WAF Cloudflare) depuis l'IP
-d'exécution de l'agent — même blocage infrastructurel que les sources `gallica`
-et `gallica_agences_photos` (voir leurs descripteurs et docs/SOURCES.md). Le
-connecteur frappe bien l'API officielle ; il ne contourne volontairement rien
-(règle 403 respectée).
+Accès : API officielle BnF sur la passerelle openapi.bnf.fr (SRU + IIIF Image
+v3), quota SRU 10 requêtes/minute/IP ; les anciennes URL gallica.bnf.fr sont
+protégées par un challenge Cloudflare. Le connecteur frappe l'API officielle,
+sans scraping HTML ni miroir.
 """
 
 from __future__ import annotations
@@ -26,7 +25,7 @@ import xml.etree.ElementTree as ET
 
 from mnemosyne.connectors.base import Connector
 from mnemosyne.models import Asset
-from mnemosyne.sources.gallica_common import date_clause
+from mnemosyne.sources.gallica_common import date_clause, iiif_page_urls
 from mnemosyne.util import parse_year
 
 _ARK_RE = re.compile(r"(ark:/12148/[A-Za-z0-9._-]+)")
@@ -119,7 +118,7 @@ class GallicaEstampesAffichesConnector(Connector):
 
         genre = self._detect_genre(record)
 
-        base = f"https://gallica.bnf.fr/iiif/{ark}/f1"
+        image_url, thumbnail_url = iiif_page_urls(ark)
         extra: dict[str, object] = {"source": "gallica-sru"}
         if genre:
             extra["genre"] = genre
@@ -138,8 +137,8 @@ class GallicaEstampesAffichesConnector(Connector):
                 if page_url.startswith("http")
                 else f"https://gallica.bnf.fr/{page_url}"
             ),
-            image_url=f"{base}/full/full/0/native.jpg",
-            thumbnail_url=f"{base}/full/384,/0/native.jpg",
+            image_url=image_url,
+            thumbnail_url=thumbnail_url,
             iiif_id=ark,
             tags=[f"genre:{genre}"] if genre else [],
             extra=extra,

@@ -19,6 +19,7 @@ caller may retry later.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import fcntl
 import json
@@ -63,10 +64,24 @@ class BrowserCookieSession:
         return {"User-Agent": self.user_agent, "Cookie": self.cookie_header}
 
 
+@dataclass(frozen=True)
+class BrowserFetchResult:
+    status_code: int
+    headers: dict[str, str]
+    content: bytes
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
+
+
 #: host -> (expiry on the monotonic clock, session or None for a negative hit)
 _CACHE: dict[str, tuple[float, BrowserCookieSession | None]] = {}
 #: host -> in-flight harvest so concurrent 403 retries share one CDP trip
 _IN_FLIGHT: dict[str, asyncio.Task[BrowserCookieSession | None]] = {}
+#: host -> expiry of a Chrome-page fetch preference after a persistent challenge
+_BROWSER_ONLY: dict[str, float] = {}
+_FETCH_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 def enabled() -> bool:
@@ -102,6 +117,7 @@ def host_allowed(url_or_host: str) -> bool:
 
 def clear() -> None:
     _CACHE.clear()
+    _BROWSER_ONLY.clear()
 
 
 def invalidate(url_or_host: str) -> None:
@@ -381,6 +397,228 @@ async def cookies_for(
         _IN_FLIGHT[host] = task
         task.add_done_callback(lambda done, h=host: _forget_harvest(h, done))
     return await asyncio.shield(task)
+
+
+def browser_fetch_preferred(url_or_host: str) -> bool:
+    """True when this host recently needed a real Chrome page after a challenge."""
+    if not enabled():
+        return False
+    host = _normalise_host(url_or_host)
+    if not host or not host_allowed(host):
+        return False
+    until = _BROWSER_ONLY.get(host)
+    if until is None:
+        return False
+    if until <= time.monotonic():
+        _BROWSER_ONLY.pop(host, None)
+        return False
+    return True
+
+
+async def _browser_fetch_page(
+    host: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout_s: float = 20.0,
+) -> BrowserFetchResult | None:
+    base = cdp_url().rstrip("/")
+    target_id: str | None = None
+    ws: Any = None
+    try:
+        async with httpx.AsyncClient(timeout=5.0, trust_env=False) as http:
+            target = await _cdp_json(
+                http,
+                "PUT",
+                "/json/new?" + quote(f"https://{host}/", safe=""),
+            )
+        target_id = target.get("id")
+        ws_url = target.get("webSocketDebuggerUrl")
+        if not ws_url:
+            return None
+
+        import websockets
+
+        ws = await websockets.connect(
+            ws_url,
+            open_timeout=5.0,
+            close_timeout=2.0,
+            max_size=2**27,
+        )
+        sequence = 0
+
+        async def call(
+            method: str,
+            params: dict[str, Any] | None = None,
+            *,
+            call_timeout: float | None = None,
+        ) -> Any:
+            nonlocal sequence
+            sequence += 1
+            want = sequence
+            await ws.send(
+                json.dumps({"id": want, "method": method, "params": params or {}})
+            )
+            budget = timeout_s if call_timeout is None else call_timeout
+            deadline = time.monotonic() + budget
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError(method)
+                message = json.loads(await asyncio.wait_for(ws.recv(), timeout=left))
+                if message.get("id") == want:
+                    return message
+
+        await call("Runtime.enable", call_timeout=5.0)
+        deadline = time.monotonic() + min(timeout_s, 10.0)
+        while time.monotonic() < deadline:
+            res = await call(
+                "Runtime.evaluate",
+                {
+                    "expression": (
+                        "JSON.stringify({state:document.readyState,"
+                        "title:document.title,href:location.href})"
+                    ),
+                    "returnByValue": True,
+                },
+                call_timeout=5.0,
+            )
+            raw_info = res.get("result", {}).get("result", {}).get("value")
+            try:
+                info = json.loads(raw_info) if isinstance(raw_info, str) else {}
+            except ValueError:
+                info = {}
+            title = str(info.get("title") or "").strip().lower()
+            href = str(info.get("href") or "")
+            if (
+                info.get("state") == "complete"
+                and href.startswith(f"https://{host}")
+                and "just a moment" not in title
+            ):
+                break
+            await asyncio.sleep(0.2)
+
+        # Fetch from the page context: the request then uses Chrome's own TLS,
+        # HTTP/2 fingerprint, cookies and clearance instead of httpx's.
+        fetch_headers = {
+            str(key): str(value)
+            for key, value in (headers or {}).items()
+            if str(key).lower()
+            not in ("cookie", "user-agent", "host", "content-length", "origin")
+        }
+        headers_json = json.dumps(fetch_headers, ensure_ascii=False)
+        url_json = json.dumps(url, ensure_ascii=False)
+        expression = (
+            "(async () => { try {"
+            f" const r = await fetch({url_json}, {{credentials: 'include', "
+            f"headers: {headers_json}}});"
+            " const blob = await r.blob();"
+            " const dataUrl = await new Promise((resolve, reject) => {"
+            "   const fr = new FileReader();"
+            "   fr.onload = () => resolve(fr.result);"
+            "   fr.onerror = () => reject(fr.error);"
+            "   fr.readAsDataURL(blob);"
+            " });"
+            " const rh = {};"
+            " r.headers.forEach((v, k) => { rh[k] = v; });"
+            " const body = (typeof dataUrl === 'string' && dataUrl.includes(','))"
+            "   ? dataUrl.slice(dataUrl.indexOf(',') + 1) : '';"
+            " return JSON.stringify({status: r.status, headers: rh, body: body});"
+            " } catch (e) { return JSON.stringify({error: String(e)}); } })()"
+        )
+        res = await call(
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "awaitPromise": True,
+                "returnByValue": True,
+            },
+            call_timeout=timeout_s,
+        )
+        raw = res.get("result", {}).get("result", {}).get("value")
+        if not isinstance(raw, str):
+            log.debug("browser fetch for %s failed: no result", host)
+            return None
+        payload = json.loads(raw)
+        if payload.get("error"):
+            log.debug("browser fetch for %s failed: %s", host, payload["error"])
+            return None
+        content = base64.b64decode(payload.get("body") or "")
+        # Chrome's fetch decodes Content-Encoding already; replaying the raw
+        # header would make httpx try to gunzip plain bytes a second time.
+        dropped = {
+            "content-encoding",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+        }
+        return BrowserFetchResult(
+            status_code=int(payload.get("status") or 0),
+            headers={
+                str(key).lower(): str(value)
+                for key, value in (payload.get("headers") or {}).items()
+                if str(key).lower() not in dropped
+            },
+            content=content,
+        )
+    except Exception as exc:  # noqa: BLE001 - best-effort browser fallback
+        log.debug("browser fetch for %s unavailable: %s", host, exc)
+        return None
+    finally:
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if target_id:
+            try:
+                async with httpx.AsyncClient(timeout=3.0, trust_env=False) as http:
+                    await http.request("DELETE", base + "/json/close/" + target_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def browser_fetch(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    data_path: str | Path | None = None,
+    lease_timeout_s: float = 0.5,
+    timeout_s: float = 20.0,
+) -> BrowserFetchResult | None:
+    """Fetch a URL from the local Chrome page context (same-origin fetch).
+
+    Used after a plain 403 persists even with the harvested cookies (Cloudflare
+    challenges a non-browser TLS fingerprint). Fetches to one host are
+    serialised in-process; the shared CDP lock still protects the browser
+    agent. A successful fetch marks the host Chrome-preferred for the cookie
+    cache TTL so later requests do not repeat the doomed plain attempts.
+    """
+    if not enabled() or not host_allowed(url):
+        return None
+    host = _normalise_host(url)
+    if not host:
+        return None
+    lock = _FETCH_LOCKS.setdefault(host, asyncio.Lock())
+    async with lock:
+        try:
+            async with cdp_activation_lock(data_path, timeout_s=lease_timeout_s):
+                if not await cdp_ready():
+                    return None
+                result = await _browser_fetch_page(
+                    host, url, headers=headers, timeout_s=timeout_s
+                )
+                if result is not None and result.status_code < 400:
+                    _BROWSER_ONLY[host] = time.monotonic() + _COOKIE_TTL
+                return result
+        except TimeoutError:
+            log.debug("browser fetch for %s skipped: CDP lock busy", host)
+            return None
+        except OSError as exc:
+            log.debug(
+                "browser fetch for %s skipped: lock unavailable (%s)", host, exc
+            )
+            return None
 
 
 def _is_403_response(response: Any) -> bool:

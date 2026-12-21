@@ -4,11 +4,11 @@ name: Gallica (BnF) — Agences photographiques de presse
 institution: Bibliothèque nationale de France
 country: FR
 protocol: sru
-base_url: https://gallica.bnf.fr/SRU
+base_url: https://openapi.bnf.fr/recherche/sru/gallica/1.0.0/sru
 auth: none
 license: varies
 rights: "BnF — check per record (public domain / licensed)"
-rate_limit_per_s: 0.5
+rate_limit_per_s: 0.1667
 priority: 11
 tags: [national-library, france, iiif, keyless, photography, press, agences-de-presse]
 seeds:

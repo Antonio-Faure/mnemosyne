@@ -8,7 +8,7 @@ import httpx
 import pytest
 from PIL import Image
 
-from mnemosyne.browser.session import BrowserCookieSession
+from mnemosyne.browser.session import BrowserCookieSession, BrowserFetchResult
 from mnemosyne.db import Database
 from mnemosyne.resolver import imagecheck
 from mnemosyne.resolver.imagecheck import inspect_image, normalise_image_url
@@ -309,6 +309,58 @@ async def test_inspect_image_retries_a_gallica_403_with_the_browser_session(monk
     assert len(calls) == 2
     assert calls[1]["cookie"] == "cf_clearance=token"
     assert calls[1]["user-agent"] == "Chrome-test"
+
+
+@pytest.mark.asyncio
+async def test_inspect_image_falls_back_to_the_chrome_page_on_challenge(monkeypatch):
+    calls: list[dict[str, str]] = []
+    payload = _png()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append({key.lower(): value for key, value in request.headers.items()})
+        return httpx.Response(
+            403,
+            headers={"cf-mitigated": "challenge"},
+            content=b"<html>Just a moment...</html>",
+        )
+
+    async def fake_session(_url, *, force=False, lease_timeout_s=0.5):
+        return BrowserCookieSession(
+            host="gallica.bnf.fr",
+            user_agent="Chrome-test",
+            cookies={"cf_clearance": "token"},
+            fetched_at=0.0,
+        )
+
+    async def fake_fetch(url, *, headers=None, data_path=None, **kwargs):
+        return BrowserFetchResult(
+            status_code=200,
+            headers={"content-type": "image/png"},
+            content=payload,
+        )
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("mnemosyne.browser.session.cookies_for", fake_session)
+    monkeypatch.setattr(
+        "mnemosyne.resolver.imagecheck.browser_fetch", fake_fetch
+    )
+    monkeypatch.setattr(
+        "mnemosyne.resolver.imagecheck.browser_fetch_preferred", lambda _url: False
+    )
+    monkeypatch.setattr("mnemosyne.resolver.imagecheck.asyncio.sleep", no_sleep)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    result = await inspect_image(
+        "https://gallica.bnf.fr/iiif/ark:/12148/x/f1/full/full/0/native.jpg",
+        client=client,
+        min_side=10,
+        min_bytes=10,
+    )
+    await client.aclose()
+    assert result["ok"] is True
+    assert result["image_format"] == "PNG"
+    assert len(calls) == 2
 
 
 @pytest.mark.asyncio
