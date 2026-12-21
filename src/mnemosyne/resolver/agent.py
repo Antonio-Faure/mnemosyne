@@ -10,6 +10,7 @@ from __future__ import annotations
 import html as html_lib
 import json
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Literal
@@ -98,6 +99,59 @@ MAX_WEB_RESEARCH = 4
 
 #: Probing a candidate source endpoint is cheap but must not become a crawl.
 MAX_SOURCE_PROBES = 6
+
+#: Period-business vocabulary used to suggest action terms for press searches.
+#: It complements (never replaces) the actions supplied by the agent.
+HISTORY_ACTION_TERMS = (
+    "absorption",
+    "rachat",
+    "fusion",
+    "prise de contrôle",
+    "capitaux",
+    "actions",
+    "faillite",
+)
+
+_GENERIC_ACTOR_NAMES = frozenset(
+    {
+        "un groupe",
+        "groupe",
+        "groupe étranger",
+        "un groupe étranger",
+        "un concurrent",
+        "concurrent",
+        "une entreprise",
+        "entreprise",
+        "entreprise étrangère",
+        "une société",
+        "société",
+        "étranger",
+        "étrangère",
+        "étrangers",
+        "étrangères",
+    }
+)
+
+_YEAR_TOKEN_RE = re.compile(r"\b(1[5-9]\d{2}|20\d{2})\b")
+
+_ANONYMOUS_ACTOR_RE = re.compile(
+    r"\b(?:un|une)\s+"
+    r"(?:groupe|entreprise|société|concurrent|concurrente|industriel|"
+    r"fabricant|banque|acheteur|investisseur|repreneur)\b"
+    r"(?:\s+\w+){0,4}\s+"
+    r"(?:étranger|étrangère|étrangers|étrangères|concurrent|concurrente)\b"
+    r"|\b(?:un|une)\s+(?:concurrent|concurrente)\b",
+    re.IGNORECASE,
+)
+
+
+def _fold_actor(value: str) -> str:
+    text = unicodedata.normalize("NFKD", value or "")
+    return "".join(ch for ch in text if not unicodedata.combining(ch)).casefold()
+
+
+def _clean_plan_item(value: str) -> str:
+    return " ".join(str(value or "").split())
 _BING_SEARCH_URL = "https://www.bing.com/search"
 _BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -289,10 +343,10 @@ async def _fetch_page_text(
 class CatalogSearchParams(BaseModel):
     query: str = Field(
         description=(
-            "Visual search query: what the image must SHOW (person, place, "
-            "object, period, visual type such as portrait or press photograph). "
-            "This searches images in the catalog, never sources; do not use an "
-            "institution name alone."
+            "Short visual search query of 2 to 5 concrete words (candidate "
+            "actor + target + action), never a full sentence. Describe what "
+            "the image must SHOW; this searches images in the catalog, never "
+            "sources, and do not use an institution name alone."
         )
     )
     brief: str | None = Field(
@@ -337,6 +391,58 @@ class CatalogSearchParams(BaseModel):
             "Search pre-filter only (not part of the keyword score): press, "
             "portrait, poster, print (estampe/gravure/caricature), document "
             "(acte/certificat/lettre), photo, or any."
+        ),
+    )
+
+
+class SearchPlanParams(BaseModel):
+    date_pivot: int = Field(
+        ge=1800,
+        le=2100,
+        description=(
+            "Year of the statement in the video (the premise year), not only "
+            "the later famous event. Sets the recommended window "
+            "date_from=date_pivot-2, date_to=date_pivot+1."
+        ),
+    )
+    target: str = Field(
+        min_length=1,
+        max_length=120,
+        description=(
+            "Short name of the target entity of the sentence (company, person, "
+            "place or object)."
+        ),
+    )
+    anonymous_actors: list[str] = Field(
+        default_factory=list,
+        max_length=10,
+        description=(
+            "Anonymous roles named in the sentence, quoted as in the text "
+            "(e.g. « un groupe étranger », « un concurrent »). Required when "
+            "the sentence contains one."
+        ),
+    )
+    candidate_actors: list[str] = Field(
+        default_factory=list,
+        max_length=10,
+        description=(
+            "For the anonymous actor that performs the main action (the "
+            "acquirer/controller): 2 to 3 concrete proper names of candidate "
+            "actors of the period (companies, banks, foreign groups), "
+            "distinct from the target and absent from the video context "
+            "entities. Vary sectors: include a group from the target's own "
+            "industry and/or a bank able to take control, never only the "
+            "suppliers or secondary actors cited as consequences (e.g. tire "
+            "makers for a car maker target). Never a generic role."
+        ),
+    )
+    actions: list[str] = Field(
+        default_factory=list,
+        max_length=10,
+        description=(
+            "Action terms of the period (absorption, takeover, capital, "
+            "shares, buyout, merger, bankruptcy). The harness adds generic "
+            "period business vocabulary."
         ),
     )
 
@@ -633,6 +739,7 @@ class ResolverToolProvider(ToolProvider):
         # Search perimeter for this session. Empty = no source selected: the
         # resolver must choose its sources explicitly (`catalog_toggle`).
         self._source_scope: set[str] = set()
+        self._search_plan: dict[str, Any] = {}
         self._load_progress()
 
     def _load_progress(self) -> None:
@@ -668,6 +775,8 @@ class ResolverToolProvider(ToolProvider):
         self._source_scope = (
             {str(source_id) for source_id in scope} if isinstance(scope, list) else set()
         )
+        plan = payload.get("_search_plan")
+        self._search_plan = dict(plan) if isinstance(plan, dict) else {}
 
     def _save_progress(self) -> None:
         if self.task_id is None:
@@ -681,6 +790,7 @@ class ResolverToolProvider(ToolProvider):
         payload["_previewed_assets"] = sorted(self._previewed_assets)
         payload["_catalog_assets"] = self._catalog_assets
         payload["_source_scope"] = sorted(self._source_scope)
+        payload["_search_plan"] = self._search_plan
         self.db.update_task_payload(self.task_id, payload)
 
     async def __aenter__(self):
@@ -786,6 +896,91 @@ class ResolverToolProvider(ToolProvider):
             if isinstance(video, dict) and video.get("id"):
                 return str(video["id"])
         return None
+
+    def _task_phrase(self) -> str:
+        payload = self._payload()
+        for key in ("corpus", "label"):
+            entry = payload.get(key)
+            if not isinstance(entry, dict):
+                continue
+            text = str(entry.get("text") or "").strip()
+            if not text:
+                segment = entry.get("segment")
+                if isinstance(segment, dict):
+                    text = str(segment.get("text") or "").strip()
+            if text:
+                return text
+        return ""
+
+    def _context_entity_names(self) -> list[str]:
+        video_id = self._video_id()
+        if not video_id:
+            return []
+        try:
+            context = self.db.get_video_context(video_id)
+        except Exception:  # noqa: BLE001 - never break a search for a card
+            return []
+        if not context:
+            return []
+        meta = context.get("meta")
+        if not isinstance(meta, dict):
+            return []
+        names: list[str] = []
+        for item in meta.get("entities") or []:
+            text = _clean_plan_item(str(item))
+            if text:
+                names.append(text)
+        return names
+
+    def _transcript_pivot_year(self) -> int | None:
+        """Nearest year mentioned in the transcript around the sentence.
+
+        The sentence often omits its own date while a neighbouring segment
+        states it (e.g. "en 1930"). The plan must not drift to a later famous
+        event; the stored transcript is the factual anchor.
+        """
+        video_id = self._video_id()
+        segment_id = self._segment_id()
+        if not video_id or not segment_id:
+            return None
+        try:
+            segments = self.db.list_resolver_corpus_for_video(video_id)
+        except Exception:  # noqa: BLE001 - never break planning
+            return None
+        if not segments:
+            return None
+        index = next(
+            (
+                position
+                for position, segment in enumerate(segments)
+                if str(segment.get("id") or "") == segment_id
+            ),
+            None,
+        )
+        if index is None:
+            return None
+        for position in range(index, max(-1, index - 21), -1):
+            text = str(segments[position].get("text") or "")
+            matches = _YEAR_TOKEN_RE.findall(text)
+            if matches:
+                return int(matches[0])
+        for position in range(index + 1, min(len(segments), index + 6)):
+            text = str(segments[position].get("text") or "")
+            matches = _YEAR_TOKEN_RE.findall(text)
+            if matches:
+                return int(matches[0])
+        return None
+
+    @staticmethod
+    def _name_in_context(candidate: str, context_names: list[str]) -> bool:
+        folded = _fold_actor(candidate).strip()
+        if not folded:
+            return False
+        pattern = re.compile(r"(?<!\w)" + re.escape(folded) + r"(?!\w)")
+        for name in context_names:
+            if pattern.search(_fold_actor(name)):
+                return True
+        return False
 
     def _source_info(self) -> tuple[str | None, str | None]:
         """(source_key, source_kind) for the duplicate-image guard."""
@@ -1147,6 +1342,152 @@ class ResolverToolProvider(ToolProvider):
         }
 
     def _tools(self):
+        async def search_plan_exec(p: SearchPlanParams):
+            target = _clean_plan_item(p.target)
+            if not target:
+                return _fail("`target` est requis : nom court de l'entité cible.")
+            expected_pivot = self._transcript_pivot_year()
+            if expected_pivot is not None and int(p.date_pivot) != expected_pivot:
+                return _fail(
+                    "date_pivot incohérent avec la transcription : l'année "
+                    f"mentionnée près de la phrase est {expected_pivot}, pas "
+                    f"{p.date_pivot}. Utilise `date_pivot={expected_pivot}` "
+                    "(année de l'énoncé et des faits voisins) pour ne pas "
+                    "dériver vers un événement plus tardif."
+                )
+            phrase = self._task_phrase()
+            anonymous: list[str] = []
+            seen_anonymous: set[str] = set()
+            for item in p.anonymous_actors or []:
+                text = _clean_plan_item(item)
+                folded = _fold_actor(text)
+                if not text or folded in seen_anonymous:
+                    continue
+                seen_anonymous.add(folded)
+                anonymous.append(text)
+            match = _ANONYMOUS_ACTOR_RE.search(phrase) if phrase else None
+            if not anonymous and match is not None:
+                return _fail(
+                    f"la phrase contient un acteur anonyme (« {match.group(0).strip()} ») : "
+                    "renseigne `anonymous_actors` et 2 à 3 `candidate_actors` "
+                    "nommés concrets (groupes, banques ou concurrents de "
+                    "l'époque) qui ne sont pas déjà nommés dans le contexte."
+                )
+            candidates: list[str] = []
+            seen_candidates: set[str] = set()
+            for item in p.candidate_actors or []:
+                text = _clean_plan_item(item)
+                folded = _fold_actor(text)
+                if not text or folded in seen_candidates:
+                    continue
+                seen_candidates.add(folded)
+                candidates.append(text)
+            if anonymous:
+                if len(candidates) < 2:
+                    return _fail(
+                        "acteur anonyme : donne au moins 2 `candidate_actors` "
+                        "nommés concrets (groupes, banques ou concurrents de "
+                        "l'époque), pas un rôle générique."
+                    )
+                if len(candidates) > 3:
+                    return _fail(
+                        "trop de candidats pour un acteur anonyme "
+                        f"({len(candidates)}) : garde les 2 à 3 acteurs les "
+                        "plus plausibles pour celui qui exerce l'action "
+                        "principale (le repreneur ou groupe qui prend le "
+                        "contrôle), en variant les secteurs (groupe du même "
+                        "secteur que la cible et/ou banque), pas seulement "
+                        "les fournisseurs ou acteurs secondaires cités comme "
+                        "conséquences."
+                    )
+                context_names = self._context_entity_names()
+                invalid: list[str] = []
+                for candidate in candidates:
+                    folded = _fold_actor(candidate).strip()
+                    if folded in _GENERIC_ACTOR_NAMES or re.match(
+                        r"^(?:un|une|le|la|les|des|du|de|d')\b", folded
+                    ):
+                        invalid.append(f"{candidate} (rôle générique)")
+                    elif folded == _fold_actor(target).strip():
+                        invalid.append(f"{candidate} (cible)")
+                    elif context_names and self._name_in_context(
+                        candidate, context_names
+                    ):
+                        invalid.append(f"{candidate} (déjà nommé dans le contexte)")
+                if invalid:
+                    context_text = ", ".join(context_names[:12])
+                    hint = (
+                        f" (entités déjà au contexte : {context_text})"
+                        if context_names
+                        else ""
+                    )
+                    return _fail(
+                        "candidats invalides pour l'acteur anonyme : "
+                        + "; ".join(invalid)
+                        + ". Choisis des noms propres concrets absents du "
+                        "contexte" + hint + " — groupes, banques ou "
+                        "concurrents de l'époque."
+                    )
+            actions: list[str] = []
+            seen_actions: set[str] = set()
+            for item in list(HISTORY_ACTION_TERMS) + list(p.actions or []):
+                text = _clean_plan_item(item)
+                folded = _fold_actor(text)
+                if not text or folded in seen_actions:
+                    continue
+                seen_actions.add(folded)
+                actions.append(text)
+            date_from = int(p.date_pivot) - 2
+            date_to = int(p.date_pivot) + 1
+            recommended: list[str] = []
+            for action in actions:
+                for actor in candidates:
+                    query = f"{target} {actor} {action}".strip()
+                    if (
+                        len(re.findall(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ]+", query)) <= 6
+                        and query not in recommended
+                    ):
+                        recommended.append(query)
+            if not recommended:
+                for action in actions:
+                    query = f"{target} {action}".strip()
+                    if query not in recommended:
+                        recommended.append(query)
+            recommended = recommended[:8]
+            self._search_plan = {
+                "date_pivot": int(p.date_pivot),
+                "date_from": date_from,
+                "date_to": date_to,
+                "target": target,
+                "anonymous_actors": anonymous,
+                "candidate_actors": candidates,
+                "actions": actions,
+                "recommended_queries": recommended,
+            }
+            self._save_progress()
+            lines = [
+                f"Plan de recherche enregistré — année pivot {p.date_pivot}, "
+                f"fenêtre recommandée {date_from}-{date_to}, cible « {target} »."
+            ]
+            if anonymous:
+                lines.append(
+                    "Acteurs anonymes : "
+                    + ", ".join(f"« {item} »" for item in anonymous)
+                    + " → candidats nommés : "
+                    + ", ".join(candidates)
+                    + "."
+                )
+                lines.append("Requêtes recommandées (2 à 5 mots) :")
+                for index, query in enumerate(recommended[:6], start=1):
+                    lines.append(f"{index}. {query}")
+            lines.append(
+                "Rappel : `query` est la seule chaîne recherchée dans les "
+                "sources ; `keywords` ne sert qu'au juge de présence après "
+                "coup. Utilise une requête courte avec un acteur candidat et "
+                "un terme d'action, et la fenêtre de dates du plan."
+            )
+            return _ok("\n".join(lines))
+
         async def catalog_search_exec(p: CatalogSearchParams):
             scope = self._scope_ids()
             if not scope:
@@ -1166,6 +1507,90 @@ class ResolverToolProvider(ToolProvider):
                     "choisis le meilleur candidat déjà vu, ou termine par "
                     "record_result(no_match) / record_result(ambiguous)."
                 )
+            query_words = re.findall(
+                r"[0-9A-Za-zÀ-ÖØ-öø-ÿ]+(?:['’-][0-9A-Za-zÀ-ÖØ-öø-ÿ]+)*",
+                p.query,
+            )
+            if len(query_words) > 8:
+                return _fail(
+                    f"requête trop longue ({len(query_words)} mots) : `query` "
+                    "doit être une requête courte de 2 à 5 mots concrets "
+                    "(acteur candidat + cible + action), jamais une phrase "
+                    "complète. Reformule avant de relancer ; le budget de "
+                    "recherche n'a pas été consommé."
+                )
+            video_id = self._video_id()
+            has_context = bool(
+                video_id and self.db.get_video_context(video_id) is not None
+            )
+            if has_context:
+                if not self._search_plan:
+                    return _fail(
+                        "plan de recherche manquant : appelle d'abord "
+                        "`search_plan` (date_pivot, target, anonymous_actors, "
+                        "candidate_actors, actions) avant ton premier "
+                        "`catalog_search`. Le budget n'a pas été consommé."
+                    )
+                plan_pivot = int(self._search_plan.get("date_pivot") or 0)
+                plan_from = int(
+                    self._search_plan.get("date_from") or max(1800, plan_pivot - 2)
+                )
+                plan_to = int(self._search_plan.get("date_to") or plan_pivot)
+                if plan_pivot and (
+                    p.date_from is None
+                    or p.date_to is None
+                    or p.date_from > plan_from
+                    or p.date_to < plan_pivot
+                ):
+                    return _fail(
+                        "fenêtre de dates hors plan : utilise `date_from` <= "
+                        f"{plan_from} et `date_to` >= {plan_pivot} (fenêtre "
+                        f"recommandée {plan_from}-{plan_to}). Le budget n'a "
+                        "pas été consommé."
+                    )
+                if self._search_plan.get("anonymous_actors"):
+                    candidates = list(
+                        self._search_plan.get("candidate_actors") or []
+                    )
+                    folded_query = _fold_actor(p.query)
+                    if not any(
+                        _fold_actor(actor) in folded_query for actor in candidates
+                    ):
+                        suggestions = " ; ".join(
+                            (self._search_plan.get("recommended_queries") or [])[:4]
+                        )
+                        return _fail(
+                            "la requête ne contient aucun acteur candidat du "
+                            "plan ("
+                            + ", ".join(candidates)
+                            + "). Les mots de `keywords` ne sont pas cherchés : "
+                            "place un acteur candidat dans `query`. Requêtes "
+                            f"recommandées : {suggestions}. Le budget n'a pas "
+                            "été consommé."
+                        )
+                    actions = list(self._search_plan.get("actions") or [])
+                    if not any(
+                        _fold_actor(action) in folded_query for action in actions
+                    ):
+                        recommended = list(
+                            self._search_plan.get("recommended_queries") or []
+                        )
+                        suggestions = " ; ".join(recommended[:4])
+                        first = (
+                            f" Commence par la requête recommandée n°1 : "
+                            f"« {recommended[0]} »."
+                            if recommended
+                            else ""
+                        )
+                        return _fail(
+                            "la requête ne contient aucun terme d'action du "
+                            "plan ("
+                            + ", ".join(actions[:6])
+                            + "). Ajoute un terme d'action de l'époque."
+                            + first
+                            + f" Requêtes recommandées : {suggestions}. Le "
+                            "budget n'a pas été consommé."
+                        )
 
             judge_mode = bool(p.keywords)
             judge_warning = ""
@@ -2552,11 +2977,40 @@ class ResolverToolProvider(ToolProvider):
 
         return [
             Tool(
+                name="search_plan",
+                description=(
+                    "Mandatory before the first catalog_search when the task "
+                    "has a video context. Turn the sentence into a short "
+                    "historical search plan: date_pivot (year of the "
+                    "statement, not only the later event; when a neighbouring "
+                    "transcript segment states a year, date_pivot must match "
+                    "it), target, "
+                    "anonymous_actors quoted from the sentence, and for the "
+                    "anonymous actor that performs the main action 2-3 "
+                    "concrete candidate_actors (named groups, banks or "
+                    "competitors of the period) that are NOT already named in "
+                    "the video context entities; vary sectors (a group from "
+                    "the target's own industry and/or a bank able to take "
+                    "control), never only the suppliers or secondary actors "
+                    "cited as consequences. The harness "
+                    "also adds period action vocabulary (absorption, buyout, "
+                    "merger, etc.) and returns recommended 2-5 word queries. "
+                    "`query` drives retrieval; `keywords` are judge-only. "
+                    "catalog_search rejects a query that omits the plan's "
+                    "candidate actor, action term or date window."
+                ),
+                parameters=SearchPlanParams,
+                executor=search_plan_exec,
+            ),
+            Tool(
                 name="catalog_search",
                 description=(
                     "Search the Mnemosyne meta API (catalog connectors) inside the "
                     "current search perimeter. Use catalog_toggle first to choose "
-                    "which sources are queried. With `keywords` + `brief`, it also "
+                    "which sources are queried. `query` must be a short keyword "
+                    "query of 2 to 5 concrete words (candidate actor + target + "
+                    "action), never a full sentence; a long query is rejected "
+                    "without spending budget. With `keywords` + `brief`, it also "
                     "scores EVERY candidate's description with the decision model "
                     "(Perplexity Decider via OpenRouter): no image is sent to the "
                     "judge, each keyword gets a presence probability, >=70% is "

@@ -56,7 +56,7 @@ _DEFAULT_COLLAPSING = "false"
 _DEFAULT_CONTENT_SEARCH_URL = GALLICA_CONTENT_SEARCH_URL
 _DEFAULT_IIIF_BASE = GALLICA_IIIF_BASE
 _DEFAULT_VIEWER_BASE = GALLICA_VIEWER_BASE
-_DEFAULT_MAX_ISSUES = 2
+_DEFAULT_MAX_ISSUES = 4
 _DEFAULT_MAX_PAGES_PER_ISSUE = 3
 
 #: National dailies to query by title. Gallica's full-text SRU ranking is
@@ -350,24 +350,20 @@ class GallicaPresseConnector(Connector):
     async def _locate_pages_matching(
         self, short: str, anchors: list[str]
     ) -> list[tuple[int, str]]:
-        """Pages that match every anchor, with the first anchor's snippet."""
-        if len(anchors) < 2:
-            found = await self._locate_pages(short, anchors[0])
-            return [item for item in found if _contains_token(item[1], anchors[0])]
-        page_sets: list[set[int]] = []
-        snippets: dict[int, str] = {}
-        for token in anchors:
-            found = await self._locate_pages(short, token)
-            if not found:
-                return []
-            page_sets.append({page for page, _snippet in found})
-            for page, snippet in found:
-                # anchors are in query order: keep the first (most specific)
-                # snippet, which is usually the article opening, not the
-                # stock-market column that repeats both names.
-                snippets.setdefault(page, snippet)
-        common = set.intersection(*page_sets)
-        return [(page, snippets.get(page, "")) for page in sorted(common)]
+        """Pages that match every anchor, located in one ContentSearch call.
+
+        ContentSearch accepts the combined query and returns page fragments;
+        filtering each fragment on every anchor keeps the same intersection
+        semantics as separate per-anchor calls while halving HTTP requests
+        (important under the 60s per-source search timeout).
+        """
+        query = " ".join(anchors)
+        found = await self._locate_pages(short, query)
+        return [
+            (page, snippet)
+            for page, snippet in found
+            if all(_contains_token(snippet, token) for token in anchors)
+        ]
 
     async def _sru_records(self, cql: str, *, limit: int) -> list[tuple[str, dict]]:
         params = {

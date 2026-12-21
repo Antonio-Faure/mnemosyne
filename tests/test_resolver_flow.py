@@ -575,6 +575,12 @@ def test_resolver_prompt_contains_the_method_and_source_funnel():
     assert "même page" in prompt.lower()
     assert "année de l'énoncé" in prompt
     assert "absorption" in prompt
+    assert "acteur anonyme" in prompt.lower()
+    assert "2 à 5 mots" in prompt
+    assert "année pivot - 2" in prompt
+    assert "phrase complète" in prompt.lower()
+    assert "search_plan" in prompt
+    assert "keywords" in prompt and "juge" in prompt
 
 
 def test_infer_document_type_prefers_explicit_metadata():

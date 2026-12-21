@@ -42,7 +42,7 @@ extra:
   content_search_url: https://openapi.bnf.fr/occurence/texte/gallica/1.0.0/ContentSearch
   iiif_base: https://openapi.bnf.fr/image/iiif/gallica/1.0.0/image/v3
   viewer_base: https://gallica.bnf.fr
-  max_issues: 2
+  max_issues: 4
   max_pages_per_issue: 3
   press_titles:
     - "Le Temps"

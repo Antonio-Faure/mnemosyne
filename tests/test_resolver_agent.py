@@ -26,6 +26,7 @@ from mnemosyne.resolver.agent import (
     RecordResultParams,
     RequestSourceParams,
     ResolverToolProvider,
+    SearchPlanParams,
     SearchTranscriptParams,
     SourceSearchParams,
     VideoContextParams,
@@ -954,6 +955,302 @@ def test_catalog_toggle_flips_several_sources_and_search_uses_the_perimeter(
 def test_catalog_search_has_no_source_switch():
     assert "source_ids" not in CatalogSearchParams.model_fields
     assert "source_ids" in CatalogToggleParams.model_fields
+
+
+def _seed_corpus_task_with_context(db: Database, config) -> int:
+    db.upsert_video_context(
+        "demo-car",
+        title="Démo automobile",
+        duration_s=60.0,
+        summary="Une entreprise française redoute une prise de contrôle étrangère.",
+        meta={"entities": ["Citroën", "Lazard", "SOVAC", "Michelin"]},
+    )
+    db.upsert_resolver_corpus(
+        [
+            {
+                "id": "yt_demo-car_64",
+                "text": "En 1930, l'entreprise rachète ses engagements.",
+                "start_s": 50.0,
+                "end_s": 58.0,
+                "video": {"id": "demo-car", "title": "Démo automobile"},
+            },
+            {
+                "id": "yt_demo-car_65",
+                "text": (
+                    "Et dans le cas d'une prise de contrôle par un groupe "
+                    "étranger, cela pourrait servir de cheval de Troie."
+                ),
+                "start_s": 59.0,
+                "end_s": 60.0,
+                "video": {"id": "demo-car", "title": "Démo automobile"},
+            },
+        ]
+    )
+    task_id = db.enqueue_task(
+        "resolver",
+        "illustrate the sentence",
+        payload={
+            "kind": "resolver",
+            "segment_id": "yt_demo-car_65",
+            "corpus": {
+                "id": "yt_demo-car_65",
+                "text": (
+                    "Et dans le cas d'une prise de contrôle par un groupe "
+                    "étranger, cela pourrait servir de cheval de Troie."
+                ),
+                "video": {"id": "demo-car", "title": "Démo automobile"},
+            },
+        },
+    )
+    db.set_task_status(task_id, "running", agent="resolver")
+    return task_id
+
+
+def test_search_plan_requires_new_actor_names_for_an_anonymous_actor(config):
+    db = _db(config)
+    try:
+        task_id = _seed_corpus_task_with_context(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+
+        missing = asyncio.run(
+            tools["search_plan"].executor(
+                SearchPlanParams(
+                    date_pivot=1930,
+                    target="Citroën",
+                    anonymous_actors=[],
+                    candidate_actors=[],
+                )
+            )
+        )
+        assert missing.success is False
+        assert "acteur anonyme" in missing.content
+
+        known = asyncio.run(
+            tools["search_plan"].executor(
+                SearchPlanParams(
+                    date_pivot=1930,
+                    target="Citroën",
+                    anonymous_actors=["un groupe étranger"],
+                    candidate_actors=["Lazard", "SOVAC"],
+                    actions=["prise de contrôle"],
+                )
+            )
+        )
+        assert known.success is False
+        assert "Lazard" in known.content
+        assert "SOVAC" in known.content
+        assert "déjà nommé" in known.content
+
+        too_many = asyncio.run(
+            tools["search_plan"].executor(
+                SearchPlanParams(
+                    date_pivot=1930,
+                    target="Citroën",
+                    anonymous_actors=["un groupe étranger"],
+                    candidate_actors=[
+                        "General Motors",
+                        "Chrysler",
+                        "FIAT",
+                        "Opel",
+                    ],
+                )
+            )
+        )
+        assert too_many.success is False
+        assert "2 à 3" in too_many.content
+
+        planned = asyncio.run(
+            tools["search_plan"].executor(
+                SearchPlanParams(
+                    date_pivot=1930,
+                    target="Citroën",
+                    anonymous_actors=["un groupe étranger"],
+                    candidate_actors=["General Motors", "Chrysler"],
+                    actions=["prise de contrôle"],
+                )
+            )
+        )
+        assert planned.success is True
+        assert "Citroën General Motors absorption" in planned.content
+        assert "keywords" in planned.content
+        payload = json.loads(db.get_task(task_id)["payload"])
+        assert payload["_search_plan"]["candidate_actors"] == [
+            "General Motors",
+            "Chrysler",
+        ]
+    finally:
+        db.close()
+
+
+def test_search_plan_requires_the_transcript_pivot_year(config):
+    db = _db(config)
+    try:
+        task_id = _seed_corpus_task_with_context(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+
+        wrong = asyncio.run(
+            tools["search_plan"].executor(
+                SearchPlanParams(
+                    date_pivot=1934,
+                    target="Citroën",
+                    anonymous_actors=["un groupe étranger"],
+                    candidate_actors=["General Motors", "Chrysler"],
+                )
+            )
+        )
+        assert wrong.success is False
+        assert "1930" in wrong.content
+
+        right = asyncio.run(
+            tools["search_plan"].executor(
+                SearchPlanParams(
+                    date_pivot=1930,
+                    target="Citroën",
+                    anonymous_actors=["un groupe étranger"],
+                    candidate_actors=["General Motors", "Chrysler"],
+                )
+            )
+        )
+        assert right.success is True
+        assert "1928-1931" in right.content
+    finally:
+        db.close()
+
+
+def test_catalog_search_enforces_the_search_plan_for_an_anonymous_actor(
+    config, monkeypatch
+):
+    calls: list[str] = []
+
+    async def fake_search_report(self, query, source_ids=None, limit=20, **kwargs):
+        calls.append(query)
+        return SearchReport(assets=[], sources=[])
+
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.Engine.search_report", fake_search_report
+    )
+    db = _db(config)
+    try:
+        task_id = _seed_corpus_task_with_context(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        asyncio.run(
+            tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["gallica"]))
+        )
+
+        no_plan = asyncio.run(
+            tools["catalog_search"].executor(
+                CatalogSearchParams(query="Citroën Lazard absorption")
+            )
+        )
+        assert no_plan.success is False
+        assert "search_plan" in no_plan.content
+        assert calls == []
+
+        asyncio.run(
+            tools["search_plan"].executor(
+                SearchPlanParams(
+                    date_pivot=1930,
+                    target="Citroën",
+                    anonymous_actors=["un groupe étranger"],
+                    candidate_actors=["General Motors", "Chrysler"],
+                    actions=["absorption"],
+                )
+            )
+        )
+
+        old_actor = asyncio.run(
+            tools["catalog_search"].executor(
+                CatalogSearchParams(
+                    query="Michelin Citroën pneus contrôle",
+                    date_from=1928,
+                    date_to=1934,
+                )
+            )
+        )
+        assert old_actor.success is False
+        assert "acteur candidat" in old_actor.content
+        assert "General Motors" in old_actor.content
+        assert calls == []
+
+        wrong_window = asyncio.run(
+            tools["catalog_search"].executor(
+                CatalogSearchParams(
+                    query="Citroën General Motors absorption",
+                    date_from=1930,
+                    date_to=1935,
+                )
+            )
+        )
+        assert wrong_window.success is False
+        assert "1928" in wrong_window.content
+        assert calls == []
+
+        planned = asyncio.run(
+            tools["catalog_search"].executor(
+                CatalogSearchParams(
+                    query="Citroën General Motors absorption",
+                    date_from=1928,
+                    date_to=1930,
+                )
+            )
+        )
+        assert planned.success is True
+        assert calls == ["Citroën General Motors absorption"]
+        assert provider._search_calls == 1
+    finally:
+        db.close()
+
+
+def test_catalog_search_rejects_sentence_query_without_spending_budget(
+    config, monkeypatch
+):
+    calls: list[str] = []
+
+    async def fake_search_report(self, query, source_ids=None, limit=20, **kwargs):
+        calls.append(query)
+        return SearchReport(assets=[], sources=[])
+
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.Engine.search_report", fake_search_report
+    )
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        asyncio.run(
+            tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["gallica"]))
+        )
+
+        rejected = asyncio.run(
+            tools["catalog_search"].executor(
+                CatalogSearchParams(
+                    query=(
+                        "Coupure de presse de 1930 sur la prise de contrôle "
+                        "de Citroën par un groupe étranger et les pneus"
+                    )
+                )
+            )
+        )
+        assert rejected.success is False
+        assert "trop longue" in rejected.content
+        assert "2 à 5 mots" in rejected.content
+        assert calls == []
+        assert provider._search_calls == 0
+
+        accepted = asyncio.run(
+            tools["catalog_search"].executor(
+                CatalogSearchParams(query="Citroën Lazard absorption")
+            )
+        )
+        assert accepted.success is True
+        assert "recherche 1/" in accepted.content
+        assert calls == ["Citroën Lazard absorption"]
+    finally:
+        db.close()
 
 
 def test_catalog_search_budget_stops_the_loop(config, monkeypatch):

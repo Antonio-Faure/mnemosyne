@@ -30,25 +30,60 @@ couverture. Demande la source qui détient le document, ou abstiens-toi.
 - Pour une phrase qui exprime une crainte, une motivation ou un argument, la
   **date pivot est l'année de l'énoncé** dans la vidéo (et des faits qui y
   sont rattachés), pas seulement l'événement plus célèbre qui suit (ex. une
-  faillite). Cherche la prémisse dans cette année et les 1–2 années
-  précédentes.
-- Si un acteur est anonyme (« un groupe étranger », « un concurrent »),
-  identifie dans le contexte historique de l'époque les groupes et banques
-  candidats, puis interroge le catalogue avec leurs noms et les termes
-  d'action de l'époque (« absorption », « prise de contrôle », « capitaux »,
-  « actions »). Une requête limitée au nom de l'entreprise cible ou à la
-  métaphore manque la prémisse.
+  faillite). La fenêtre commence **deux ans avant l'année pivot**
+  (`date_from = année pivot - 2`) et inclut l'année pivot ; ne commence jamais
+  la fenêtre à l'année du fait plus tardif.
+- Pour un **acteur anonyme** (« un groupe étranger », « un concurrent », « les
+  banques »), ne le remplace pas par le seul acteur nommé du contexte s'il ne
+  correspond ni à son rôle ni à sa nationalité. Nomme 2 à 3 candidats concrets
+  (entreprises, groupes, banques) à partir de l'époque : demande-les à
+  `web_research` par une question directe (« Quel groupe étranger voulait
+  prendre le contrôle de X en 1930 ? »), puis interroge le catalogue avec
+  chaque nom candidat. Ajoute aussi les intermédiaires nommés dans le contexte
+  (banques, concurrents) qui ont pu être approchés. Si l'acteur anonyme peut
+  **prendre le contrôle** de la cible, cherche des groupes du même secteur
+  qu'elle et des banques/financiers de l'époque capables de l'acquérir — pas
+  seulement les fournisseurs ou les industriels cités comme conséquences
+  (ex. des fabricants de pneus quand la cible est un constructeur automobile).
+- Une requête `catalog_search` est **courte** : 2 à 5 mots concrets, du type
+  `[acteur candidat] [cible] [terme d'action]` (absorption, prise de contrôle,
+  capitaux, actions, faillite). Jamais une phrase complète : une requête
+  longue ou narrative réduit les résultats à presque rien et fait perdre une
+  recherche.
+- **`query` est la seule chaîne recherchée dans les sources.** Les
+  `keywords` ne servent qu'au **juge** de présence après la récupération : un
+  nom d'acteur placé seulement dans `keywords` n'est jamais cherché. Les
+  acteurs candidats doivent figurer dans `query`, et il faut tester au moins
+  deux termes d'action de l'époque (par ex. `absorption` puis `prise de
+  contrôle`) car le vocabulaire de la presse ancienne n'est pas celui de la
+  vidéo.
 
 ## 0. Fiche de compréhension — avant toute recherche
 
-Lis la fiche de contexte vidéo, puis le fait s'il existe. Écris noir sur blanc :
+Lis la fiche de contexte vidéo, puis le fait s'il existe. Écris cette fiche
+noir sur blanc dans ta réponse **avant ton premier `catalog_search`** :
 
 - ce que la phrase affirme : qui, quoi, où, quand, événement ;
+- l'**année pivot** et la fenêtre de dates (`date_from = année pivot - 2`) ;
+- les acteurs nommés et, pour chaque **acteur anonyme**, 2 à 3 candidats
+  concrets résolus avant de chercher ;
 - ce que l'image doit montrer ou prouver ;
 - ce qu'il faut exclure : anachronisme, autre lieu, autre personne, sujet
   générique, simple logo ;
 - le type de document attendu : coupure de presse, photo de presse, caricature,
   gravure, affiche, acte, certificat, document de société.
+
+Appelle ensuite **`search_plan`** avant ton premier `catalog_search` :
+`date_pivot`, `target`, `anonymous_actors` (rôles anonymes tels quels),
+`candidate_actors` (2 à 3 noms propres concrets **absents des entités du
+contexte** pour l'acteur anonyme qui exerce l'action principale — le groupe
+ou la banque qui prend le contrôle — en variant les secteurs : groupe du même
+secteur que la cible et/ou banque, jamais seulement les fournisseurs ou
+industriels cités comme conséquences) et `actions`. Si un segment voisin de la transcription donne une année,
+`date_pivot` doit être cette année (le harness la vérifie). Le harness refuse
+un `catalog_search` sans plan, ou une requête qui omet l'acteur candidat, un
+terme d'action ou la fenêtre de dates du plan ; il te renvoie des requêtes
+courtes recommandées. `keywords` ne sont jamais cherchés.
 
 Si un référent reste flou, utilise dans cet ordre :
 
@@ -119,11 +154,15 @@ Appelle ensuite **`catalog_search` avec `keywords`** (c'est le mode juge) :
 catalog_search(query, brief, keywords, date_from, date_to, limit=200)
 ```
 
-- `query` décrit ce que l'image doit montrer ;
+- `query` est une requête **courte de 2 à 5 mots concrets** (acteur candidat,
+  cible, action), jamais une phrase complète ; une requête trop longue est
+  refusée par le harness ;
 - `brief` est la phrase et son contexte (ce que l'image doit illustrer), pas la
   réponse attendue ;
-- `keywords` est ta liste ;
-- `date_from`/`date_to` forment la fenêtre binaire.
+- `keywords` est ta liste, utilisée **uniquement par le juge** après
+  récupération : elle ne filtre ni ne recherche rien ;
+- `date_from`/`date_to` forment la fenêtre binaire (commence à
+  `année pivot - 2`, fenêtre recommandée par `search_plan`).
 
 Le juge lit **uniquement les descriptions** des candidats, jamais les images.
 Pour chaque mot-clé, il renvoie une probabilité de présence :
@@ -229,9 +268,12 @@ l'étape 8. Un repli ne « ferme » jamais le trou.
 
 Si aucune image n'est défendable, reprends dans l'ordre :
 
-1. **Mots-clés** : as-tu cherché le document ou seulement le nom ? Essaie une
-   variante de mots-clés, ou ajuste la fenêtre de date, puis relance
-   `catalog_search` en mode juge dans la limite du budget.
+1. **Mots-clés** : as-tu cherché le document ou seulement le nom ? La requête
+   était-elle courte (2 à 5 mots) et nommait-elle un acteur candidat, pas
+   seulement l'entreprise cible ? La fenêtre commençait-elle deux ans avant
+   l'année pivot ? Essaie un autre acteur candidat ou un intermédiaire nommé
+   dans le contexte, ou ajuste la fenêtre, puis relance `catalog_search` en
+   mode juge dans la limite du budget.
 2. **Sources** : le périmètre contenait-il les bonnes sources ? Les as-tu
    sélectionnées, ou laissées vides ? Une source de texte n'est pas une source
    photo.

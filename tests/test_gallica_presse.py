@@ -255,6 +255,50 @@ async def test_dated_specific_query_surfaces_generic_press_match_before_title_pa
 
 
 @pytest.mark.asyncio
+async def test_generic_pass_examines_enough_distinct_periodicals_to_reach_target():
+    sru_three = """<?xml version="1.0" encoding="UTF-8"?>
+<searchRetrieveResponse xmlns="http://www.loc.gov/zing/srw/">
+  <records>
+    <record><recordData><dc xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:title>L'Auto-vélo</dc:title><dc:date>19280719</dc:date>
+      <dc:identifier>https://gallica.bnf.fr/ark:/12148/bpt6k4632402w</dc:identifier>
+    </dc></recordData></record>
+    <record><recordData><dc xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:title>La Dépêche financière</dc:title><dc:date>19280905</dc:date>
+      <dc:identifier>https://gallica.bnf.fr/ark:/12148/bpt6k9528155c</dc:identifier>
+    </dc></recordData></record>
+    <record><recordData><dc xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <dc:title>Les Échos</dc:title><dc:date>19290520</dc:date>
+      <dc:identifier>https://gallica.bnf.fr/ark:/12148/bd6t51116589</dc:identifier>
+    </dc></recordData></record>
+  </records>
+</searchRetrieveResponse>"""
+
+    content_target = """<?xml version="1.0" encoding="UTF-8"?>
+<results><items><item><p_id>PAG_2</p_id><content>Citroën et la banque
+Lazard : une absorption.</content></item></items></results>"""
+
+    class ThreePapersHttp(FakeHttp):
+        async def get(self, url: str, **kwargs: Any) -> _Response:
+            self.calls.append((url, kwargs))
+            if "ContentSearch" in url:
+                params = kwargs.get("params") or {}
+                if params.get("ark") == "bd6t51116589":
+                    return _Response(content_target)
+                return _Response(CONTENT_EMPTY)
+            return _Response(sru_three)
+
+    connector = GallicaPresseConnector(_descriptor(), ThreePapersHttp())
+    assets = await connector.search(
+        "Citroën Lazard absorption",
+        limit=10,
+        date_from=1928,
+        date_to=1930,
+    )
+    assert [asset.source_asset_id for asset in assets] == ["bd6t51116589_f2"]
+
+
+@pytest.mark.asyncio
 async def test_content_search_http_error_is_not_swallowed():
     """A 429/HTTP failure must surface as a source error, not a false empty page."""
 
@@ -376,9 +420,17 @@ CONTENT_MICHELIN = """<?xml version="1.0" encoding="UTF-8"?>
 
 @pytest.mark.asyncio
 async def test_dated_query_targets_national_dailies_and_intersects_entities():
+    combined = """<?xml version="1.0" encoding="UTF-8"?>
+<results>
+  <items>
+    <item><p_id>PAG_7</p_id><content>Citroën et Michelin : la solution.</content></item>
+    <item><p_id>PAG_8</p_id><content>La chute des cours de l'action Citroën.</content></item>
+    <item><p_id>PAG_9</p_id><content>Les pneumatiques Michelin.</content></item>
+  </items>
+</results>"""
     http = FakeHttp(
         title_sru=TITLE_SRU,
-        contents={"Citroën": CONTENT_CITRO, "Michelin": CONTENT_MICHELIN},
+        contents={"Citroën Michelin": combined},
     )
     connector = GallicaPresseConnector(_descriptor(), http)
 
@@ -405,7 +457,7 @@ async def test_dated_query_targets_national_dailies_and_intersects_entities():
         if "ContentSearch" in url
         and kwargs["params"]["ark"] == TEMPS.rsplit("/", 1)[-1]
     ]
-    assert content_queries == ["Citroën", "Michelin"]
+    assert content_queries == ["Citroën Michelin"]
 
 
 @pytest.mark.asyncio
