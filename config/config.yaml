@@ -100,8 +100,9 @@ email:
 # It reads the catalog meta API, asks the operator to validate candidates, and
 # requests missing sources from the agent queue.
 resolver:
-  # Désactivé : aucune dépense autonome. On le rallume explicitement pour une phrase.
-  enabled: false
+  # Boucle active : le Résolveur traite les phrases du corpus et gare les
+  # questions de validation à l'opérateur (une seule affichée à la fois).
+  enabled: true
   model: deepseek-v4.1-flash
   max_turns: 120
   interval_s: 60
