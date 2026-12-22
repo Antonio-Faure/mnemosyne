@@ -61,18 +61,34 @@ def _json(value: Any) -> Any:
         return value
 
 
+_UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _readable(text: str) -> str:
+    """Decode escaped sequences left in previews truncated before valid JSON."""
+    def decode(match: re.Match[str]) -> str:
+        code = int(match.group(1), 16)
+        # Keep surrogate halves escaped: they cannot be written to UTF-8.
+        if 0xD800 <= code <= 0xDFFF:
+            return match.group(0)
+        return chr(code)
+
+    text = _UNICODE_ESCAPE.sub(decode, text)
+    return text.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+
+
 def _blocks_text(value: Any) -> str:
     """Flatten a stored tool result preview (string, blocks list or dict)."""
-    value = _json(value)
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        return "\n".join(_blocks_text(item) for item in value)
-    if isinstance(value, dict):
-        if "text" in value:
-            return str(value["text"])
-        return json.dumps(value, ensure_ascii=False)
-    return str(value or "")
+    parsed = _json(value)
+    if isinstance(parsed, str):
+        return _readable(parsed)
+    if isinstance(parsed, list):
+        return "\n".join(_blocks_text(item) for item in parsed)
+    if isinstance(parsed, dict):
+        if "text" in parsed:
+            return _readable(str(parsed["text"]))
+        return json.dumps(parsed, ensure_ascii=False)
+    return _readable(str(parsed or ""))
 
 
 def _load_pairs(con: sqlite3.Connection) -> dict[int, list[dict[str, Any]]]:
