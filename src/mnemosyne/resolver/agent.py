@@ -410,9 +410,10 @@ class SearchPlanParams(BaseModel):
         ge=1800,
         le=2100,
         description=(
-            "Year of the statement in the video (the premise year), not only "
-            "the later famous event. Sets the recommended window "
-            "date_from=date_pivot-2, date_to=date_pivot+1."
+            "Year of the fact described by the sentence (the premise year), "
+            "not automatically the later famous event, and not mechanically "
+            "a distant year cited elsewhere in the transcript. Sets the "
+            "recommended window date_from=date_pivot-2, date_to=date_pivot+1."
         ),
     )
     target: str = Field(
@@ -942,12 +943,13 @@ class ResolverToolProvider(ToolProvider):
                 names.append(text)
         return names
 
-    def _transcript_pivot_year(self) -> int | None:
-        """Nearest year mentioned in the transcript around the sentence.
+    def _transcript_year_hint(self) -> tuple[int, str] | None:
+        """Nearest explicit year in the surrounding transcript, as a hint only.
 
-        The sentence often omits its own date while a neighbouring segment
-        states it (e.g. "en 1930"). The plan must not drift to a later famous
-        event; the stored transcript is the factual anchor.
+        A nearby year is useful context, but it is not the date of every
+        sentence in that neighbourhood: segment [77] can describe the 1934-35
+        restructuring while the closest cited year is 1930 from segment [61].
+        The agent decides the pivot; this helper only provides a signal.
         """
         video_id = self._video_id()
         segment_id = self._segment_id()
@@ -973,12 +975,12 @@ class ResolverToolProvider(ToolProvider):
             text = str(segments[position].get("text") or "")
             matches = _YEAR_TOKEN_RE.findall(text)
             if matches:
-                return int(matches[0])
+                return int(matches[0]), str(segments[position].get("id") or "")
         for position in range(index + 1, min(len(segments), index + 6)):
             text = str(segments[position].get("text") or "")
             matches = _YEAR_TOKEN_RE.findall(text)
             if matches:
-                return int(matches[0])
+                return int(matches[0]), str(segments[position].get("id") or "")
         return None
 
     @staticmethod
@@ -1356,14 +1358,16 @@ class ResolverToolProvider(ToolProvider):
             target = _clean_plan_item(p.target)
             if not target:
                 return _fail("`target` est requis : nom court de l'entité cible.")
-            expected_pivot = self._transcript_pivot_year()
-            if expected_pivot is not None and int(p.date_pivot) != expected_pivot:
-                return _fail(
-                    "date_pivot incohérent avec la transcription : l'année "
-                    f"mentionnée près de la phrase est {expected_pivot}, pas "
-                    f"{p.date_pivot}. Utilise `date_pivot={expected_pivot}` "
-                    "(année de l'énoncé et des faits voisins) pour ne pas "
-                    "dériver vers un événement plus tardif."
+            transcript_hint = self._transcript_year_hint()
+            transcript_note = ""
+            if transcript_hint and int(p.date_pivot) != transcript_hint[0]:
+                hint_year, hint_segment = transcript_hint
+                suffix = hint_segment.rsplit("_", 1)[-1] if hint_segment else "?"
+                transcript_note = (
+                    f"Repère de transcription (indicatif, pas une obligation) : "
+                    f"{hint_year} est cité dans le segment [{suffix}]. Ton pivot "
+                    f"{p.date_pivot} est conservé ; vérifie simplement qu'il "
+                    "correspond au fait décrit par la phrase."
                 )
             phrase = self._task_phrase()
             anonymous: list[str] = []
@@ -1490,12 +1494,17 @@ class ResolverToolProvider(ToolProvider):
                 "candidate_actors": candidates,
                 "actions": actions,
                 "recommended_queries": recommended,
+                "transcript_year_hint": (
+                    transcript_hint[0] if transcript_hint else None
+                ),
             }
             self._save_progress()
             lines = [
                 f"Plan de recherche enregistré — année pivot {p.date_pivot}, "
                 f"fenêtre recommandée {date_from}-{date_to}, cible « {target} »."
             ]
+            if transcript_note:
+                lines.append(transcript_note)
             if anonymous:
                 lines.append(
                     "Acteurs anonymes : "
@@ -3018,10 +3027,9 @@ class ResolverToolProvider(ToolProvider):
                 description=(
                     "Mandatory before the first catalog_search when the task "
                     "has a video context. Turn the sentence into a short "
-                    "historical search plan: date_pivot (year of the "
-                    "statement, not only the later event; when a neighbouring "
-                    "transcript segment states a year, date_pivot must match "
-                    "it), target, "
+                    "historical search plan: date_pivot (year of the fact "
+                    "described, not mechanically a distant year cited in the "
+                    "transcript; nearby years are hints only), target, "
                     "anonymous_actors quoted from the sentence, and for the "
                     "anonymous actor that performs the main action 2-3 "
                     "concrete candidate_actors (named groups, banks or "

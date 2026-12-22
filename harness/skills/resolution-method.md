@@ -79,8 +79,11 @@ Appelle ensuite **`search_plan`** avant ton premier `catalog_search` :
 contexte** pour l'acteur anonyme qui exerce l'action principale — le groupe
 ou la banque qui prend le contrôle — en variant les secteurs : groupe du même
 secteur que la cible et/ou banque, jamais seulement les fournisseurs ou
-industriels cités comme conséquences) et `actions`. Si un segment voisin de la transcription donne une année,
-`date_pivot` doit être cette année (le harness la vérifie). Le harness refuse
+industriels cités comme conséquences) et `actions`. Les années citées dans la transcription voisine sont des
+**repères indicatifs** : le harness te les signale mais ne t'impose pas un
+pivot. Choisis l'année du fait décrit par la phrase ; si un événement
+postérieur (ex. la restructuration de 1934-1935) est raconté alors qu'un
+segment plus ancien cite 1930, garde l'année du fait décrit. Le harness refuse
 un `catalog_search` sans plan, ou une requête qui omet l'acteur candidat, un
 terme d'action ou la fenêtre de dates du plan ; il te renvoie des requêtes
 courtes recommandées. `keywords` ne sont jamais cherchés.

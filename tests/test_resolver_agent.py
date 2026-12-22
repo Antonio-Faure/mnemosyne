@@ -1083,27 +1083,33 @@ def test_search_plan_requires_new_actor_names_for_an_anonymous_actor(config):
         db.close()
 
 
-def test_search_plan_requires_the_transcript_pivot_year(config):
+def test_search_plan_treats_transcript_year_as_hint_not_hard_pivot(config):
     db = _db(config)
     try:
         task_id = _seed_corpus_task_with_context(db, config)
         provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
         tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
 
-        wrong = asyncio.run(
+        later = asyncio.run(
             tools["search_plan"].executor(
                 SearchPlanParams(
-                    date_pivot=1934,
+                    date_pivot=1935,
                     target="Citroën",
                     anonymous_actors=["un groupe étranger"],
                     candidate_actors=["General Motors", "Chrysler"],
                 )
             )
         )
-        assert wrong.success is False
-        assert "1930" in wrong.content
+        assert later.success is True
+        assert "1930" in later.content
+        assert "repère" in later.content.lower()
+        payload = json.loads(db.get_task(task_id)["payload"])
+        plan = payload["_search_plan"]
+        assert plan["date_pivot"] == 1935
+        assert plan["date_from"] == 1933
+        assert plan["date_to"] == 1936
 
-        right = asyncio.run(
+        match = asyncio.run(
             tools["search_plan"].executor(
                 SearchPlanParams(
                     date_pivot=1930,
@@ -1113,8 +1119,8 @@ def test_search_plan_requires_the_transcript_pivot_year(config):
                 )
             )
         )
-        assert right.success is True
-        assert "1928-1931" in right.content
+        assert match.success is True
+        assert "1928-1931" in match.content
     finally:
         db.close()
 
