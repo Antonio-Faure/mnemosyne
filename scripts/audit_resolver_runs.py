@@ -362,7 +362,9 @@ def audit_task(
     for pair in successful_searches:
         args = pair.get("args") if isinstance(pair.get("args"), dict) else {}
         query = str(args.get("query") or "")
-        words = re.findall(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ]+", query)
+        words = re.findall(
+            r"[0-9A-Za-zÀ-ÖØ-öø-ÿ]+(?:['’-][0-9A-Za-zÀ-ÖØ-öø-ÿ]+)*", query
+        )
         if len(words) > 8:
             warnings.append(f"requête longue acceptée : {query!r}")
 
