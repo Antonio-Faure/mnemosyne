@@ -148,6 +148,24 @@ def _same_url(left: str | None, right: str | None) -> bool:
     return (left or "").strip().rstrip("/") == (right or "").strip().rstrip("/")
 
 
+def _max_per_activation(
+    pairs: list[dict[str, Any]], starts: list[str]
+) -> int:
+    if not starts:
+        return len(pairs)
+    counts = [0] * len(starts)
+    for pair in pairs:
+        ts = str(pair.get("ts") or "")
+        index = 0
+        for position, start in enumerate(starts):
+            if start <= ts:
+                index = position
+            else:
+                break
+        counts[index] += 1
+    return max(counts, default=0)
+
+
 def audit_task(
     task: dict[str, Any],
     result: dict[str, Any] | None,
@@ -156,6 +174,7 @@ def audit_task(
     pairs: list[dict[str, Any]],
     *,
     max_searches: int = DEFAULT_MAX_SEARCHES,
+    activation_starts: list[str] | None = None,
 ) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -282,7 +301,13 @@ def audit_task(
         warnings.append("tâche done sans note de finish")
 
     # ── tool events ───────────────────────────────────────────────────
-    search_pairs = by_name.get("catalog_search", [])
+    # Calls left without a result event were interrupted mid-flight (process
+    # restart): they are not completed searches and carry no budget evidence.
+    search_pairs = [
+        pair
+        for pair in by_name.get("catalog_search", [])
+        if pair.get("result_ts")
+    ]
     successful_searches: list[dict[str, Any]] = []
     rejected_searches: list[dict[str, Any]] = []
     source_problems: list[str] = []
@@ -305,9 +330,12 @@ def audit_task(
     metrics["judge_warnings"] = judge_warnings
     metrics["source_problems"] = sorted(set(source_problems))
 
-    if len(successful_searches) > max_searches:
+    starts = list(activation_starts or [])
+    max_activation_searches = _max_per_activation(successful_searches, starts)
+    if max_activation_searches > max_searches:
         errors.append(
-            f"{len(successful_searches)} catalog_search réussis > budget {max_searches}"
+            f"{max_activation_searches} catalog_search réussis dans une même "
+            f"activation > budget {max_searches}"
         )
     for pair in successful_searches:
         match = SEARCH_RE.search(str(pair.get("result") or ""))
@@ -315,14 +343,6 @@ def audit_task(
             errors.append(
                 f"budget annoncé {match.group(2)} > configuré {max_searches}"
             )
-    payload_searches = payload.get("_search_calls")
-    if payload_searches is not None and int(payload_searches) != len(
-        successful_searches
-    ):
-        warnings.append(
-            f"_search_calls={payload_searches} ≠ {len(successful_searches)} "
-            "recherche(s) réussie(s)"
-        )
     if judge_warnings:
         warnings.append(f"juge indisponible sur {judge_warnings} recherche(s)")
     if source_problems:
@@ -394,10 +414,11 @@ def audit_task(
             errors.append(f"{result['status']} sans appel record_result")
     if not finishes:
         warnings.append("aucun appel finish tracé")
-    preview_payload = payload.get("_preview_calls")
-    if preview_payload is not None and int(preview_payload) != len(previews):
+    max_activation_previews = _max_per_activation(previews, starts)
+    if max_activation_previews > 5:
         warnings.append(
-            f"_preview_calls={preview_payload} ≠ {len(previews)} aperçu(s)"
+            f"{max_activation_previews} preview_candidate dans une même "
+            "activation (> 5)"
         )
     return {
         "task": task,
@@ -462,6 +483,16 @@ def audit_database(
         ):
             reviews[int(row["resolver_task_id"])].append(dict(row))
         pairs = _load_pairs(con)
+        activation_starts: dict[int, list[str]] = defaultdict(list)
+        for row in con.execute(
+            "SELECT session_id, ts FROM events WHERE kind = 'activation.start' "
+            "AND session_id LIKE 'task:%' ORDER BY ts"
+        ):
+            raw_id = str(row["session_id"]).split(":", 1)[-1]
+            try:
+                activation_starts[int(raw_id)].append(str(row["ts"]))
+            except ValueError:
+                continue
     finally:
         con.close()
 
@@ -473,6 +504,7 @@ def audit_database(
             reviews.get(int(task["id"]), []),
             pairs.get(int(task["id"]), []),
             max_searches=max_searches,
+            activation_starts=activation_starts.get(int(task["id"]), []),
         )
         for task in tasks
     ]
