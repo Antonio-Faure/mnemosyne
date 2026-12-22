@@ -163,6 +163,50 @@ async def test_decision_client_paid_fallback_is_sticky_for_later_clients(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_failed_paid_fallback_does_not_poison_later_clients(monkeypatch):
+    models: list[str] = []
+
+    async def fake_post(self, url, headers=None, json=None):
+        models.append(json["model"])
+        if json["model"].endswith(":free"):
+            if len(models) == 1:
+                return FakeResponse(status_code=429, payload={"error": {"message": "rate"}})
+            return FakeResponse(
+                payload={
+                    "model": "perplexity/pplx-decider-v1.3-20261112",
+                    "answers": {"q": {"type": "noul", "noul": 0.7}},
+                    "usage": {},
+                }
+            )
+        return FakeResponse(
+            status_code=404,
+            payload={"error": {"message": "No endpoints found"}},
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    first = DecisionClient(
+        api_key="secret",
+        model="perplexity/pplx-decider-v1.3:free",
+        retries=0,
+    )
+    with pytest.raises(DecisionError, match="404"):
+        await first.decide(state="x", questions={"q": {"type": "noul"}})
+    assert models == [
+        "perplexity/pplx-decider-v1.3:free",
+        "perplexity/pplx-decider-v1.3",
+    ]
+
+    second = DecisionClient(
+        api_key="secret",
+        model="perplexity/pplx-decider-v1.3:free",
+        retries=0,
+    )
+    assert second.model == "perplexity/pplx-decider-v1.3:free"
+    result = await second.decide(state="x", questions={"q": {"type": "noul"}})
+    assert result.answers["q"]["noul"] == 0.7
+
+
+@pytest.mark.asyncio
 async def test_decision_client_429_without_free_suffix_does_not_fall_back(monkeypatch):
     models: list[str] = []
 

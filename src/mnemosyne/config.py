@@ -306,6 +306,9 @@ class ResolverConfig(BaseModel):
     model: str = "deepseek-v4.1-flash"
     max_turns: int = 120
     interval_s: int = 60
+    #: Maximum catalog_search calls per resolution. 8 leaves room for
+    #: 3 candidate actors x 2 period action terms + 2 diagnostic retries.
+    max_catalog_searches: int = 8
     #: When the resolver has nothing to do, queue the next corpus sentence so
     #: the loop never needs a human to keep feeding it.
     auto_feed: bool = True

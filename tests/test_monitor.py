@@ -131,6 +131,26 @@ def test_an_activation_in_flight_is_not_an_alert(cfg):
     db.close()
 
 
+def test_a_task_parked_on_an_operator_question_alerts_once_not_every_tick(cfg):
+    db = Database(cfg.db_file())
+    db.enqueue_task("resolver", "question à l'opérateur")
+    db.set_task_status(1, "running")
+    db.create_ask("ask-1", 1, "resolver", "Valider ?", [])
+    old = (datetime.now(UTC) - timedelta(minutes=180)).isoformat()
+    db._conn.execute("UPDATE operator_asks SET created_at = ? WHERE id = 'ask-1'", (old,))
+    db._conn.execute("UPDATE tasks SET last_activation_at = ? WHERE id = 1", (old,))
+    db._conn.commit()
+
+    _line, alerts = check_invariants(cfg)
+    assert len(alerts) == 1, alerts
+    assert "attend une réponse" in alerts[0]
+    assert not any("plus personne" in alert for alert in alerts)
+
+    _line, alerts = check_invariants(cfg)
+    assert alerts == [], alerts
+    db.close()
+
+
 def test_a_lease_held_by_a_dead_process_is_an_alert(cfg):
     db = Database(cfg.db_file())
     db.set_kv(

@@ -1253,6 +1253,43 @@ def test_catalog_search_rejects_sentence_query_without_spending_budget(
         db.close()
 
 
+def test_catalog_search_budget_is_configurable(config, monkeypatch):
+    calls: list[str] = []
+
+    async def fake_search_report(self, query, source_ids=None, limit=20, **kwargs):
+        calls.append(query)
+        return SearchReport(assets=[], sources=[])
+
+    monkeypatch.setattr(
+        "mnemosyne.resolver.agent.Engine.search_report", fake_search_report
+    )
+    config.resolver.max_catalog_searches = 2
+    db = _db(config)
+    try:
+        task_id = _seed_task(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        asyncio.run(
+            tools["catalog_toggle"].executor(CatalogToggleParams(source_ids=["gallica"]))
+        )
+        for number in (1, 2):
+            result = asyncio.run(
+                tools["catalog_search"].executor(
+                    CatalogSearchParams(query=f"query {number}")
+                )
+            )
+            assert result.success is True
+            assert f"recherche {number}/2" in result.content
+        blocked = asyncio.run(
+            tools["catalog_search"].executor(CatalogSearchParams(query="one too many"))
+        )
+        assert blocked.success is False
+        assert "budget de 2" in blocked.content
+        assert len(calls) == 2
+    finally:
+        db.close()
+
+
 def test_catalog_search_budget_stops_the_loop(config, monkeypatch):
     calls: list[str] = []
 
@@ -1443,7 +1480,7 @@ def test_search_budget_survives_a_new_activation(config, monkeypatch):
         second = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
         tools = {tool.name: tool for tool in asyncio.run(second.__aenter__())}
         assert second._search_calls == 2
-        for number in range(4):
+        for number in range(MAX_CATALOG_SEARCHES - 2):
             result = asyncio.run(
                 tools["catalog_search"].executor(
                     CatalogSearchParams(query=f"next {number}")

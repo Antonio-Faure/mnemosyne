@@ -399,8 +399,9 @@ toutes les autres ont déjà été réveillées.
 
 ## Budgets
 
-- 6 `catalog_search` par session ; le mode juge compte comme une recherche.
-  Réserve 2 recherches pour le diagnostic ;
+- 8 `catalog_search` par session (`resolver.max_catalog_searches`) : 6 pour
+  le plan (3 acteurs candidats × 2 termes d'action) et 2 réservées au
+  diagnostic ; le mode juge compte comme une recherche ;
 - 4 `source_search`, 6 `probe_source`, 4 `web_research` ;
 - 5 aperçus read-only ;
 - 1 seule question opérateur ouverte à la fois (la tâche est garée, sans

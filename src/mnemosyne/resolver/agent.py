@@ -85,9 +85,10 @@ log = get_logger("resolver.agent")
 _RESULT_BUDGET = 12000
 _MAX_ROWS = 40
 
-#: A hard sentence must not scan the whole catalog for an hour. After this many
-#: searches the agent decides with what it has seen, or abstains.
-MAX_CATALOG_SEARCHES = 6
+#: Default maximum catalog_search calls per resolution. The effective budget is
+#: `resolver.max_catalog_searches` in config (8 leaves 3 candidate actors x 2
+#: action terms + 2 diagnostic retries).
+MAX_CATALOG_SEARCHES = 8
 
 #: Web searches are for finding a *source*, not for finding images. Four is
 #: enough to identify an archive/API and must not become a browsing loop.
@@ -1489,6 +1490,16 @@ class ResolverToolProvider(ToolProvider):
             return _ok("\n".join(lines))
 
         async def catalog_search_exec(p: CatalogSearchParams):
+            max_searches = max(
+                1,
+                int(
+                    getattr(
+                        self.config.resolver,
+                        "max_catalog_searches",
+                        MAX_CATALOG_SEARCHES,
+                    )
+                ),
+            )
             scope = self._scope_ids()
             if not scope:
                 return _fail(
@@ -1501,9 +1512,9 @@ class ResolverToolProvider(ToolProvider):
                 and p.date_from > p.date_to
             ):
                 return _fail("fenêtre de dates invalide : date_from > date_to")
-            if self._search_calls >= MAX_CATALOG_SEARCHES:
+            if self._search_calls >= max_searches:
                 return _fail(
-                    f"budget de {MAX_CATALOG_SEARCHES} recherches épuisé : "
+                    f"budget de {max_searches} recherches épuisé : "
                     "choisis le meilleur candidat déjà vu, ou termine par "
                     "record_result(no_match) / record_result(ambiguous)."
                 )
@@ -1636,7 +1647,7 @@ class ResolverToolProvider(ToolProvider):
                     )
 
             attempt_number = self._search_calls + 1
-            attempt = f"recherche {attempt_number}/{MAX_CATALOG_SEARCHES}"
+            attempt = f"recherche {attempt_number}/{max_searches}"
             # With the judge, fetch a wide slice (up to 200 merged candidates).
             # Raw mode stays bounded: the agent only needs a quick look.
             if judge_mode:
@@ -1821,7 +1832,7 @@ class ResolverToolProvider(ToolProvider):
                             "3-5 premiers avec preview_candidate avant de choisir."
                         )
                         lines.append(sources_block)
-                        if self._search_calls >= MAX_CATALOG_SEARCHES:
+                        if self._search_calls >= max_searches:
                             lines.append(
                                 "Dernière recherche autorisée : décide avec ces "
                                 "candidats ou enregistre une abstention."
@@ -1877,7 +1888,7 @@ class ResolverToolProvider(ToolProvider):
             hidden = len(ranked) - len(shown)
             if hidden > 0:
                 payload += f"\n… {hidden} autre(s) candidat(s) non affiché(s)."
-            if self._search_calls >= MAX_CATALOG_SEARCHES:
+            if self._search_calls >= max_searches:
                 payload += (
                     "\nDernière recherche autorisée : décide avec ces candidats "
                     "ou enregistre une abstention."

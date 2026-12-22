@@ -48,6 +48,28 @@ def _stall_markers(db: Database) -> list[dict]:
     return sorted(markers, key=lambda marker: marker["minutes"])
 
 
+def _parked_task_ids(db: Database, pending_asks: list[dict]) -> set[int]:
+    """Tasks deliberately parked on a human/source wait (not abandoned)."""
+    parked: set[int] = set()
+    for ask in pending_asks:
+        if ask.get("task_id") is not None:
+            parked.add(int(ask["task_id"]))
+    try:
+        for wait in db.pending_email_waits():
+            if wait.get("task_id") is not None:
+                parked.add(int(wait["task_id"]))
+    except Exception:  # noqa: BLE001 - optional subsystem
+        pass
+    try:
+        for request in db.all_resolver_requests():
+            if str(request.get("status") or "") in {"open", "pr_open"}:
+                if request.get("resolver_task_id") is not None:
+                    parked.add(int(request["resolver_task_id"]))
+    except Exception:  # noqa: BLE001 - optional subsystem
+        pass
+    return parked
+
+
 def check_invariants(
     config: Config,
     stale_min: float = STALE_MIN,
@@ -59,15 +81,24 @@ def check_invariants(
     alerts: list[str] = []
     try:
         stalls = _stall_markers(db)
+        pending_asks = db.list_asks(status="pending")
 
-        for ask in db.list_asks(status="pending"):
+        for ask in pending_asks:
             age = _age_minutes(ask["created_at"])
-            if age is not None and age > operator_min:
-                alerts.append(
-                    f"tâche #{ask['task_id']} attend une réponse de l'opérateur "
-                    f"depuis {age:.0f} min"
-                )
+            if age is None or age <= operator_min:
+                continue
+            # One reminder per ask: a parked task has no timeout, and repeating
+            # this every watchdog tick floods the soak log and event history.
+            seen_key = f"monitor:operator_alert:{ask['id']}"
+            if db.get_kv(seen_key):
+                continue
+            alerts.append(
+                f"tâche #{ask['task_id']} attend une réponse de l'opérateur "
+                f"depuis {age:.0f} min"
+            )
+            db.set_kv(seen_key, datetime.now(UTC).isoformat())
 
+        parked_ids = _parked_task_ids(db, pending_asks)
         pending_tasks = db.list_tasks(status="pending")
         for task in pending_tasks:
             age = _age_minutes(task["created_at"])
@@ -81,6 +112,8 @@ def check_invariants(
             job["kind"] in ("agency", "warmup_worker") for job in db.running_jobs()
         )
         for task in running:
+            if int(task["id"]) in parked_ids:
+                continue
             age = _age_minutes(task.get("last_activation_at"))
             if age is None:
                 continue

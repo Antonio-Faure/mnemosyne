@@ -178,7 +178,8 @@ class DecisionClient:
                             payload["model"],
                             paid,
                         )
-                        _MODEL_FALLBACKS[self.requested_model] = paid
+                        # Do not mark the fallback sticky until it actually works:
+                        # a nonexistent paid slug must not poison later clients.
                         self.model = paid
                         payload["model"] = paid
                         continue
@@ -200,6 +201,16 @@ class DecisionClient:
                     continue
                 if response.status_code >= 400:
                     detail = _error_detail(response)
+                    if self.model != self.requested_model:
+                        # The paid fallback failed (e.g. 404 no endpoint): drop
+                        # the learned fallback and retry the requested model.
+                        _MODEL_FALLBACKS.pop(self.requested_model, None)
+                        self.model = self.requested_model
+                        payload["model"] = self.model
+                        if attempt < self.retries:
+                            attempt += 1
+                            await asyncio.sleep(0.8 * (2 ** (attempt - 1)))
+                            continue
                     raise DecisionError(
                         f"juge de décision HTTP {response.status_code} : {detail}"
                     )
@@ -228,6 +239,9 @@ class DecisionClient:
                     self.usage["max_input_tokens"],
                     int(usage.get("input_tokens") or 0),
                 )
+                if self.model != self.requested_model:
+                    # Confirmed fallback only after a successful answer.
+                    _MODEL_FALLBACKS[self.requested_model] = self.model
                 elapsed = time.monotonic() - started
                 log.info(
                     "decision %s: %d question(s), %.2fs, cost=%s",

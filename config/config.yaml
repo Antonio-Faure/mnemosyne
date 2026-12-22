@@ -105,6 +105,9 @@ resolver:
   model: deepseek-v4.1-flash
   max_turns: 120
   interval_s: 60
+  # Budget de catalog_search par résolution : 3 acteurs candidats x 2 termes
+  # d'action + 2 recherches de diagnostic.
+  max_catalog_searches: 8
   # remplir la file tout seul avec la phrase suivante du corpus (boucle permanente)
   auto_feed: true
   # Qualité minimale acceptée par record_illustration (URL d'image réelle,
