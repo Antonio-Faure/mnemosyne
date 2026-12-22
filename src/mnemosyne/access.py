@@ -93,16 +93,26 @@ class AccessIncidentService:
 
     async def report(self, incident: AccessIncident) -> dict[str, Any]:
         context_source, context_task = current_access_scope()
+        task_id = incident.task_id if incident.task_id is not None else context_task
         record, should_notify = self.db.record_access_incident(
             host=incident.host,
             url=incident.url,
             reason=incident.reason,
             status_code=incident.status_code,
             source_id=incident.source_id or context_source,
-            task_id=incident.task_id if incident.task_id is not None else context_task,
+            task_id=task_id,
             notify_ttl_s=self.notify_ttl_s,
         )
         if not should_notify:
+            return record
+        if task_id is None:
+            # Background source verification / crawling: keep the durable trace
+            # but never spam the operator with one Telegram alert per host.
+            log.info(
+                "access incident #%s on %s traced without operator alert",
+                record.get("id"),
+                record.get("host"),
+            )
             return record
         sent = False
         if self.notifier is not None:

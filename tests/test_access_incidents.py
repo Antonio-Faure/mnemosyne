@@ -34,14 +34,16 @@ async def test_access_incident_is_durable_and_notifies_once_across_restarts(tmp_
         status_code=200,
     )
     try:
-        first = await service.report(incident)
+        with access_scope(task_id=42):
+            first = await service.report(incident)
         assert first["host"] == "archives.example.org"
         assert first["status"] == "notified"
         assert first["attempts"] == 1
         assert notifier.sent and notifier.sent[0][1] == "blocked"
         assert "archives.example.org" in notifier.sent[0][0]
 
-        second = await service.report(incident)
+        with access_scope(task_id=42):
+            second = await service.report(incident)
         assert second["attempts"] == 2
         assert len(notifier.sent) == 1
 
@@ -49,7 +51,8 @@ async def test_access_incident_is_durable_and_notifies_once_across_restarts(tmp_
         other_db = Database(tmp_path / "access.db")
         try:
             other = AccessIncidentService(other_db, notifier, notify_ttl_s=3600)
-            third = await other.report(incident)
+            with access_scope(task_id=42):
+                third = await other.report(incident)
             assert third["attempts"] == 3
             assert len(notifier.sent) == 1
             opened = other_db.list_access_incidents(status="notified")
@@ -58,6 +61,34 @@ async def test_access_incident_is_durable_and_notifies_once_across_restarts(tmp_
             assert other_db.list_access_incidents(status="open") == []
         finally:
             other_db.close()
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_background_access_incident_is_traced_without_notifying_operator(tmp_path):
+    db = Database(tmp_path / "access.db")
+    notifier = _FakeNotifier()
+    service = AccessIncidentService(db, notifier, notify_ttl_s=3600)
+    try:
+        for host in ("api.artic.edu", "www.nga.gov", "repository.wellesley.edu"):
+            row = await service.report(
+                AccessIncident(
+                    host=host,
+                    url=f"https://{host}/search",
+                    reason="HTTP 403 — challenge non résolu après le fallback Chrome local",
+                    status_code=403,
+                )
+            )
+            assert row["host"] == host
+            assert row["task_id"] is None
+        assert notifier.sent == []
+        rows = db.list_access_incidents()
+        assert {row["host"] for row in rows} == {
+            "api.artic.edu",
+            "www.nga.gov",
+            "repository.wellesley.edu",
+        }
     finally:
         db.close()
 
