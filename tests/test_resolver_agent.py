@@ -1119,6 +1119,43 @@ def test_search_plan_requires_the_transcript_pivot_year(config):
         db.close()
 
 
+def test_search_plan_shortens_target_and_keeps_actor_in_recommendations(config):
+    db = _db(config)
+    try:
+        task_id = _seed_corpus_task_with_context(db, config)
+        provider = ResolverToolProvider(config, Mailbox(db), task_id=task_id)
+        tools = {tool.name: tool for tool in asyncio.run(provider.__aenter__())}
+        result = asyncio.run(
+            tools["search_plan"].executor(
+                SearchPlanParams(
+                    date_pivot=1930,
+                    target="Citroën, Hinstin et compagnie",
+                    anonymous_actors=["un groupe étranger"],
+                    candidate_actors=["General Motors", "Chrysler"],
+                    actions=["fondation", "constitution"],
+                )
+            )
+        )
+        assert result.success is True
+        payload = json.loads(db.get_task(task_id)["payload"])
+        plan = payload["_search_plan"]
+        recommended = plan["recommended_queries"]
+        assert recommended
+        for query in recommended:
+            assert any(
+                actor.casefold() in query.casefold()
+                for actor in plan["candidate_actors"]
+            ), query
+            assert "Citroën" in query
+            assert "Hinstin" not in query
+            assert "fondation" in query or "absorption" in query or any(
+                action in query for action in plan["actions"]
+            )
+        assert any("fondation" in query for query in recommended)
+    finally:
+        db.close()
+
+
 def test_catalog_search_enforces_the_search_plan_for_an_anonymous_actor(
     config, monkeypatch
 ):

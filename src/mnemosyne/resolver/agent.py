@@ -153,6 +153,15 @@ def _fold_actor(value: str) -> str:
 
 def _clean_plan_item(value: str) -> str:
     return " ".join(str(value or "").split())
+
+
+def _short_query_target(target: str) -> str:
+    """Keep recommended queries short: first clause, at most two words."""
+    head = re.split(r"[,;:(]", target, maxsplit=1)[0].strip()
+    parts = head.split()
+    if len(parts) > 2:
+        head = " ".join(parts[:2])
+    return head or target
 _BING_SEARCH_URL = "https://www.bing.com/search"
 _BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -1429,29 +1438,46 @@ class ResolverToolProvider(ToolProvider):
                         "contexte" + hint + " — groupes, banques ou "
                         "concurrents de l'époque."
                     )
-            actions: list[str] = []
-            seen_actions: set[str] = set()
-            for item in list(HISTORY_ACTION_TERMS) + list(p.actions or []):
+            model_actions: list[str] = []
+            seen_model_actions: set[str] = set()
+            for item in p.actions or []:
                 text = _clean_plan_item(item)
                 folded = _fold_actor(text)
-                if not text or folded in seen_actions:
+                if not text or folded in seen_model_actions:
                     continue
-                seen_actions.add(folded)
-                actions.append(text)
+                seen_model_actions.add(folded)
+                model_actions.append(text)
+            builtin_actions = [_clean_plan_item(item) for item in HISTORY_ACTION_TERMS]
+            actions: list[str] = []
+            seen_actions: set[str] = set()
+            # Interleave the task-specific terms with the period business
+            # vocabulary: the model's relevant action is tried first, while the
+            # generic M&A terms remain available as fallbacks.
+            for position in range(max(len(model_actions), len(builtin_actions))):
+                for source in (model_actions, builtin_actions):
+                    if position >= len(source):
+                        continue
+                    text = source[position]
+                    folded = _fold_actor(text)
+                    if not text or folded in seen_actions:
+                        continue
+                    seen_actions.add(folded)
+                    actions.append(text)
             date_from = int(p.date_pivot) - 2
             date_to = int(p.date_pivot) + 1
+            short_target = _short_query_target(target)
             recommended: list[str] = []
             for action in actions:
                 for actor in candidates:
-                    query = f"{target} {actor} {action}".strip()
+                    query = f"{short_target} {actor} {action}".strip()
                     if (
-                        len(re.findall(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ]+", query)) <= 6
+                        len(re.findall(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ]+", query)) <= 8
                         and query not in recommended
                     ):
                         recommended.append(query)
             if not recommended:
                 for action in actions:
-                    query = f"{target} {action}".strip()
+                    query = f"{short_target} {action}".strip()
                     if query not in recommended:
                         recommended.append(query)
             recommended = recommended[:8]
